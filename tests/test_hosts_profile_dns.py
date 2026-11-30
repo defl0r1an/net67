@@ -46,6 +46,17 @@ class ProfileDnsTests(unittest.TestCase):
 
         self.assertEqual(found, ["7.7.7.1"])
 
+    def test_zapret_profile_queries_the_current_doh_address(self) -> None:
+        def query(address, host, rtype, *, tls_host, port, path, timeout_s):
+            self.assertEqual((address, tls_host, port, path), ("192.0.2.1", "dns.zapret.moe", 443, "/dns-query"))
+            return _answer(["192.0.2.2"])
+
+        self.assertTrue(profile_dns.has_server("zapret_dns"))
+        self.assertEqual(
+            profile_dns.ask_profile("zapret_dns", "example.com", query=query, host_addresses=lambda _name: ["192.0.2.1"]),
+            ["192.0.2.2"],
+        )
+
     def test_silent_server_gives_no_answer_rather_than_an_empty_one(self) -> None:
         found = profile_dns.ask_profile(
             "dns_ai", "chatgpt.com", query=lambda *a, **k: _answer(answered=False), host_addresses=lambda _name: []

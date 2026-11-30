@@ -15,8 +15,8 @@ hosts старые адреса, и сервис не открывается, х
 перехватить и ответить за сервер. Адреса и шаблон DoH берутся из списка
 серверов «Настройки DNS» (dns.dns_providers), второй копии здесь нет.
 
-Zapret DNS здесь нет: за его адресом следит dns.zapret_dns_server. У XBOX DNS
-в списке больше нет сервера — его профиль живёт на адресах каталога.
+У Zapret DNS отдельный DoH: имя разрешается через эталонный DNS, чтобы
+проверка переживала переезд сервера. У XBOX DNS профиль живёт на адресах каталога.
 """
 
 from __future__ import annotations
@@ -68,11 +68,14 @@ def _doh_host_addresses(tls_host: str) -> list[str]:
 
 
 def has_server(profile_id: str) -> bool:
-    return str(profile_id or "") in PROFILE_SERVERS
+    return profile_id == "zapret_dns" or str(profile_id or "") in PROFILE_SERVERS
 
 
 def _server(profile_id: str) -> tuple[list[str], str, int, str] | None:
     """(адреса IPv4, имя для TLS, порт, путь) сервера профиля; None — спросить нечем."""
+    if profile_id == "zapret_dns":
+        return [], "dns.zapret.moe", 443, "/dns-query"
+
     from dns.dns_providers import iter_providers
 
     wanted = PROFILE_SERVERS.get(str(profile_id or ""))
