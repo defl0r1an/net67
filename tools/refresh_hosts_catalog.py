@@ -39,6 +39,7 @@ IP-адреса в `json/hosts_catalog/` — не рукописный спис�
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import random
 import socket
@@ -370,6 +371,15 @@ def catalog_files(kind: str) -> list[Path]:
     return sorted(folder.glob("*.json")) if folder.is_dir() else []
 
 
+def _first_public_address(addresses: list[str]) -> str:
+    # Частные ответы публичного DNS направляют запросы сайта на локальный компьютер или в его сеть.
+    for value in addresses:
+        address = ipaddress.ip_address(value)
+        if address.is_global and not address.is_multicast:
+            return value
+    return ""
+
+
 def refresh_dns_file(path: Path, sources: dict, report: Report, *, only: str = "") -> dict:
     """Пересчитывает файл из папки dns/ — тот, где адрес свой на источник."""
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -398,7 +408,7 @@ def refresh_dns_file(path: Path, sources: dict, report: Report, *, only: str = "
             addresses = resolve(host, TYPE_A, active[key])
         except DnsError as exc:
             return (entry, host, key, None, str(exc))
-        return (entry, host, key, addresses[0] if addresses else None, "")
+        return (entry, host, key, _first_public_address(addresses) if addresses else None, "")
 
     with ThreadPoolExecutor(max_workers=PARALLEL) as pool:
         for entry, host, key, address, error in pool.map(_one, jobs):
@@ -407,6 +417,12 @@ def refresh_dns_file(path: Path, sources: dict, report: Report, *, only: str = "
                 continue
             ips = entry.setdefault("ips", {})
             was = str(ips.get(key) or "")
+            if not address:
+                # Резолвер ответил, но в его ответе нет публичного адреса для записи.
+                if was:
+                    ips.pop(key)
+                    report.changed.append(Change(path.name, host, key, was, "—"))
+                continue
             if was != address:
                 report.changed.append(Change(path.name, host, key, was or "—", address))
                 ips[key] = address
@@ -420,7 +436,7 @@ def _first_address(host: str, source) -> str | None:
         addresses = resolve(host, TYPE_A, source)
     except DnsError:
         return None
-    return addresses[0] if addresses else ""
+    return _first_public_address(addresses)
 
 
 #: Ответы-заглушки: так резолвер блокирует домен, а не подменяет его.

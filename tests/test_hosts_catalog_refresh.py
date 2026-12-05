@@ -166,6 +166,29 @@ class QueryTests(unittest.TestCase):
 class ResolverConfigTests(unittest.TestCase):
     """Настройка резолверов должна читаться и быть внятной."""
 
+    def test_refresh_replaces_or_removes_non_public_dns_answers(self) -> None:
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        import refresh_hosts_catalog as tool
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "service.json"
+            path.write_text(json.dumps({"domains": [
+                {"host": "first.example", "ips": {"dns": "172.16.2.22"}},
+                {"host": "second.example", "ips": {"dns": "127.0.0.1"}},
+            ]}), encoding="utf-8")
+            answers = {
+                "first.example": ["172.16.2.22", "45.88.174.254"],
+                "second.example": ["127.0.0.1", "0.0.0.0"],
+            }
+            with patch.object(tool, "resolve", side_effect=lambda host, *_args: answers[host]):
+                refreshed = tool.refresh_dns_file(path, {"dns": {"servers": ["1.1.1.1"]}}, tool.Report())
+
+        self.assertEqual([entry["ips"] for entry in refreshed["domains"]], [{"dns": "45.88.174.254"}, {}])
+
     def test_config_loads_and_covers_every_source(self) -> None:
         import json
 

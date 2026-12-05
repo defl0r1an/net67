@@ -274,7 +274,6 @@
     {
       "host": "curl-prod.deezer.com",
       "ips": {
-        "xbox_dns": "127.0.0.1",
         "xbox_dns_old": "45.155.204.190",
         "comss_dns": [
           "45.88.174.254",

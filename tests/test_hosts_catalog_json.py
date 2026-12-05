@@ -24,6 +24,22 @@ class HostsCatalogJsonTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.proxy_domains.invalidate_hosts_catalog_cache()
 
+    def test_shipped_dns_profiles_contain_only_public_addresses(self) -> None:
+        from ipaddress import ip_address
+
+        catalog = self.proxy_domains.load_shipped_catalog()
+        self.assertTrue(catalog.service_entries)
+        invalid = []
+        for service, rows in catalog.service_entries.items():
+            for host, values in rows:
+                for profile, value in zip(catalog.dns_profiles, values):
+                    if not value or profile == "hosts":
+                        continue
+                    address = ip_address(value)
+                    if not address.is_global or address.is_multicast:
+                        invalid.append((service, host, profile, value))
+        self.assertEqual(invalid, [])
+
     def _write_catalog(self, root: Path) -> Path:
         catalog_path = root / "json" / "hosts_catalog.json"
         catalog_path.parent.mkdir(parents=True, exist_ok=True)
