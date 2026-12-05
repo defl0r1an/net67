@@ -1,9 +1,10 @@
-// Таблица опций поставляемого winws2, коммит 9600a09fa3d23a178deb93ecb5355a0dd8f731f9.
-// https://raw.githubusercontent.com/zapret-discordyoutube/zapret2-fork/9600a09fa3d23a178deb93ecb5355a0dd8f731f9/nfq2/nfqws.c
+// Таблица опций поставляемого winws2, коммит db5b73439e5aea6c9022907262a7b137130f6acd.
+// https://raw.githubusercontent.com/zapret-discordyoutube/zapret2-fork/db5b73439e5aea6c9022907262a7b137130f6acd/nfq2/nfqws.c
 static const struct option long_options[] = {
 	[IDX_DEBUG] = {"debug", optional_argument, 0, 0},
 	[IDX_DRY_RUN] = {"dry-run", no_argument, 0, 0},
 	[IDX_INTERCEPT] = {"intercept", optional_argument, 0, 0},
+	[IDX_INTERPRETER] = {"interpreter", no_argument, 0, 0},
 	[IDX_FUZZ] = {"fuzz", required_argument, 0, 0},
 	[IDX_VERSION] = {"version", no_argument, 0, 0},
 	[IDX_COMMENT] = {"comment", optional_argument, 0, 0},
@@ -97,6 +98,7 @@ static const struct option long_options[] = {
 	[IDX_WF_RAW_FILTER] = {"wf-raw-filter", required_argument, 0, 0},
 	[IDX_WF_FILTER_LAN] = {"wf-filter-lan", required_argument, 0, 0},
 	[IDX_WF_FILTER_LOOPBACK] = {"wf-filter-loopback", required_argument, 0, 0},
+	[IDX_WF_PRIORITY] = {"wf-priority", required_argument, 0, 0},
 	[IDX_WF_SAVE] = {"wf-save", required_argument, 0, 0},
 	[IDX_WF_DUP_CHECK] = {"wf-dup-check", optional_argument, 0, 0},
 	[IDX_SSID_FILTER] = {"ssid-filter", required_argument, 0, 0},
