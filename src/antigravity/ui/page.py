@@ -358,7 +358,7 @@ class AntigravityPage(BasePage):
         self.providers_layout = QVBoxLayout(self.providers_host)
         self.providers_layout.setContentsMargins(0, 0, 0, 0)
         dns_layout.addWidget(StrongBodyLabel("DNS-серверы", dns))
-        dns_layout.addWidget(CaptionLabel("Отмеченные серверы участвуют в выборе рабочего маршрута.", dns))
+        dns_layout.addWidget(CaptionLabel("Сторонние DNS для выбора маршрута Antigravity.", dns))
         dns_layout.addWidget(self.providers_host)
         order = QHBoxLayout()
         self.first_provider = ComboBox(self.advanced_card)
