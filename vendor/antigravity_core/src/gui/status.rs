@@ -22,6 +22,11 @@ use std::time::Duration;
 use crate::gate::View;
 use crate::ops::{Cap, Status};
 
+pub const VPN_TRAFFIC_NOTICE: &str = "Трафик анлокера идёт через VPN.\n\
+    Если возникают ошибки, добавьте анлокер в исключения приложения VPN.";
+pub const GOOGLE_ONE_LABEL: &str = "one.google.com";
+pub const GOOGLE_ONE_URL: &str = "https://one.google.com/";
+
 /// How the card is coloured, and how loud it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -48,6 +53,9 @@ pub enum Action {
     Repair,
     /// Open Google's verification page (`Facts::verify`) in the browser.
     Verify,
+    GoogleOne,
+    /// Repair PAID Antigravity configuration and restart stale Antigravity windows.
+    FixPaidRestart,
 }
 
 impl Action {
@@ -57,6 +65,8 @@ impl Action {
             Action::Elevate => "Перезапустить от имени администратора",
             Action::Repair => "Починить",
             Action::Verify => "Пройти верификацию в браузере",
+            Action::GoogleOne => GOOGLE_ONE_LABEL,
+            Action::FixPaidRestart => "Исправить и перезапустить",
         }
     }
 }
@@ -73,8 +83,16 @@ pub struct Headline {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Answered {
     pub acted: String,
+    /// The route the refusal was pinned on (`routes::Kind::label()`), empty if bypassed.
+    pub route: String,
     /// No tunnel of ours carried it: the client went to Google by itself.
     pub bypassed: bool,
+}
+
+impl Answered {
+    pub fn via_free(&self) -> bool {
+        self.route == crate::routes::Kind::Group.label()
+    }
 }
 
 /// Everything the verdict is made of. Plain values, so a test can build any
@@ -92,6 +110,7 @@ pub struct Facts {
     /// once the relay answers the gate hosts.
     pub bypass_on: bool,
     pub relay_running: bool,
+    pub relay_uses_vpn: bool,
     pub relay_outdated: bool,
     /// Our DNS rules are in. Without them nothing on the machine asks the
     /// service anything, however healthy it is.
@@ -103,10 +122,13 @@ pub struct Facts {
     pub refusal: Option<(Duration, usize)>,
     /// The newest model answer in a client log, how long ago.
     pub answer: Option<Duration>,
+    /// The newest model generation connection drop, how long ago.
+    pub dropped: Option<Duration>,
+    /// The newest PAID gateway refusal or post-CONNECT drop, without secrets.
+    pub paid_error: Option<(Duration, crate::gate::PaidFailure)>,
     /// The relay's answer to that refusal, when it wrote one after it.
     pub answered: Option<Answered>,
-    /// The route the relay credited with the last answer, or the one it would
-    /// use now.
+    /// The route the relay credited with the last answer.
     pub route: Option<String>,
     /// What keeps the local proxy from listening, as the relay diagnosed it.
     pub proxy_blocked: Option<crate::gate::Blocker>,
@@ -127,11 +149,20 @@ pub struct Facts {
     /// The newest time Google asked for the account to be verified: how long
     /// ago, and the page it gave. `headline` decides whether it still stands.
     pub verify: Option<(Duration, String)>,
-    /// The newest 503 "no capacity" in the last ten minutes: how long ago, and
-    /// the model it named (empty if none).
-    pub overloaded: Option<(Duration, String)>,
+    /// The newest 503 "no capacity" or 429 token/credit exhaustion in the last ten minutes:
+    /// how long ago, kind, and the model it named (empty if none).
+    pub overloaded: Option<(Duration, crate::ls_log::OverloadKind, String)>,
     /// The newest 401 in the last ten minutes: how long ago, and how many.
     pub unauthorized: Option<(Duration, usize)>,
+    pub account_location: Option<Duration>,
+    /// Whether FREE license (`Cap::GroupProxy`) is active and accepted.
+    pub free_active: bool,
+    /// Whether Antigravity is currently routed via PAID.
+    pub paid_antigravity: bool,
+    /// Running PAID apps that were started without the PAID proxy env var.
+    pub paid_restart_needed: Vec<String>,
+    /// Newest direct-dial socket block (WFP error 10013) while PAID is active.
+    pub direct_blocked_10013: Option<Duration>,
 }
 
 /// One 401 can be a token refreshed a moment late; a credential Google stopped
@@ -157,6 +188,10 @@ const FIXING_FOR: Duration = Duration::from_secs(10 * 60);
 /// answer to it: the whole-second quantisation both stamps carry, and nothing
 /// more. A note stamped earlier is an answer to something else (I58).
 const EPISODE_SLACK: u64 = 3;
+
+/// Margin before `answer_at` for the relay's `last_ok` proof: `watch_client_logs`
+/// polls on its own cadence and `answer_at` is quantized to whole seconds.
+const ROUTE_PROOF_SLACK: u64 = 15;
 
 /// Whether the relay's note answers a refusal stamped at `refusal_at`.
 fn answers(episode_at: u64, refusal_at: u64) -> bool {
@@ -192,47 +227,66 @@ impl Facts {
                 .filter(|e| answers(e.at, refusal_at))
                 .map(|e| Answered {
                     acted: e.acted.clone(),
+                    route: e.route.clone(),
                     bypassed: e.bypassed,
                 })
         });
-        // The path of the last answer when the relay saw one recently - and then
-        // exactly that, empty included: an answer no tunnel of ours carried went
-        // around us, and naming the route we would have used instead would be a
-        // claim about traffic that never touched it. Otherwise the route in force.
-        let route = relay.and_then(|r| {
-            let recent_ok = r.last_ok.as_ref().filter(|ok| {
-                crate::gate::now_unix().saturating_sub(ok.at)
-                    <= crate::gate::ANSWER_RECENT.as_secs()
-            });
-            match recent_ok {
-                Some(ok) => (!ok.route.is_empty()).then(|| ok.route.clone()),
-                None => (!r.route.is_empty()).then(|| r.route.clone()),
-            }
+        let paid_antigravity = crate::paid::antigravity_enabled();
+        let paid_error = relay.and_then(|r| r.last_paid_error.as_ref()).and_then(|err| {
+            let now = crate::gate::now_unix();
+            let err_ago = Duration::from_secs(now.saturating_sub(err.at));
+            (err_ago <= crate::gate::RECENT).then(|| (err_ago, err.clone()))
+        });
+        let route = answer.and_then(|ago| {
+            let answer_at = crate::gate::now_unix().saturating_sub(ago.as_secs());
+            let proof = relay?.last_ok.as_ref()?;
+            // Do not reject `proof.at > answer_at`: when a newer answer lands,
+            // the relay updates `last_ok` before `gate::watch` rescans the log.
+            (proof.at.saturating_add(ROUTE_PROOF_SLACK) >= answer_at
+                && !proof.route.is_empty())
+            .then(|| proof.route.clone())
         });
         Facts {
             admin: s.admin || !cfg!(target_os = "windows"),
             installs_found: s.installs.iter().any(|r| r.path.is_some()),
             patch_on: s.client_patch.is_on(),
-            bypass_on: s.bypass_on(),
+            bypass_on: paid_antigravity || s.bypass_on(),
             relay_running: s.relay_running,
+            relay_uses_vpn: s.relay_running
+                && (relay.is_some_and(|r| r.vpn_traffic)
+                    || matches!(
+                        s.relay_egress,
+                        Some(crate::egress::ClientEgress::Tunnel | crate::egress::ClientEgress::Mixed)
+                    )),
             relay_outdated: s.relay_outdated,
             // Rules are only owed while the DNS switch is on: a route running alone
             // (own proxy, group, exits) has none by design.
-            rules: s.rules || !s.dns.is_on() || !cfg!(target_os = "windows"),
+            rules: paid_antigravity || s.rules || !s.dns.is_on() || !cfg!(target_os = "windows"),
             relay_reporting: relay.is_some(),
             refusal,
             answer,
+            dropped: gate.dropped.map(|s| aged(s.ago)),
+            paid_error,
             answered,
             route,
             proxy_blocked: blocker(relay, "proxy"),
             door_blocked: blocker(relay, "door"),
             dns_blocked: blocker(relay, "dns"),
-            cut_off: relay.is_some_and(crate::gate::Report::cut_off),
+            cut_off: !crate::dns_forwarder::free_checks_paused()
+                && relay.is_some_and(crate::gate::Report::cut_off),
             net_ok: gate.net_ok,
             relay_exe: relay.map(|r| r.exe.clone()).unwrap_or_default(),
             verify: gate.verify.as_ref().map(|v| (aged(v.ago), v.url.clone())),
-            overloaded: gate.overloaded.as_ref().map(|o| (aged(o.ago), o.model.clone())),
+            overloaded: gate
+                .overloaded
+                .as_ref()
+                .map(|o| (aged(o.ago), o.kind, o.model.clone())),
             unauthorized: gate.unauthorized.map(|u| (aged(u.ago), u.count)),
+            account_location: gate.account_location.map(|s| aged(s.ago)),
+            free_active: matches!(s.group_proxy, crate::ops::State::On),
+            paid_antigravity,
+            paid_restart_needed: s.paid_restart_needed.clone(),
+            direct_blocked_10013: gate.direct_blocked_10013.map(|d| aged(d.ago)),
         }
     }
 }
@@ -244,6 +298,11 @@ fn blocker(relay: Option<&crate::gate::Report>, what: &str) -> Option<crate::gat
 /// A provider's name as it is shown: an acronym stays one, anything else gets
 /// one capital.
 pub fn provider_name(name: &str) -> String {
+    // Keep the built-in provider name as its owner writes it.
+    match name {
+        "dns-ai.ru" => return "DNS-AI.ru".to_string(),
+        _ => {}
+    }
     let lead: String = name.chars().take_while(|c| c.is_alphabetic()).collect();
     if lead.eq_ignore_ascii_case("dns") {
         return name.to_uppercase();
@@ -284,20 +343,9 @@ pub fn switch_text(cap: Cap) -> (&'static str, &'static str) {
              вашего компьютера: он выбирает путь, который реально работает, и переключается \
              сам. Содержимое не расшифровывается — посредник только передаёт байты.",
         ),
-        Cap::BuiltinExits => (
-            "Встроенные выходы",
-            // Deliberately says what they are and never which they are: a
-            // free service that gets named publicly stops being free (I46).
-            "Запасной путь до серверов Google — через страну без ограничений.",
-        ),
         Cap::GroupProxy => (
-            "Дополнительный маршрут",
-            "Дополнительный сервер: через него идут только запросы к моделям.",
-        ),
-        Cap::VerifyTls => (
-            "Сверять TLS",
-            "Адрес от сервиса разблокировки принимается, только если предъявил настоящий \
-             сертификат Google. Выключать без причины не стоит.",
+            "Лицензия FREE",
+            "Выделенный сервер группы: через него идут только запросы к моделям.",
         ),
         Cap::OwnProxy => (
             "Свой HTTP-прокси",
@@ -358,7 +406,7 @@ fn blocked(b: &crate::gate::Blocker, exe: &str) -> Headline {
                 format!(
                     "Порт {port} на этом компьютере занимает {who}, поэтому {effect}. Закройте её \
                      или отключите в ней веб-сервер — обход сам займёт порт в течение минуты. \
-                     Или нажмите «Восстановить службу»."
+                     Или нажмите «Починить»."
                 ),
             )
         }
@@ -367,7 +415,7 @@ fn blocked(b: &crate::gate::Blocker, exe: &str) -> Headline {
             format!(
                 "Порт {port} зарезервирован системой — так делают Hyper-V, WSL и Docker, — \
                  поэтому {effect}. Откройте командную строку от имени администратора, выполните \
-                 «net stop winnat», затем «net start winnat» и нажмите «Восстановить службу»."
+                 «net stop winnat», затем «net start winnat» и нажмите «Починить»."
             ),
         ),
         "denied" => (
@@ -375,7 +423,7 @@ fn blocked(b: &crate::gate::Blocker, exe: &str) -> Headline {
             format!(
                 "Антивирус или файрвол не даёт службе обхода открыть порт {port}, поэтому \
                  {effect}. Добавьте в исключения антивируса файл {} — обход заработает сам в \
-                 течение минуты. Или нажмите «Восстановить службу».",
+                 течение минуты. Или нажмите «Починить».",
                 exe_or_default(exe)
             ),
         ),
@@ -383,8 +431,9 @@ fn blocked(b: &crate::gate::Blocker, exe: &str) -> Headline {
             format!("Порт {port} недоступен"),
             format!(
                 "Служба обхода не может открыть порт {port} ({}), поэтому {effect}. Нажмите \
-                 «Восстановить службу». Если ошибка повторится, сохраните отчёт во вкладке «Журнал».",
-                b.error
+                 «Починить»; не помогло — {}",
+                b.error,
+                super::report::when_stuck()
             ),
         ),
     };
@@ -405,6 +454,11 @@ fn exe_or_default(exe: &str) -> String {
     } else {
         "~/.local/share/agunlocker/ag_proxy".to_string()
     }
+}
+
+pub fn exclusion_path(f: &Facts, h: &Headline) -> Option<String> {
+    let exe = exe_or_default(&f.relay_exe);
+    h.detail.contains(&exe).then_some(exe)
 }
 
 /// One blocker as a line of the report: what, where, why.
@@ -464,6 +518,21 @@ pub fn headline(f: &Facts) -> Headline {
     // Google errors the bypass cannot fix and must not be blamed for: both mean
     // the request got past the gate. Only while nothing has answered since.
     let unanswered = |ago: Duration| f.answer.is_none_or(|a| a > ago);
+    if f.account_location.is_some_and(|ago| {
+        ago <= crate::ls_log::ACCOUNT_LOCATION_RECENT
+            && unanswered(ago)
+            && f.refusal.is_none_or(|(r, _)| r >= ago)
+    }) {
+        return Headline {
+            tone: Tone::Action,
+            title: "Вход для личного аккаунта недоступен".into(),
+            detail: format!(
+                "Google сообщает об отсутствии AI подписки - без неё не будет работать вход в \
+                 Antigravity. Проверьте наличие подписки на {GOOGLE_ONE_LABEL}"
+            ),
+            action: Some(Action::GoogleOne),
+        };
+    }
     let unauthorized = f
         .unauthorized
         .filter(|(ago, n)| *ago <= crate::gate::RECENT && *n >= UNAUTH_LINES && unanswered(*ago));
@@ -480,28 +549,53 @@ pub fn headline(f: &Facts) -> Headline {
             action: None,
         };
     }
-    // A refusal newer than the 503 is the news; the 503 was an earlier turn.
-    let overloaded = f.overloaded.as_ref().filter(|(ago, _)| {
+    // A refusal newer than the 503/429 is the news; the 503/429 was an earlier turn.
+    let overloaded = f.overloaded.as_ref().filter(|(ago, _, _)| {
         *ago <= crate::gate::RECENT
             && unanswered(*ago)
             && f.refusal.is_none_or(|(r, _)| r > *ago)
+            && f.dropped.is_none_or(|d| d > *ago)
     });
-    if let Some((ago, model)) = overloaded {
+    if let Some((ago, kind, model)) = overloaded {
         let which = if model.is_empty() {
             String::new()
         } else {
             format!(" для модели «{model}»")
         };
-        return Headline {
-            tone: Tone::Action,
-            title: "Серверы Google перегружены".into(),
-            detail: format!(
-                "Google отвечает ошибкой 503 — {}: нет свободных мощностей{which}. Обход тут ни \
-                 при чём — запрос до Google дошёл. Рекомендуется выбрать в Antigravity другую \
-                 модель или повторить позже.",
-                ago_text(*ago)
-            ),
-            action: None,
+        return match kind {
+            crate::ls_log::OverloadKind::Capacity => Headline {
+                tone: Tone::Action,
+                title: "Серверы Google перегружены".into(),
+                detail: format!(
+                    "Google отвечает ошибкой 503 — {}: нет свободных мощностей{which}. Обход тут ни \
+                     при чём — запрос до Google дошёл. Рекомендуется выбрать в Antigravity другую \
+                     модель или повторить позже.",
+                    ago_text(*ago)
+                ),
+                action: None,
+            },
+            crate::ls_log::OverloadKind::Quota => Headline {
+                tone: Tone::Action,
+                title: "Закончился лимит токенов".into(),
+                detail: format!(
+                    "Google отвечает ошибкой 429 — {}: исчерпан лимит токенов или кредитов \
+                     аккаунта{which}. Обход тут ни при чём — запрос до Google дошёл. Выберите в \
+                     Antigravity другую модель, смените аккаунт или дождитесь обновления лимита.",
+                    ago_text(*ago)
+                ),
+                action: None,
+            },
+            crate::ls_log::OverloadKind::Safety => Headline {
+                tone: Tone::Action,
+                title: "Ответ заблокирован фильтром безопасности Google".into(),
+                detail: format!(
+                    "Фильтр безопасности Google отклонил запрос или ответ (unsafe / prohibited \
+                     content){which} — {}. Анлокер и сервер PAID тут ни при чём: запрос дошёл до \
+                     Google и сработало ограничение контента. Измените формулировку или начните новый чат.",
+                    ago_text(*ago)
+                ),
+                action: None,
+            },
         };
     }
 
@@ -512,9 +606,10 @@ pub fn headline(f: &Facts) -> Headline {
         return Headline {
             tone: Tone::Action,
             title: "Нужны права администратора".into(),
-            detail: "Без них обход ошибки 400 не установить и не починить. Разблокировка входа \
-                     работает и так."
-                .into(),
+            detail: format!(
+                "Права нужны для установки и восстановления обхода ошибки 400. {}",
+                crate::utils::ELEVATION_PROFILE_NOTE
+            ),
             action: Some(Action::Elevate),
         };
     }
@@ -574,8 +669,8 @@ pub fn headline(f: &Facts) -> Headline {
                     detail: format!(
                         "Служба обхода уже несколько минут не может соединиться ни с одним \
                          сервером, хотя у других программ интернет есть. Так бывает, когда её \
-                         блокирует антивирус или файрвол. Добавьте в исключения антивируса и в \
-                         разрешённые программы файрвола файл {} и нажмите «Восстановить службу».",
+                         блокирует антивирус или файрвол. Добавьте в исключения антивируса, \
+                         файрвола или VPN файл {} и нажмите «Починить».",
                         exe_or_default(&f.relay_exe)
                     ),
                     action: Some(Action::Repair),
@@ -597,6 +692,85 @@ pub fn headline(f: &Facts) -> Headline {
         }
     }
 
+    if !f.paid_restart_needed.is_empty() {
+        let apps = f.paid_restart_needed.join(", ");
+        let has_ag = f
+            .paid_restart_needed
+            .iter()
+            .any(|name| name.starts_with("Antigravity"));
+        let action = has_ag.then_some(Action::FixPaidRestart);
+        return Headline {
+            tone: Tone::Action,
+            title: format!("Требуется перезапуск {apps}"),
+            detail: format!(
+                "Требуется перезапуск {apps} для активации режима PAID (иначе системный фильтр блокирует сеть с ошибкой 10013)."
+            ),
+            action,
+        };
+    }
+
+    if f.paid_antigravity {
+        if let Some(ago) = f
+            .direct_blocked_10013
+            .filter(|ago| *ago <= crate::gate::RECENT && unanswered(*ago))
+        {
+            return Headline {
+                tone: Tone::Action,
+                title: "Соединение Antigravity заблокировано без PAID (10013)".into(),
+                detail: format!(
+                    "Antigravity обратился напрямую мимо прокси PAID ({}) — системный фильтр заблокировал сокет (ошибка 10013 / access permissions). Нажмите кнопку ниже, чтобы восстановить настройки и перезапустить Antigravity.",
+                    ago_text(ago)
+                ),
+                action: Some(Action::FixPaidRestart),
+            };
+        }
+    }
+
+    if let Some(ago) = f
+        .dropped
+        .filter(|ago| unanswered(*ago) && f.refusal.is_none_or(|(r, _)| r > *ago))
+    {
+        let extra = f
+            .paid_error
+            .as_ref()
+            .filter(|(err_ago, _)| unanswered(*err_ago))
+            .map(|(_, err)| {
+                format!(
+                    " {} ({}, ID {}). Подробности — во вкладке «Журнал».",
+                    err.summary, err.host, err.conn_id
+                )
+            })
+            .unwrap_or_default();
+        return Headline {
+            tone: Tone::Action,
+            title: "Запрос к модели оборвался".into(),
+            detail: format!(
+                "Antigravity потерял соединение {}.{extra} Отправьте сообщение ещё раз, чтобы проверить подключение.",
+                ago_text(ago)
+            ),
+            action: None,
+        };
+    }
+
+    if let Some((err_ago, err)) = f
+        .paid_error
+        .as_ref()
+        .filter(|(ago, _)| unanswered(*ago) && f.refusal.is_none_or(|(r, _)| r > *ago))
+    {
+        return Headline {
+            tone: Tone::Action,
+            title: "Сбой сервера PAID".into(),
+            detail: format!(
+                "{} ({}, ID {}) — {}. Подробности — во вкладке «Журнал».",
+                err.summary,
+                err.host,
+                err.conn_id,
+                ago_text(*err_ago)
+            ),
+            action: None,
+        };
+    }
+
     // A refusal newer than the newest answer is the live problem.
     let refused_last = match (f.refusal, f.answer) {
         (Some((r, _)), Some(a)) => r < a,
@@ -610,6 +784,13 @@ pub fn headline(f: &Facts) -> Headline {
             return blocked(b, &f.relay_exe);
         }
         let (ago, lines) = f.refusal.unwrap_or_default();
+        let via_free = f.answered.as_ref().is_some_and(Answered::via_free);
+        let suggest_free = !via_free && !f.free_active && !f.paid_antigravity;
+        let free_hint = if suggest_free {
+            " Рекомендуется получить лицензию FREE — через неё обход работает стабильнее."
+        } else {
+            ""
+        };
         if ago > FIXING_FOR {
             return Headline {
                 tone: Tone::Wait,
@@ -617,40 +798,64 @@ pub fn headline(f: &Facts) -> Headline {
                 detail: format!(
                     "Последний раз была ошибка 400 — {}, и после неё модель не отвечала. \
                      Напишите что-нибудь в Antigravity: если ошибка повторится, обход её поймает \
-                     и сам сменит путь.",
+                     и сам сменит путь.{free_hint}",
                     ago_text(ago)
                 ),
                 action: None,
             };
         }
         if lines >= STUCK_LINES {
+            let detail = if via_free {
+                format!(
+                    "Последняя — {}. Ошибка 400 получена через маршрут FREE — перезапустите \
+                     Antigravity и отправьте сообщение ещё раз. Не помогло — {}",
+                    ago_text(ago),
+                    super::report::when_stuck()
+                )
+            } else {
+                format!(
+                    "Последняя — {}. Обход перебирает пути сам, но ни один пока не сработал.{free_hint} \
+                     Если у вас включён VPN или прокси, попробуйте выключить его или сменить сервер, \
+                     и отправьте сообщение ещё раз. Не помогло — {}",
+                    ago_text(ago),
+                    super::report::when_stuck()
+                )
+            };
             return Headline {
                 tone: Tone::Action,
                 title: "Ошибка 400 повторяется".into(),
-                detail: format!(
-                    "Последняя — {}. Обход перебирает пути сам, но ни один пока не сработал. \
-                     Если у вас включён VPN или прокси, попробуйте выключить его или сменить сервер, \
-                     и отправьте сообщение ещё раз. Если ошибка повторится, откройте вкладку \
-                     «Журнал» и нажмите «Сохранить отчёт».",
-                    ago_text(ago)
-                ),
+                detail,
                 action: None,
             };
         }
         let detail = match &f.answered {
+            Some(a) if a.via_free() => {
+                if !a.acted.is_empty() {
+                    format!(
+                        "Ошибка 400 — {}. {}. Перезапустите Antigravity и отправьте сообщение ещё раз.",
+                        ago_text(ago),
+                        capitalise(&a.acted)
+                    )
+                } else {
+                    format!(
+                        "Ошибка 400 — {} (маршрут FREE). Перезапустите Antigravity и отправьте сообщение ещё раз.",
+                        ago_text(ago)
+                    )
+                }
+            }
             Some(a) if a.bypassed => format!(
                 "Ошибка 400 — {}. Antigravity обратился к Google мимо обхода; через минуту его \
                  запросы пойдут через обход. Отправьте сообщение ещё раз — не помогло, \
-                 перезапустите Antigravity.",
+                 перезапустите Antigravity.{free_hint}",
                 ago_text(ago)
             ),
             Some(a) if !a.acted.is_empty() => format!(
-                "Ошибка 400 — {}. {}. Отправьте сообщение ещё раз.",
+                "Ошибка 400 — {}. {}. Отправьте сообщение ещё раз.{free_hint}",
                 ago_text(ago),
                 capitalise(&a.acted)
             ),
             _ => format!(
-                "Ошибка 400 — {}. Обход её видит и перестраивается. Отправьте сообщение ещё раз.",
+                "Ошибка 400 — {}. Обход её видит и перестраивается. Отправьте сообщение ещё раз.{free_hint}",
                 ago_text(ago)
             ),
         };
@@ -763,6 +968,23 @@ mod tests {
         Duration::from_secs(n)
     }
 
+    #[test]
+    fn account_location_refusal_offers_google_one_until_expired_or_superseded() {
+        let mut facts = Facts {
+            account_location: Some(secs(15 * 60)),
+            ..working()
+        };
+        assert_eq!(headline(&facts).action, Some(Action::GoogleOne));
+        facts.refusal = Some((secs(30), 1));
+        assert_ne!(headline(&facts).action, Some(Action::GoogleOne));
+        facts.refusal = None;
+        facts.answer = Some(secs(45));
+        assert_ne!(headline(&facts).action, Some(Action::GoogleOne));
+        facts.answer = None;
+        facts.account_location = Some(secs(20 * 60 + 1));
+        assert_ne!(headline(&facts).action, Some(Action::GoogleOne));
+    }
+
     /// G50, the report that started this: a refusal, then quiet. Quiet is not
     /// proof - the card must not turn green without a model answer after it.
     #[test]
@@ -771,6 +993,7 @@ mod tests {
             refusal: Some((secs(300), 4)),
             answered: Some(Answered {
                 acted: "адреса серверов Google подбираются заново".into(),
+                route: String::new(),
                 bypassed: false,
             }),
             ..working()
@@ -845,6 +1068,7 @@ mod tests {
             refusal: Some((secs(10), 4)),
             answered: Some(Answered {
                 acted: String::new(),
+                route: String::new(),
                 bypassed: true,
             }),
             ..working()
@@ -867,7 +1091,12 @@ mod tests {
         };
         let h = headline(&f);
         assert_eq!(h.tone, Tone::Action);
-        assert!(h.detail.contains("Сохранить отчёт"), "{}", h.detail);
+        assert_eq!(
+            h.detail.contains("Сохранить отчёт"),
+            super::super::report::ENABLED,
+            "{}",
+            h.detail
+        );
     }
 
     #[test]
@@ -968,9 +1197,9 @@ mod tests {
 
     #[test]
     fn an_acronym_stays_an_acronym_and_everything_else_gets_one_capital() {
-        assert_eq!(provider_name("dns-ai.ru"), "DNS-AI.RU");
-        assert_eq!(provider_name("comss.one"), "Comss.one");
-        assert_eq!(provider_name("geohide.ru"), "Geohide.ru");
+        assert_eq!(provider_name("dns-ai.ru"), "DNS-AI.ru");
+        assert_eq!(provider_name("свой DNS"), "Свой DNS");
+        assert_eq!(provider_name("dns.example"), "DNS.EXAMPLE");
         // Must not panic on a name the pool could grow later.
         assert_eq!(provider_name(""), "");
         assert_eq!(provider_name("1.1.1.1"), "1.1.1.1");
@@ -1071,6 +1300,21 @@ mod tests {
         let h = headline(&blocked);
         assert_eq!(h.title, "Антивирус или файрвол не пропускает обход");
         assert_eq!(h.action, Some(Action::Repair));
+        assert!(exclusion_path(&blocked, &h).is_some());
+        let denied = Facts {
+            dns_blocked: Some(crate::gate::Blocker {
+                what: "dns".into(),
+                addr: "127.0.0.1:53".into(),
+                cause: "denied".into(),
+                by: String::new(),
+                error: "access denied".into(),
+            }),
+            ..working()
+        };
+        let hd = headline(&denied);
+        assert!(exclusion_path(&denied, &hd).is_some());
+        let ok = working();
+        assert!(exclusion_path(&ok, &headline(&ok)).is_none());
         let offline = Facts {
             cut_off: true,
             net_ok: Some(false),
@@ -1120,7 +1364,11 @@ mod tests {
     #[test]
     fn a_503_asks_for_another_model_until_an_answer_follows() {
         let busy = Facts {
-            overloaded: Some((secs(60), "gemini-3.8-flash-high".into())),
+            overloaded: Some((
+                secs(60),
+                crate::ls_log::OverloadKind::Capacity,
+                "gemini-3.8-flash-high".into(),
+            )),
             answer: Some(secs(900)),
             ..working()
         };
@@ -1130,18 +1378,85 @@ mod tests {
         assert!(h.detail.contains("другую"), "{}", h.detail);
 
         let answered = Facts {
-            overloaded: Some((secs(60), String::new())),
+            overloaded: Some((
+                secs(60),
+                crate::ls_log::OverloadKind::Capacity,
+                String::new(),
+            )),
             answer: Some(secs(10)),
             ..working()
         };
         assert_ne!(headline(&answered).title, "Серверы Google перегружены");
 
         let refused_after = Facts {
-            overloaded: Some((secs(300), String::new())),
+            overloaded: Some((
+                secs(300),
+                crate::ls_log::OverloadKind::Capacity,
+                String::new(),
+            )),
             refusal: Some((secs(30), 4)),
             ..working()
         };
         assert_ne!(headline(&refused_after).title, "Серверы Google перегружены");
+    }
+
+    #[test]
+    fn a_429_reports_token_limit_exhausted() {
+        let quota = Facts {
+            overloaded: Some((secs(45), crate::ls_log::OverloadKind::Quota, String::new())),
+            answer: Some(secs(900)),
+            ..working()
+        };
+        let h = headline(&quota);
+        assert_eq!(h.title, "Закончился лимит токенов");
+        assert!(h.detail.contains("429"), "{}", h.detail);
+        assert!(h.detail.contains("лимит токенов"), "{}", h.detail);
+
+        let answered = Facts {
+            answer: Some(secs(10)),
+            ..quota.clone()
+        };
+        assert_ne!(headline(&answered).title, "Закончился лимит токенов");
+
+        let refused_after = Facts {
+            refusal: Some((secs(20), 4)),
+            ..quota
+        };
+        assert_ne!(headline(&refused_after).title, "Закончился лимит токенов");
+    }
+
+    #[test]
+    fn a_safety_block_explains_google_filter_not_unlocker_or_paid() {
+        let safety = Facts {
+            overloaded: Some((secs(30), crate::ls_log::OverloadKind::Safety, String::new())),
+            answer: Some(secs(900)),
+            ..working()
+        };
+        let h = headline(&safety);
+        assert_eq!(h.title, "Ответ заблокирован фильтром безопасности Google");
+        assert!(h.detail.contains("PAID"), "{}", h.detail);
+        assert!(h.detail.contains("unsafe"), "{}", h.detail);
+
+        let answered = Facts {
+            answer: Some(secs(5)),
+            ..safety
+        };
+        assert_ne!(
+            headline(&answered).title,
+            "Ответ заблокирован фильтром безопасности Google"
+        );
+    }
+
+    #[test]
+    fn a_dropped_generation_supersedes_an_old_answer() {
+        let mut f = Facts {
+            answer: Some(secs(2100)),
+            dropped: Some(secs(30)),
+            ..working()
+        };
+        assert_eq!(headline(&f).title, "Запрос к модели оборвался");
+        f.answer = Some(secs(5));
+        assert_eq!(headline(&f).tone, Tone::Ok);
     }
 
     /// A 401 that keeps coming is a credential Google no longer accepts: the
@@ -1168,5 +1483,356 @@ mod tests {
             ..working()
         };
         assert_ne!(headline(&answered).title, h.title);
+    }
+
+    #[test]
+    fn paid_error_and_dropped_with_cause_surface_conn_id_and_summary() {
+        let err = crate::gate::PaidFailure {
+            at: crate::gate::now_unix().saturating_sub(15),
+            conn_id: "c778899".into(),
+            host: "daily-cloudcode-pa.googleapis.com:443".into(),
+            stage: "pre_connect_status".into(),
+            status: 503,
+            reason: "store_timeout".into(),
+            summary: "Сбой проверки лицензии на Витрине (503)".into(),
+        };
+        let f_only = Facts {
+            paid_error: Some((secs(15), err.clone())),
+            answer: Some(secs(600)),
+            ..working()
+        };
+        let h_only = headline(&f_only);
+        assert_eq!(h_only.tone, Tone::Action);
+        assert_eq!(h_only.title, "Сбой сервера PAID");
+        assert!(h_only.detail.contains("c778899"), "{}", h_only.detail);
+        assert!(h_only.detail.contains("Витрине (503)"), "{}", h_only.detail);
+
+        let f_drop = Facts {
+            dropped: Some(secs(10)),
+            paid_error: Some((secs(12), err)),
+            answer: Some(secs(600)),
+            ..working()
+        };
+        let h_drop = headline(&f_drop);
+        assert_eq!(h_drop.title, "Запрос к модели оборвался");
+        assert!(h_drop.detail.contains("c778899"), "{}", h_drop.detail);
+        assert!(h_drop.detail.contains("Журнал"), "{}", h_drop.detail);
+
+        let recovered = Facts {
+            answer: Some(secs(2)),
+            ..f_drop
+        };
+        assert_eq!(headline(&recovered).tone, Tone::Ok);
+    }
+
+    #[test]
+    fn facts_read_requires_relay_last_ok_proof_for_route_badge() {
+        let mut s = Status {
+            admin: true,
+            installs: Vec::new(),
+            client_patch: crate::ops::State::On,
+            watchdog: crate::ops::State::On,
+            dns: crate::ops::State::On,
+            local_proxy: crate::ops::State::On,
+            own_proxy: crate::ops::State::Off,
+            group_proxy: crate::ops::State::Off,
+            own_proxy_configured: false,
+            group_proxy_configured: false,
+            dns_rotation: crate::ops::State::Off,
+            vpn: None,
+            own_proxy_text: String::new(),
+            custom_dns_text: String::new(),
+            relay_outdated: false,
+            relay_running: true,
+            rules: true,
+            providers: Vec::new(),
+            paid_apps: Vec::new(),
+            paid_restart_needed: Vec::new(),
+            relay_egress: None,
+        };
+        s.installs.push(crate::ops::InstallRow {
+            label: "Antigravity 2.0",
+            path: Some("C:\\AG".into()),
+            patched: Some(true),
+            manual: false,
+        });
+        let now = crate::gate::now_unix();
+        let no_proof_view = View {
+            answered: Some(crate::ls_log::Sighting {
+                ago: secs(10),
+                count: 1,
+            }),
+            relay: Some(crate::gate::Report {
+                at: now,
+                last_ok: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let facts_no_proof = Facts::read(&s, &no_proof_view, Duration::ZERO);
+        assert_eq!(facts_no_proof.route, None);
+
+        let paid_proof_view = View {
+            answered: Some(crate::ls_log::Sighting {
+                ago: secs(2),
+                count: 1,
+            }),
+            relay: Some(crate::gate::Report {
+                at: now,
+                last_ok: Some(crate::gate::Proof {
+                    at: now.saturating_sub(2),
+                    route: crate::routes::PAID_LABEL.into(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let facts_paid_proof = Facts::read(&s, &paid_proof_view, Duration::ZERO);
+        assert_eq!(
+            facts_paid_proof.route.as_deref(),
+            Some(crate::routes::PAID_LABEL)
+        );
+
+        // Newer proof recorded by relay while gate watcher still holds an
+        // older answered sighting must keep the route badge visible.
+        let ahead_proof_view = View {
+            answered: Some(crate::ls_log::Sighting {
+                ago: secs(30),
+                count: 1,
+            }),
+            relay: Some(crate::gate::Report {
+                at: now,
+                last_ok: Some(crate::gate::Proof {
+                    at: now,
+                    route: crate::routes::PAID_LABEL.into(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let facts_ahead = Facts::read(&s, &ahead_proof_view, Duration::ZERO);
+        assert_eq!(
+            facts_ahead.route.as_deref(),
+            Some(crate::routes::PAID_LABEL)
+        );
+    }
+
+    #[test]
+    fn non_free_400_advises_getting_free_only_when_free_is_inactive() {
+        let fixing_no_free = Facts {
+            refusal: Some((secs(20), 4)),
+            answered: Some(Answered {
+                acted: "маршрут «встроенный выход» отложен на 5 мин".into(),
+                route: crate::routes::Kind::Exits.label().into(),
+                bypassed: false,
+            }),
+            free_active: false,
+            ..working()
+        };
+        let h_fixing = headline(&fixing_no_free);
+        assert_eq!(h_fixing.tone, Tone::Fixing);
+        assert!(
+            h_fixing.detail.contains("получить лицензию FREE"),
+            "{}",
+            h_fixing.detail
+        );
+        assert!(
+            !h_fixing.detail.contains("Перезапустите Antigravity"),
+            "{}",
+            h_fixing.detail
+        );
+
+        let stuck_no_free = Facts {
+            refusal: Some((secs(20), STUCK_LINES)),
+            ..fixing_no_free.clone()
+        };
+        let h_stuck = headline(&stuck_no_free);
+        assert_eq!(h_stuck.tone, Tone::Action);
+        assert!(
+            h_stuck.detail.contains("получить лицензию FREE"),
+            "{}",
+            h_stuck.detail
+        );
+
+        let fixing_with_free = Facts {
+            free_active: true,
+            ..fixing_no_free.clone()
+        };
+        let h_with_free = headline(&fixing_with_free);
+        assert!(
+            !h_with_free.detail.contains("FREE"),
+            "{}",
+            h_with_free.detail
+        );
+
+        let fixing_with_paid = Facts {
+            paid_antigravity: true,
+            ..fixing_no_free
+        };
+        let h_with_paid = headline(&fixing_with_paid);
+        assert!(
+            !h_with_paid.detail.contains("FREE"),
+            "{}",
+            h_with_paid.detail
+        );
+    }
+
+    #[test]
+    fn free_400_advises_restarting_antigravity_without_suggesting_free() {
+        let free_route = crate::routes::Kind::Group.label().to_string();
+        let fixing_free = Facts {
+            refusal: Some((secs(15), 4)),
+            answered: Some(Answered {
+                acted: "маршрут «прокси из группы» отложен на 5 мин".into(),
+                route: free_route.clone(),
+                bypassed: false,
+            }),
+            free_active: true,
+            ..working()
+        };
+        let h_fixing = headline(&fixing_free);
+        assert_eq!(h_fixing.tone, Tone::Fixing);
+        assert!(
+            h_fixing.detail.contains("Перезапустите Antigravity"),
+            "{}",
+            h_fixing.detail
+        );
+        assert!(
+            !h_fixing.detail.contains("получить лицензию FREE"),
+            "{}",
+            h_fixing.detail
+        );
+
+        let fixing_free_no_acted = Facts {
+            answered: Some(Answered {
+                acted: String::new(),
+                route: free_route,
+                bypassed: false,
+            }),
+            ..fixing_free.clone()
+        };
+        let h_no_acted = headline(&fixing_free_no_acted);
+        assert!(
+            h_no_acted.detail.contains("Перезапустите Antigravity"),
+            "{}",
+            h_no_acted.detail
+        );
+
+        let stuck_free = Facts {
+            refusal: Some((secs(15), STUCK_LINES)),
+            ..fixing_free
+        };
+        let h_stuck = headline(&stuck_free);
+        assert_eq!(h_stuck.tone, Tone::Action);
+        assert!(
+            h_stuck.detail.contains("перезапустите Antigravity"),
+            "{}",
+            h_stuck.detail
+        );
+        assert!(
+            !h_stuck.detail.contains("получить лицензию FREE"),
+            "{}",
+            h_stuck.detail
+        );
+    }
+
+    #[test]
+    fn facts_read_tracks_last_400_route_and_free_active_state() {
+        let mut s = Status {
+            admin: true,
+            installs: Vec::new(),
+            client_patch: crate::ops::State::On,
+            watchdog: crate::ops::State::On,
+            dns: crate::ops::State::On,
+            local_proxy: crate::ops::State::On,
+            own_proxy: crate::ops::State::Off,
+            group_proxy: crate::ops::State::On,
+            own_proxy_configured: false,
+            group_proxy_configured: true,
+            dns_rotation: crate::ops::State::Off,
+            vpn: None,
+            own_proxy_text: String::new(),
+            custom_dns_text: String::new(),
+            relay_outdated: false,
+            relay_running: true,
+            rules: true,
+            providers: Vec::new(),
+            paid_apps: Vec::new(),
+            paid_restart_needed: Vec::new(),
+            relay_egress: None,
+        };
+        let now = crate::gate::now_unix();
+        let view = View {
+            refused_long: Some(crate::ls_log::Sighting {
+                ago: secs(5),
+                count: 4,
+            }),
+            seen: Some(crate::ls_log::Sighting {
+                ago: secs(5),
+                count: 4,
+            }),
+            relay: Some(crate::gate::Report {
+                at: now,
+                last_400: Some(crate::gate::Episode {
+                    at: now.saturating_sub(4),
+                    count: 4,
+                    acted: "маршрут отложен".into(),
+                    route: crate::routes::Kind::Group.label().into(),
+                    bypassed: false,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let f_on = Facts::read(&s, &view, Duration::ZERO);
+        assert!(f_on.free_active);
+        assert!(f_on.answered.as_ref().is_some_and(Answered::via_free));
+
+        for inactive in [
+            crate::ops::State::Off,
+            crate::ops::State::Partial("отклонён".into()),
+            crate::ops::State::OffNote("отключён".into()),
+        ] {
+            s.group_proxy = inactive;
+            assert!(!Facts::read(&s, &view, Duration::ZERO).free_active);
+        }
+    }
+
+    #[test]
+    fn paid_restart_needed_asks_user_to_restart_specific_apps() {
+        let f1 = Facts {
+            paid_restart_needed: vec!["Antigravity 2.0".into()],
+            ..working()
+        };
+        let h1 = headline(&f1);
+        assert_eq!(h1.tone, Tone::Action);
+        assert_eq!(h1.title, "Требуется перезапуск Antigravity 2.0");
+        assert!(h1.detail.contains("Требуется перезапуск Antigravity 2.0 для активации режима PAID"));
+
+        let f2 = Facts {
+            paid_restart_needed: vec!["Antigravity 2.0".into(), "Codex CLI".into()],
+            ..working()
+        };
+        let h2 = headline(&f2);
+        assert_eq!(h2.tone, Tone::Action);
+        assert_eq!(h2.title, "Требуется перезапуск Antigravity 2.0, Codex CLI");
+        assert!(h2.detail.contains("Antigravity 2.0, Codex CLI"));
+
+        let f_clear = working();
+        assert_eq!(headline(&f_clear).tone, Tone::Wait);
+        assert_eq!(h1.action, Some(Action::FixPaidRestart));
+
+        let f_10013 = Facts {
+            paid_antigravity: true,
+            direct_blocked_10013: Some(secs(30)),
+            ..working()
+        };
+        let h_10013 = headline(&f_10013);
+        assert_eq!(h_10013.tone, Tone::Action);
+        assert_eq!(
+            h_10013.title,
+            "Соединение Antigravity заблокировано без PAID (10013)"
+        );
+        assert_eq!(h_10013.action, Some(Action::FixPaidRestart));
     }
 }

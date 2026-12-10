@@ -313,7 +313,7 @@ fn legacy_removals(https: Option<&str>, no_proxy: Option<&str>, url: &str) -> (b
 /// Value-scoped, unlike the blanket unset `remove_proxy` does: this runs on the
 /// patch path, where a `https_proxy` the user exported for themselves is none of
 /// our business.
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 pub fn remove_legacy_proxy_env(url: &str) -> Result<bool, String> {
     use std::process::Command;
     let Ok(out) = Command::new("systemctl")
@@ -376,7 +376,7 @@ pub fn remove_legacy_proxy_env(url: &str) -> Result<bool, String> {
 /// shell, every `curl`, every package manager through `127.0.0.1:53129`. The
 /// private name reaches the patched binaries and nothing else; rewriting the
 /// file in place is also what retires the old names on an upgrade.
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 pub fn apply_proxy(url: &str, _ca_path: &str) -> Result<Outcome, String> {
     use std::process::Command;
     let path = environment_d_path()?;
@@ -390,7 +390,12 @@ pub fn apply_proxy(url: &str, _ca_path: &str) -> Result<Outcome, String> {
     );
     let already = fs::read_to_string(&path).ok().as_deref() == Some(body.as_str());
     let migrated = remove_legacy_proxy_env(url).unwrap_or(false);
-    if already && !migrated {
+    // `environment.d` is read only by the systemd *user manager*. A session that
+    // lightdm/xfce4-session starts (Linux Mint XFCE) and a terminal or `agy`
+    // launched from it never see it, so the patched CLI stayed on the direct
+    // route and kept its 400 (P51). The shells source the same file.
+    let hooked = ensure_shell_hooks(&path);
+    if already && !migrated && !hooked {
         return Ok(Outcome::AlreadySet);
     }
     if !already {
@@ -411,8 +416,94 @@ pub fn apply_proxy(url: &str, _ca_path: &str) -> Result<Outcome, String> {
     Ok(Outcome::Applied)
 }
 
+const SHELL_BEGIN: &str = "# >>> ag-unlocker >>>";
+const SHELL_END: &str = "# <<< ag-unlocker <<<";
+
+/// The block put into a shell startup file: it sources the same `KEY=value`
+/// drop-in `environment.d` reads, so the port lives in one place and the block
+/// itself never changes. A missing file (after a revert) makes it a no-op.
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn shell_block(conf: &Path) -> String {
+    format!(
+        "{SHELL_BEGIN}\n[ -r '{p}' ] && {{ set -a; . '{p}'; set +a; }}\n{SHELL_END}\n",
+        p = conf.display()
+    )
+}
+
+/// `text` with our block replaced by `block` (or removed when `block` is None).
+/// Returns None when nothing would change.
+fn rewrite_shell_block(text: &str, block: Option<&str>) -> Option<String> {
+    let out = match (text.find(SHELL_BEGIN), text.find(SHELL_END)) {
+        (Some(b), Some(e)) if e > b => {
+            let end = e + SHELL_END.len();
+            let end = if text[end..].starts_with('\n') {
+                end + 1
+            } else {
+                end
+            };
+            format!("{}{}{}", &text[..b], block.unwrap_or(""), &text[end..])
+        }
+        _ => match block {
+            Some(blk) => {
+                let sep = if text.is_empty() || text.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                };
+                format!("{text}{sep}{blk}")
+            }
+            None => return None,
+        },
+    };
+    (out != text).then_some(out)
+}
+
+/// Shell files that reach what `environment.d` does not: `~/.profile` (lightdm
+/// and login shells) and `~/.bashrc` (a terminal's non-login shell). `.profile`
+/// is created when missing; `.bashrc` only edited if the user has one.
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn shell_files(home: &Path) -> [(PathBuf, bool); 2] {
+    [(home.join(".profile"), true), (home.join(".bashrc"), false)]
+}
+
+/// True when any file was changed.
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn ensure_shell_hooks(conf: &Path) -> bool {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return false;
+    };
+    let block = shell_block(conf);
+    let mut changed = false;
+    for (file, create) in shell_files(&home) {
+        let text = match fs::read_to_string(&file) {
+            Ok(t) => t,
+            Err(_) if create && !file.exists() => String::new(),
+            Err(_) => continue,
+        };
+        if let Some(new) = rewrite_shell_block(&text, Some(&block)) {
+            changed |= fs::write(&file, new).is_ok();
+        }
+    }
+    changed
+}
+
+/// Takes our block back out of the shell files (revert).
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn remove_shell_hooks() {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    for (file, _) in shell_files(&home) {
+        if let Ok(text) = fs::read_to_string(&file) {
+            if let Some(new) = rewrite_shell_block(&text, None) {
+                let _ = fs::write(&file, new);
+            }
+        }
+    }
+}
+
 /// `~/.config/environment.d/ag-unlocker.conf`, honouring `XDG_CONFIG_HOME`.
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn environment_d_path() -> Result<PathBuf, String> {
     let base = match std::env::var("XDG_CONFIG_HOME") {
         Ok(x) if !x.is_empty() => PathBuf::from(x),
@@ -462,9 +553,10 @@ pub fn remove_proxy(url: &str, ca_path: &str) -> Result<(), String> {
 /// Only ever removes our own file (the path is ours by construction) and our own
 /// variable; the standard names an older build exported are unset by value, so a
 /// proxy the user set another way survives the revert.
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 pub fn remove_proxy(url: &str, _ca_path: &str) -> Result<(), String> {
     use std::process::Command;
+    remove_shell_hooks();
     if let Ok(path) = environment_d_path() {
         if fs::remove_file(&path).is_ok() {
             // Measured (WSL, systemd user manager): a variable the environment.d
@@ -483,6 +575,61 @@ pub fn remove_proxy(url: &str, _ca_path: &str) -> Result<(), String> {
         .ok();
     remove_legacy_proxy_env(url).ok();
     Ok(())
+}
+
+// ---- macOS (S80): the launchd environment is the session manager. An app
+// started from the Dock or Finder inherits what `launchctl setenv` put there;
+// the `com.agunlocker.env` login agent sets it again after a reboot. Only
+// `PROXY_ENV_VAR`, for the same reason as on Linux (D19).
+
+/// No build ever wrote the standard names on a Mac, so there is nothing
+/// legacy to migrate; a user's own `HTTPS_PROXY` is not ours to touch.
+#[cfg(target_os = "macos")]
+pub fn remove_legacy_proxy_env(_url: &str) -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+pub fn apply_proxy(url: &str, _ca_path: &str) -> Result<Outcome, String> {
+    if crate::macos::persist_env(PROXY_ENV_VAR, url)? {
+        Ok(Outcome::Applied)
+    } else {
+        Ok(Outcome::AlreadySet)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn remove_proxy(_url: &str, _ca_path: &str) -> Result<(), String> {
+    crate::macos::unpersist_env(PROXY_ENV_VAR);
+    Ok(())
+}
+
+/// `HTTPS_PROXY`/`https_proxy` as launchd hands them to GUI apps.
+#[cfg(target_os = "macos")]
+fn session_manager_proxy(ours: &str) -> Option<ForeignProxy> {
+    for name in [LEGACY_PROXY_ENV_VAR, "https_proxy"] {
+        if let Some(value) = crate::macos::getenv(name) {
+            if !is_ours_on_any_port(&value, ours) {
+                return Some(ForeignProxy {
+                    value,
+                    found_in: format!("{} в launchctl (окружение приложений)", name),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// The process environment, then launchd's, then the login agent's plist.
+#[cfg(target_os = "macos")]
+fn current_env(name: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(name) {
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            return Some(v);
+        }
+    }
+    crate::macos::getenv(name).or_else(|| crate::macos::persisted_env(name))
 }
 
 /// A proxy the user set up themselves, which this tool must not get in front of.
@@ -558,7 +705,7 @@ pub fn foreign_proxy(ours: &str) -> Option<ForeignProxy> {
 /// `HTTPS_PROXY`/`https_proxy` as the systemd user manager holds it - what a
 /// `environment.d` drop-in or a `systemctl --user set-environment` leaves behind,
 /// and what every app launched from the desktop inherits.
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn session_manager_proxy(ours: &str) -> Option<ForeignProxy> {
     use std::process::Command;
     let out = Command::new("systemctl")
@@ -589,9 +736,14 @@ fn session_manager_proxy(ours: &str) -> Option<ForeignProxy> {
 /// user's profile. Product folders are matched by prefix, so a rebranded build
 /// and the Desktop app - which ships no loose `product.json` for
 /// `ide_settings_path` to read - are both covered.
-fn antigravity_proxy_setting(ours: &str) -> Option<ForeignProxy> {
-    let root = profile_root()?;
-    let entries = fs::read_dir(&root).ok()?;
+pub(crate) fn antigravity_settings_paths() -> Vec<PathBuf> {
+    let Some(root) = profile_root() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
     for entry in entries.flatten().take(64) {
         let name = entry.file_name();
         if !name
@@ -602,6 +754,15 @@ fn antigravity_proxy_setting(ours: &str) -> Option<ForeignProxy> {
             continue;
         }
         let path = entry.path().join("User").join("settings.json");
+        if path.is_file() {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn antigravity_proxy_setting(ours: &str) -> Option<ForeignProxy> {
+    for path in antigravity_settings_paths() {
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
@@ -643,7 +804,13 @@ fn profile_root() -> Option<PathBuf> {
     std::env::var("APPDATA").ok().map(PathBuf::from)
 }
 
-#[cfg(not(target_os = "windows"))]
+/// macOS: Electron keeps the profile under `~/Library/Application Support`.
+#[cfg(target_os = "macos")]
+fn profile_root() -> Option<PathBuf> {
+    Some(crate::macos::application_support())
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn profile_root() -> Option<PathBuf> {
     match std::env::var("XDG_CONFIG_HOME") {
         Ok(x) if !x.is_empty() => Some(PathBuf::from(x)),
@@ -671,12 +838,7 @@ fn profile_root() -> Option<PathBuf> {
 /// proxy *after* being patched would silently keep going through ours. Menu 1
 /// catches that only if they run it again; this runs at every relay start, which
 /// is every boot, so at worst they are back on their own proxy after a restart.
-pub fn ensure_proxy_env(ours: &str) -> Result<Outcome, String> {
-    if foreign_proxy(ours).is_some() {
-        // Theirs, not ours - and ours would win over it, so it has to go.
-        remove_proxy(ours, "")?;
-        return Ok(Outcome::AlreadySet);
-    }
+fn set_our_proxy_env(ours: &str) -> Result<Outcome, String> {
     if current_env(PROXY_ENV_VAR).is_some_and(|v| is_our_proxy_value(&v, ours)) {
         // Still ours and still current - but an old user-wide pair may be sitting
         // beside it, and this path is the one a rebooted machine takes.
@@ -686,6 +848,21 @@ pub fn ensure_proxy_env(ours: &str) -> Result<Outcome, String> {
         };
     }
     apply_proxy(ours, "")
+}
+
+pub fn ensure_proxy_env(ours: &str) -> Result<Outcome, String> {
+    if foreign_proxy(ours).is_some() {
+        // Theirs, not ours - and ours would win over it, so it has to go.
+        remove_proxy(ours, "")?;
+        return Ok(Outcome::AlreadySet);
+    }
+    set_our_proxy_env(ours)
+}
+
+/// Ensures `PROXY_ENV_VAR` points to the active PAID listener even if a foreign
+/// `HTTPS_PROXY` or `http.proxy` exists on the machine (which WFP would block anyway).
+pub fn ensure_paid_proxy_env(ours: &str) -> Result<Outcome, String> {
+    set_our_proxy_env(ours)
 }
 
 /// Takes our proxy variable off. `Ok(true)` when there was one and it was
@@ -703,46 +880,23 @@ pub fn remove_proxy_if_ours(url: &str, ca_path: &str) -> Result<bool, String> {
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) fn current_user_env(name: &str) -> Option<String> {
+    current_env_in(name, "User")
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn set_user_env(name: &str, value: Option<&str>) -> Result<(), String> {
+    set_env(name, value)
+}
+
+#[cfg(target_os = "windows")]
 fn current_env_in(name: &str, scope: &str) -> Option<String> {
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegGetValueW(key: usize, subkey: *const u16, value: *const u16, flags: u32,
-                        kind: *mut u32, data: *mut u8, size: *mut u32) -> i32;
-    }
-    let (root, subkey) = match scope {
-        "User" => (-2147483647isize as usize, "Environment"),
-        "Machine" => (-2147483646isize as usize, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"),
-        _ => return None,
-    };
-    let wide = |text: &str| text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();
-    let subkey = wide(subkey);
-    let name = wide(name);
-    // Чтение того же постоянного значения напрямую: три запуска PowerShell
-    // на один снимок занимали секунды. Кэша нет, чужие изменения видны сразу.
-    let flags = 0x00000002 | 0x00000004; // REG_SZ и REG_EXPAND_SZ, как в прежнем чтении .NET.
-    for _ in 0..3 {
-        let mut size = 0u32;
-        if unsafe { RegGetValueW(root, subkey.as_ptr(), name.as_ptr(), flags,
-                                std::ptr::null_mut(), std::ptr::null_mut(), &mut size) } != 0 {
-            return None;
-        }
-        if size == 0 || size > 1024 * 1024 {
-            return None;
-        }
-        let mut data = vec![0u16; (size as usize + 1) / 2];
-        let result = unsafe { RegGetValueW(root, subkey.as_ptr(), name.as_ptr(), flags,
-                                          std::ptr::null_mut(), data.as_mut_ptr().cast(), &mut size) };
-        if result == 234 { // Значение успело вырасти между двумя чтениями.
-            continue;
-        }
-        if result != 0 {
-            return None;
-        }
-        let end = data.iter().position(|c| *c == 0).unwrap_or(data.len());
-        let value = String::from_utf16_lossy(&data[..end]).trim().to_string();
-        return (!value.is_empty()).then_some(value);
-    }
-    None
+    let out = powershell(&format!(
+        "[Environment]::GetEnvironmentVariable('{}','{}')",
+        name, scope
+    ))?;
+    let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!value.is_empty()).then_some(value)
 }
 
 /// Whether an `HTTPS_PROXY` value is one this tool wrote.
@@ -762,7 +916,10 @@ fn current_env_in(name: &str, scope: &str) -> Option<String> {
 /// remove, never a foreign proxy to stand aside for. "Is it ours *and still
 /// current*" is `is_our_proxy_value`.
 fn is_ours_on_any_port(value: &str, url: &str) -> bool {
-    is_our_proxy_value(value, url) || is_our_proxy_value(value, &crate::proxy::default_url())
+    is_our_proxy_value(value, url)
+        || crate::proxy::all_our_urls()
+            .iter()
+            .any(|candidate| is_our_proxy_value(value, candidate))
 }
 
 fn is_our_proxy_value(value: &str, url: &str) -> bool {
@@ -831,12 +988,17 @@ fn set_env(name: &str, value: Option<&str>) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn current_env(name: &str) -> Option<String> {
-    current_env_in(name, "User")
+    let out = powershell(&format!(
+        "[Environment]::GetEnvironmentVariable('{}','User')",
+        name
+    ))?;
+    let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!value.is_empty()).then_some(value)
 }
 
 /// On Linux reads the process environment, the systemd user manager session,
 /// or the persistent environment.d drop-in.
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn current_env(name: &str) -> Option<String> {
     if let Ok(v) = std::env::var(name) {
         let trimmed = v.trim().to_string();
@@ -904,23 +1066,44 @@ pub fn proxy_env_value() -> Option<String> {
 #[allow(dead_code)]
 pub fn proxy_env_is_ours() -> bool {
     let ours = crate::proxy::proxy_url();
-    proxy_env_value().is_some_and(|v| is_our_proxy_value(&v, &ours))
+    proxy_env_value().is_some_and(|v| is_ours_on_any_port(&v, &ours))
+}
+
+#[allow(dead_code)]
+pub fn proxy_env_is_paid() -> bool {
+    proxy_env_value().is_some_and(|v| {
+        crate::proxy::all_paid_urls()
+            .iter()
+            .any(|candidate| is_our_proxy_value(&v, candidate))
+    })
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+pub fn remove_paid_proxy_env() -> Result<bool, String> {
+    if !proxy_env_is_paid() {
+        return Ok(false);
+    }
+    set_env(PROXY_ENV_VAR, None)?;
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "windows")]
+
+    /// The shell block is added once, is idempotent, keeps the user's own lines
+    /// and comes out again exactly as it went in.
     #[test]
-    fn native_registry_environment_matches_windows_user_environment() {
-        let output = powershell("[Environment]::GetEnvironmentVariable('TEMP','User')").unwrap();
-        let expected = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        assert_eq!(current_env_in("TEMP", "User"), (!expected.is_empty()).then_some(expected));
-        let output = powershell("[Environment]::GetEnvironmentVariable('Path','Machine')").unwrap();
-        let expected = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        assert_eq!(current_env_in("Path", "Machine"), (!expected.is_empty()).then_some(expected));
-        assert_eq!(current_env_in("net67_missing_env_test_73", "User"), None);
-        assert_eq!(current_env_in("TEMP", "Unknown"), None);
+    fn the_shell_block_round_trips() {
+        let block = format!("{SHELL_BEGIN}\nx\n{SHELL_END}\n");
+        let user = "export A=1\nalias l='ls'";
+        let added = rewrite_shell_block(user, Some(&block)).unwrap();
+        assert!(added.starts_with("export A=1\nalias l='ls'\n# >>>"));
+        assert_eq!(rewrite_shell_block(&added, Some(&block)), None);
+        let removed = rewrite_shell_block(&added, None).unwrap();
+        assert_eq!(removed, format!("{user}\n"));
+        assert_eq!(rewrite_shell_block("", None), None);
     }
 
     /// The user's own `http.proxy` is read as intent: set means set, empty or

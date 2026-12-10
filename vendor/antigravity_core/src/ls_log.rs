@@ -44,6 +44,21 @@ use std::time::Duration;
 /// preconditions too, and only this one is about where the request came from.
 const REGION_400: &str = "user location is not supported";
 
+/// The same refusal as it comes back from the sign-in call: `onboardUser` answers
+/// `403 PERMISSION_DENIED` with `reason: UNSUPPORTED_LOCATION` (Â«account is not
+/// currently available in your locationÂ»), not the 400 above - seen 2026-11-11
+/// on a fresh login through the group route, where the relay read nothing and
+/// kept the route that had just been refused. The JSON form is matched, once per
+/// refusal: the same word is repeated in the `API Error:` line after it.
+const REGION_403: &str = "\"reason\": \"unsupported_location\"";
+
+const INDIVIDUAL_ACCOUNT: &[u8] =
+    b"your current account is not eligible for gemini code assist for individuals";
+const ACCOUNT_LOCATION: &[u8] = b"not currently available in your location";
+pub const ACCOUNT_LOCATION_RECENT: Duration = Duration::from_secs(20 * 60);
+pub const ACCOUNT_LOCATION_NOTICE: &str =
+    "Google отклонил вход в Antigravity: доступ для личных аккаунтов в текущем регионе ограничен";
+
 /// A model answer, as the language server logs it: the generation call and the
 /// id of the response it got back, on one line. Both halves: `loadCodeAssist`
 /// and `fetchAvailableModels` are logged the same way on a refused session too,
@@ -56,11 +71,41 @@ const ANSWER_ID: &str = "responseid:";
 /// language server on every retry of the turn. Not the gate and not the route -
 /// the request got past both - so the only thing that helps is another model.
 const OVERLOAD_503: &str = "unavailable (code 503)";
-/// The same condition under the other names Google gives it: a quota-style 429
-/// and the text the client shows the user (`Our servers are experiencing high
-/// traffic`). Either way the request got past the gate and the route.
+/// The account ran out of tokens or credits: `RESOURCE_EXHAUSTED (code 429)`.
+/// Like 503, the request got past the gate and the route, so the card must not
+/// blame the bypass, and must name token/credit limit exhaustion rather than
+/// server overload.
 const OVERLOAD_429: &str = "resource_exhausted (code 429)";
 const OVERLOAD_TRAFFIC: &str = "experiencing high traffic";
+/// Google blocked the turn or action via its safety / prohibited-content policy
+/// (`FINISH_REASON_PROHIBITED_CONTENT`, `The response was blocked by content safety
+/// filters.`, etc.). The request reached Google and is not an Unlocker or PAID failure.
+const SAFETY_MARKERS: &[&str] = &[
+    "blocked by content safety filters",
+    "flagged as potentially unsafe",
+    "finish_reason_prohibited_content",
+    "finish_reason_generated_content_safety",
+    "finish_reason_generated_content_prohibited",
+    "finish_reason_generated_audio_safety",
+    "finish_reason_generated_image_safety",
+    "finish_reason_generated_video_safety",
+    "finish_reason_generated_content_blocklist",
+    "finish_reason_blocklist",
+    "finish_reason_input_minor_safety",
+    "finish_reason_output_minor_safety",
+    "finish_reason_input_identifiable_person_safety",
+    "finish_reason_input_speech_safety",
+    "finish_reason_output_audio_safety",
+    "finish_reason_image_prohibited_input_content",
+    "finish_reason_image_recitation",
+    "granular_finish_reason_blocklist",
+    "granular_finish_reason_recitation",
+    "\"finishreason\": \"safety\"",
+    "\"finishreason\": \"prohibited_content\"",
+    "\"finishreason\": \"blocklist\"",
+    "\"blockreason\": \"safety\"",
+    "\"blockreason\": \"prohibited_content\"",
+];
 /// Google's own fault, not a capacity one: `INTERNAL (code 500)`. Counted for
 /// the report only - the card does not tell anyone to pick another model for it.
 const SERVER_500: &str = "internal (code 500)";
@@ -79,6 +124,11 @@ const UNAUTH_401: &str = "unauthenticated (code 401)";
 const DROP_ATTEMPT: &str = "attempt";
 const DROP_FAILED: &str = "failed (";
 const DROP_STREAM_EOF: &str = "stream reading error: unexpected eof";
+/// What the client's retries say once the first EOF has killed its connection
+/// to our proxy: attempts 2..N fail on `write tcp …: use of closed network
+/// connection`, never EOF again. Counting only EOF left the streak at 1 for six
+/// attempts and the dead route in place (2026-10-15).
+const DROP_CLOSED_CONN: &str = "use of closed network connection";
 
 /// Longest slice of appended log read in one pass. Anything beyond it is a log
 /// that grew by megabytes between two passes, which is not a session anyone is
@@ -93,10 +143,14 @@ const MAX_PRODUCTS: usize = 8;
 /// Where each watched file was read up to.
 static OFFSETS: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
 
-/// The gate host each file last named in a `URL:` line, carried across passes:
-/// a refusal line names no host, and the call it refused was logged in an
-/// earlier chunk more often than not.
-static LAST_HOST: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
+#[derive(Default)]
+struct LogContext {
+    host: Option<String>,
+    /// The pretty-printed error can be split across reads between its message and reason.
+    account_location_body: bool,
+}
+
+static LOG_CONTEXT: Mutex<Option<HashMap<PathBuf, LogContext>>> = Mutex::new(None);
 
 /// Whether the first pass has run. Files found on it hold history and are taken
 /// from their end; a file that *appears* later is a new session - an IDE launch,
@@ -115,6 +169,9 @@ pub struct Tally {
     /// How long ago the newest refusal was stamped. `None` when there was none,
     /// or its stamp could not be placed against the clock.
     pub refused_ago: Option<Duration>,
+    pub account_location: usize,
+    /// Account-location JSON reasons included in `refusals` for route attribution.
+    pub account_location_refusals: usize,
     /// Model answers: one line per answer that started streaming.
     pub answers: usize,
     pub answered_ago: Option<Duration>,
@@ -128,26 +185,39 @@ pub struct Tally {
     pub drops: usize,
     pub dropped_ago: Option<Duration>,
     pub dropped_host: Option<String>,
+    /// Direct socket attempts blocked by Windows WFP (error 10013 / WSAEACCES).
+    pub direct_blocked_10013: usize,
+    pub direct_blocked_ago: Option<Duration>,
 }
 
 impl Tally {
     pub fn is_empty(&self) -> bool {
-        self.refusals == 0 && self.answers == 0 && self.drops == 0
+        self.refusals == 0
+            && self.account_location == 0
+            && self.answers == 0
+            && self.drops == 0
+            && self.direct_blocked_10013 == 0
     }
 
     fn add(&mut self, other: Tally) {
         self.refusals += other.refusals;
         self.answers += other.answers;
         self.drops += other.drops;
-        if other.dropped_ago.is_some() && newer(self.dropped_ago, other.dropped_ago) == other.dropped_ago {
+        self.direct_blocked_10013 += other.direct_blocked_10013;
+        if other.dropped_ago.is_some()
+            && newer(self.dropped_ago, other.dropped_ago) == other.dropped_ago
+        {
             self.dropped_host = other.dropped_host.clone();
         } else if self.dropped_host.is_none() {
             self.dropped_host = other.dropped_host.clone();
         }
         self.dropped_ago = newer(self.dropped_ago, other.dropped_ago);
+        self.direct_blocked_ago = newer(self.direct_blocked_ago, other.direct_blocked_ago);
         // The host goes with whichever event is newer - an unplaceable one
         // (no age) never displaces a placed one.
-        if other.refused_ago.is_some() && newer(self.refused_ago, other.refused_ago) == other.refused_ago {
+        if other.refused_ago.is_some()
+            && newer(self.refused_ago, other.refused_ago) == other.refused_ago
+        {
             self.refused_host = other.refused_host.clone();
         } else if self.refused_host.is_none() {
             self.refused_host = other.refused_host.clone();
@@ -182,7 +252,10 @@ pub fn poll() -> Vec<(PathBuf, Tally)> {
     let offsets = guard.get_or_insert_with(HashMap::new);
     let now = crate::utils::local_clock();
     let started = FIRST_PASS_DONE.swap(true, std::sync::atomic::Ordering::Relaxed);
-    let mut hosts = LAST_HOST.lock().ok();
+    let Ok(mut contexts) = LOG_CONTEXT.lock() else {
+        return out;
+    };
+    let contexts = contexts.get_or_insert_with(HashMap::new);
     for path in candidate_logs() {
         let first_sight = !offsets.contains_key(&path);
         // A file new since the first pass is read from its start (see above).
@@ -190,13 +263,8 @@ pub fn poll() -> Vec<(PathBuf, Tally)> {
             None if started => Some(0),
             other => other,
         };
-        let mut last_host = hosts
-            .as_mut()
-            .and_then(|h| h.get_or_insert_with(HashMap::new).get(&path).cloned());
-        let (next, tally) = scan(&path, from, now, &mut last_host);
-        if let (Some(h), Some(host)) = (hosts.as_mut(), last_host) {
-            h.get_or_insert_with(HashMap::new).insert(path.clone(), host);
-        }
+        let context = contexts.entry(path.clone()).or_default();
+        let (next, tally) = scan(&path, from, now, context);
         offsets.insert(path.clone(), next);
         if (!first_sight || started) && !tally.is_empty() {
             out.push((path, tally));
@@ -215,7 +283,7 @@ fn scan(
     path: &Path,
     from: Option<u64>,
     now: Option<crate::utils::LocalClock>,
-    last_host: &mut Option<String>,
+    context: &mut LogContext,
 ) -> (u64, Tally) {
     let Ok(len) = fs::metadata(path).map(|m| m.len()) else {
         return (from.unwrap_or(0), Tally::default());
@@ -225,12 +293,16 @@ fn scan(
         return (len, Tally::default());
     };
     // Shrunk means rotated or restarted, and everything in it is new.
+    if len < from {
+        *context = LogContext::default();
+    }
     let mut start = if len < from { 0 } else { from };
     if len == start {
         return (len, Tally::default());
     }
     if len - start > MAX_READ {
         start = len - MAX_READ;
+        context.account_location_body = false;
     }
     let Ok(mut f) = File::open(path) else {
         return (from, Tally::default());
@@ -251,7 +323,7 @@ fn scan(
         return (start, Tally::default());
     };
     let complete = &buf[..=last_nl];
-    (start + last_nl as u64 + 1, tally(complete, now, last_host))
+    (start + last_nl as u64 + 1, tally(complete, now, context))
 }
 
 /// Refusals and answers in a stretch of complete lines, with the newest of each
@@ -259,18 +331,35 @@ fn scan(
 fn tally(
     chunk: &[u8],
     now: Option<crate::utils::LocalClock>,
-    last_host: &mut Option<String>,
+    context: &mut LogContext,
 ) -> Tally {
     let mut out = Tally::default();
     for line in chunk.split(|b| *b == b'\n') {
         let named = url_host(line);
         if named.is_some() {
-            *last_host = named.clone();
+            context.host = named.clone();
+        }
+        if context.account_location_body
+            && parse_stamp(&String::from_utf8_lossy(line)).is_some()
+        {
+            context.account_location_body = false;
+        }
+        if contains_ci(line, b"\"message\":") {
+            context.account_location_body = is_account_location_message(line);
+        }
+        if is_account_location_error(line) {
+            out.account_location += 1;
+            continue;
         }
         let refusals = count_refusals(line);
+        if context.account_location_body && contains_ci(line, REGION_403.as_bytes()) {
+            context.account_location_body = false;
+            out.account_location_refusals += refusals;
+        }
         let answered = is_answer(line);
         let dropped = is_stream_drop(line);
-        if refusals == 0 && !answered && !dropped {
+        let direct_blocked = is_direct_blocked_10013(line);
+        if refusals == 0 && !answered && !dropped && !direct_blocked {
             continue;
         }
         let ago = now.and_then(|now| {
@@ -283,7 +372,7 @@ fn tally(
             out.add(Tally {
                 refusals,
                 refused_ago: ago,
-                refused_host: last_host.clone(),
+                refused_host: context.host.clone(),
                 ..Tally::default()
             });
         }
@@ -291,7 +380,7 @@ fn tally(
             out.add(Tally {
                 drops: 1,
                 dropped_ago: ago,
-                dropped_host: last_host.clone(),
+                dropped_host: context.host.clone(),
                 ..Tally::default()
             });
         }
@@ -299,7 +388,14 @@ fn tally(
             out.add(Tally {
                 answers: 1,
                 answered_ago: ago,
-                answered_host: named.or_else(|| last_host.clone()),
+                answered_host: named.or_else(|| context.host.clone()),
+                ..Tally::default()
+            });
+        }
+        if direct_blocked {
+            out.add(Tally {
+                direct_blocked_10013: 1,
+                direct_blocked_ago: ago,
                 ..Tally::default()
             });
         }
@@ -321,13 +417,32 @@ fn url_host(line: &[u8]) -> Option<String> {
     crate::proxy::is_gate_host(&host).then_some(host)
 }
 
+/// Whether a line is a direct `dial tcp` rejected locally by Windows WFP (WSAEACCES / 10013).
+fn is_direct_blocked_10013(line: &[u8]) -> bool {
+    if !contains_ci(line, b"dial tcp ") || contains_ci(line, b"proxyconnect") {
+        return false;
+    }
+    const MARKERS_10013: &[&str] = &[
+        "forbidden by its access permissions",
+        "запрещенным правами доступа",
+        "запрещённым правами доступа",
+        "попытка доступа к сокету",
+        "10013",
+    ];
+    contains_ci(line, b"connectex:")
+        && MARKERS_10013
+            .iter()
+            .any(|needle| contains_ci(line, needle.as_bytes()))
+}
+
 /// Whether a line is one failed generation attempt the connection died under.
 fn is_stream_drop(line: &[u8]) -> bool {
     if !(contains_ci(line, DROP_ATTEMPT.as_bytes()) && contains_ci(line, DROP_FAILED.as_bytes())) {
         return false;
     }
     contains_ci(line, DROP_STREAM_EOF.as_bytes())
-        || (contains_ci(line, ANSWER_CALL.as_bytes()) && contains_ci(line, b"eof"))
+        || (contains_ci(line, ANSWER_CALL.as_bytes())
+            && (contains_ci(line, b"eof") || contains_ci(line, DROP_CLOSED_CONN.as_bytes())))
 }
 
 /// Whether a line is a model answer that started streaming.
@@ -336,14 +451,34 @@ fn is_answer(line: &[u8]) -> bool {
 }
 
 fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
-    hay.len() >= needle.len() && hay.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+    hay.len() >= needle.len()
+        && hay
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn is_account_location_message(line: &[u8]) -> bool {
+    contains_ci(line, INDIVIDUAL_ACCOUNT) && contains_ci(line, ACCOUNT_LOCATION)
+}
+
+fn is_account_location_error(line: &[u8]) -> bool {
+    // The stamped API Error repeats the JSON body on one line.
+    contains_ci(line, b"api error: {error:{message:")
+        && is_account_location_message(line)
+        && contains_ci(line, b"reason:unsupported_location")
 }
 
 /// Occurrences of the refusal in a chunk of log, case-insensitively. Byte-wise,
 /// because the log is a stream of glog lines that a partial last line may cut
 /// anywhere, and a UTF-8 boundary is not something worth failing on.
 fn count_refusals(buf: &[u8]) -> usize {
-    let needle = REGION_400.as_bytes();
+    [REGION_400, REGION_403]
+        .iter()
+        .map(|n| count_needle(buf, n.as_bytes()))
+        .sum()
+}
+
+fn count_needle(buf: &[u8], needle: &[u8]) -> usize {
     if buf.len() < needle.len() {
         return 0;
     }
@@ -361,7 +496,8 @@ fn count_refusals(buf: &[u8]) -> usize {
 /// matched by prefix rather than listed, so a rebranded build is picked up too.
 /// The CLI (`agy`) writes `~\.gemini\antigravity-cli\log\cli-<stamp>.log`, one
 /// per session, in the same glog format - found 2026-09-18, and watched from
-/// 2.14.0_1 on (before that "CLI log location unknown").
+/// 2.14.0_1 on (before that "CLI log location unknown"). The VS Code
+/// extension's backend writes the same files under `~\.geminintigravity\log`.
 /// Public because the window holds the list rather than rebuilding it: this
 /// walks `%APPDATA%` and then the IDE's `logs` folder, which has one sub-folder
 /// per launch, and a window ticking every three seconds must not do that.
@@ -396,18 +532,28 @@ pub fn candidate_logs() -> Vec<PathBuf> {
             }
         }
     }
-    if let Some(cli) = newest_cli_log() {
-        out.push(cli);
+    for app_dir in CLI_APP_DIRS {
+        if let Some(cli) = newest_cli_log(app_dir) {
+            out.push(cli);
+        }
     }
     out
 }
 
-/// The CLI's current session log: the newest `cli-*.log`.
-fn newest_cli_log() -> Option<PathBuf> {
+/// `~/.gemini/<dir>/log` folders the `agy` backend writes `cli-<stamp>.log` to.
+/// `antigravity-cli` is the CLI's own; `antigravity` is the backend the VS Code
+/// extension (and IDE 2.6.0) downloads to `~/.gemini/bin` and starts as
+/// `agy --hub --app_data_dir=antigravity` - measured 2026-11-07: its model
+/// answers (`streamGenerateContent … ResponseID:`) and region refusals land
+/// there, in the same glog format, and nowhere else.
+const CLI_APP_DIRS: [&str; 2] = ["antigravity-cli", "antigravity"];
+
+/// One backend's current session log: the newest `cli-*.log` in its folder.
+fn newest_cli_log(app_dir: &str) -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
     let dir = PathBuf::from(home)
         .join(".gemini")
-        .join("antigravity-cli")
+        .join(app_dir)
         .join("log");
     fs::read_dir(dir)
         .ok()?
@@ -446,7 +592,13 @@ fn profile_root() -> Option<PathBuf> {
 
 /// Linux keeps the same layout under `~/.config`; nothing tails it there yet
 /// because the DNS layer it would steer is not ported, but the path is right.
-#[cfg(not(target_os = "windows"))]
+/// macOS: Electron keeps the profile under `~/Library/Application Support`.
+#[cfg(target_os = "macos")]
+fn profile_root() -> Option<PathBuf> {
+    Some(crate::macos::application_support())
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn profile_root() -> Option<PathBuf> {
     match std::env::var("XDG_CONFIG_HOME") {
         Ok(x) if !x.is_empty() => Some(PathBuf::from(x)),
@@ -511,32 +663,62 @@ pub struct History {
     pub refused: Option<Sighting>,
     /// The newest model answer inside `horizon`, and how many.
     pub answered: Option<Sighting>,
+    /// Wall-clock `second_of_day` parsed directly from the newest `answered` log line.
+    pub answered_stamp: Option<u32>,
+    /// Model generation requests whose connections closed inside `horizon`.
+    pub dropped: Option<Sighting>,
     /// The newest account-verification demand inside `horizon`.
     pub verify: Option<Verification>,
     /// Google out of capacity for the chosen model (503) inside `recent`.
     pub overloaded: Option<Overload>,
     /// The account's credentials refused (401) inside `recent`.
     pub unauthorized: Option<Sighting>,
+    /// Sign-in refused for the individual account's location.
+    pub account_location: Option<Sighting>,
     /// Every Google-side failure (503, 429, 500, "high traffic") inside
     /// `horizon`: the newest and how many. The report's 12 h line; `overloaded`
     /// is the ten-minute one the card is drawn from.
     pub server_errors: Option<Sighting>,
+    /// Direct socket blocked locally by Windows WFP (error 10013) inside `recent`.
+    pub direct_blocked_10013: Option<Sighting>,
 }
 
-/// The newest 503 "no capacity" a client log carries, and for which model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverloadKind {
+    Capacity,
+    Quota,
+    Safety,
+}
+
+/// The newest 503 "no capacity", 429 token/credit exhaustion, or Google
+/// content-safety block a client log carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Overload {
     pub ago: Duration,
     pub count: usize,
+    pub kind: OverloadKind,
     /// The model named in the newest line; empty when the line names none.
     pub model: String,
 }
 
-/// A line that says Google had no room for the request.
-fn is_overload(line: &[u8]) -> bool {
-    [OVERLOAD_503, OVERLOAD_429, OVERLOAD_TRAFFIC]
+/// Classifies a line where Google rejected the request due to capacity, quota,
+/// or content-safety filtering.
+fn overload_kind(line: &[u8]) -> Option<OverloadKind> {
+    if [OVERLOAD_503, OVERLOAD_TRAFFIC]
         .iter()
         .any(|n| contains_ci(line, n.as_bytes()))
+    {
+        Some(OverloadKind::Capacity)
+    } else if contains_ci(line, OVERLOAD_429.as_bytes()) {
+        Some(OverloadKind::Quota)
+    } else if SAFETY_MARKERS
+        .iter()
+        .any(|n| contains_ci(line, n.as_bytes()))
+    {
+        Some(OverloadKind::Safety)
+    } else {
+        None
+    }
 }
 
 /// The model a 503 line names (`… for model <name> on the server`).
@@ -577,13 +759,30 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
         for line in text.lines() {
             let refusals = count_refusals(line.as_bytes());
             let answered = is_answer(line.as_bytes());
-            let overloaded = is_overload(line.as_bytes());
-            let server_error = overloaded || contains_ci(line.as_bytes(), SERVER_500.as_bytes());
+            let dropped = is_stream_drop(line.as_bytes());
+            let overload = overload_kind(line.as_bytes());
+            let server_error = matches!(
+                overload,
+                Some(OverloadKind::Capacity | OverloadKind::Quota)
+            ) || contains_ci(line.as_bytes(), SERVER_500.as_bytes());
             let unauthorized = contains_ci(line.as_bytes(), UNAUTH_401.as_bytes());
-            if refusals == 0 && !answered && !server_error && !unauthorized {
+            let account_location = is_account_location_error(line.as_bytes());
+            let direct_blocked = is_direct_blocked_10013(line.as_bytes());
+            if refusals == 0
+                && !answered
+                && !dropped
+                && overload.is_none()
+                && !server_error
+                && !unauthorized
+                && !account_location
+                && !direct_blocked
+            {
                 continue;
             }
-            let Some(ago) = parse_stamp(line).and_then(|at| age_secs(at, now)) else {
+            let Some(stamp) = parse_stamp(line) else {
+                continue;
+            };
+            let Some(ago) = age_secs(stamp, now) else {
                 continue;
             };
             let ago = Duration::from_secs(ago as u64);
@@ -593,24 +792,32 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
             if server_error {
                 bump(&mut out.server_errors, ago, 1);
             }
-            if overloaded && ago <= recent {
-                let newest = out.overloaded.as_ref().is_none_or(|o| ago <= o.ago);
-                let o = out.overloaded.get_or_insert(Overload {
-                    ago,
-                    count: 0,
-                    model: String::new(),
-                });
-                o.count += 1;
-                if newest {
-                    o.ago = ago;
-                    let model = overload_model(line.as_bytes());
-                    if !model.is_empty() {
-                        o.model = model;
+            if let Some(kind) = overload {
+                if ago <= recent {
+                    let newest = out.overloaded.as_ref().is_none_or(|o| ago <= o.ago);
+                    let o = out.overloaded.get_or_insert(Overload {
+                        ago,
+                        count: 0,
+                        kind,
+                        model: String::new(),
+                    });
+                    o.count += 1;
+                    if newest {
+                        let kind_changed = o.kind != kind;
+                        o.ago = ago;
+                        o.kind = kind;
+                        let model = overload_model(line.as_bytes());
+                        if kind_changed || !model.is_empty() {
+                            o.model = model;
+                        }
                     }
                 }
             }
             if unauthorized && ago <= recent {
                 bump(&mut out.unauthorized, ago, 1);
+            }
+            if account_location && ago <= ACCOUNT_LOCATION_RECENT {
+                bump(&mut out.account_location, ago, 1);
             }
             if refusals > 0 {
                 bump(&mut out.refused, ago, refusals);
@@ -619,7 +826,16 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> Histor
                 }
             }
             if answered {
+                if out.answered.is_none_or(|s| ago <= s.ago) {
+                    out.answered_stamp = Some(stamp.2);
+                }
                 bump(&mut out.answered, ago, 1);
+            }
+            if dropped {
+                bump(&mut out.dropped, ago, 1);
+            }
+            if direct_blocked && ago <= recent {
+                bump(&mut out.direct_blocked_10013, ago, 1);
             }
         }
         if let Some(v) = newest_verification(&text, now, horizon) {
@@ -652,7 +868,10 @@ fn newest_matching(
             // one some future build writes differently. Either way it cannot be
             // placed in time, and an unplaceable refusal is not evidence of
             // anything happening *now*.
-            let Some(ago) = parse_stamp(line).and_then(|at| age_secs(at, now)) else {
+            let Some(stamp) = parse_stamp(line) else {
+                continue;
+            };
+            let Some(ago) = age_secs(stamp, now) else {
                 continue;
             };
             let ago = Duration::from_secs(ago as u64);
@@ -1043,6 +1262,26 @@ mod tests {
         f.write_all(text.as_bytes()).expect("write");
     }
 
+    #[test]
+    fn the_sign_in_refusal_403_counts_as_a_region_refusal() {
+        let body = b"{
+  \"error\": {
+    \"code\": 403,
+    \"status\": \"PERMISSION_DENIED\",
+    \"details\": [
+      {
+        \"reason\": \"UNSUPPORTED_LOCATION\",
+        \"domain\": \"cloudaicompanion.googleapis.com\"
+      }
+    ]
+  }
+}
+API Error: {Reason:UNSUPPORTED_LOCATION}
+";
+        assert_eq!(count_refusals(body), 1);
+        assert_eq!(count_refusals(b"PERMISSION_DENIED (code 403): You do not have a valid license"), 0);
+    }
+
     const REFUSAL: &str = "E0901 15:09:24.614939 1 stream_handler.go:101] FAILED_PRECONDITION (code 400): User location is not supported for the API use.\n";
     const NOISE: &str = "I0901 15:09:24.639090 1 server.go:427] Setting GOMAXPROCS to 4\n";
 
@@ -1068,8 +1307,31 @@ mod tests {
         assert_eq!(count_refusals(b""), 0);
     }
 
+    #[test]
+    fn account_location_error_is_distinct_from_the_region_gate() {
+        let mut context = LogContext::default();
+        let message = "Your current account is not eligible for Gemini Code Assist for individuals because it is not currently available in your location.";
+        let body = format!("    \"message\": \"{message}\",\n");
+        let reason = "        \"reason\": \"UNSUPPORTED_LOCATION\",\n";
+        let parsed = format!(
+            "E1204 02:59:28.546543 1136 error_parsing.go:93] API Error: {{Error:{{Message:{message} Details:[{{Reason:UNSUPPORTED_LOCATION}}]}}}}\n"
+        );
+        assert!(tally(body.as_bytes(), None, &mut context).is_empty());
+        let body_hits = tally(reason.as_bytes(), None, &mut context);
+        assert_eq!(body_hits.refusals, 1);
+        assert_eq!(body_hits.account_location_refusals, 1);
+        assert_eq!(body_hits.account_location, 0);
+
+        let chunk = format!("{parsed}{REFUSAL}");
+        let hits = tally(chunk.as_bytes(), None, &mut context);
+        assert_eq!(hits.account_location, 1);
+        assert_eq!(hits.refusals, 1);
+        assert_eq!(tally(reason.as_bytes(), None, &mut context).refusals, 1);
+        assert!(!is_account_location_error(b"Gemini Code Assist for individuals"));
+    }
+
     fn refusals_in(path: &Path, from: Option<u64>) -> (u64, usize) {
-        let (off, t) = scan(path, from, None, &mut None);
+        let (off, t) = scan(path, from, None, &mut LogContext::default());
         (off, t.refusals)
     }
 
@@ -1098,7 +1360,11 @@ mod tests {
         append(&path, &REFUSAL[cut..]);
         let (off4, hits) = refusals_in(&path, Some(off3));
         assert_eq!(hits, 1, "the halves must be read together");
-        assert_eq!(refusals_in(&path, Some(off4)), (off4, 0), "and not counted again");
+        assert_eq!(
+            refusals_in(&path, Some(off4)),
+            (off4, 0),
+            "and not counted again"
+        );
         let _ = fs::remove_file(&path);
     }
 
@@ -1145,11 +1411,11 @@ mod tests {
         assert!(parse_stamp(DESKTOP_OK).is_some());
         assert!(parse_stamp(CLI_OK).is_some());
 
-        let mut host = None;
+        let mut context = LogContext::default();
         let t = tally(
             format!("{DESKTOP_OK}\n{LOAD}\n{REFUSAL}{CLI_OK}\n").as_bytes(),
             Some(clock(9, 18, 18, 57, 0)),
-            &mut host,
+            &mut context,
         );
         assert_eq!(t.answers, 2);
         assert_eq!(t.refusals, 1);
@@ -1159,11 +1425,23 @@ mod tests {
         assert_eq!(t.refused_ago, None);
         // Hosts: the answer names its own; the refusal takes the last URL line
         // before it, the `loadCodeAssist` one.
-        assert_eq!(t.answered_host.as_deref(), Some("daily-cloudcode-pa.googleapis.com"));
-        assert_eq!(t.refused_host.as_deref(), Some("daily-cloudcode-pa.googleapis.com"));
-        assert_eq!(host.as_deref(), Some("daily-cloudcode-pa.googleapis.com"));
+        assert_eq!(
+            t.answered_host.as_deref(),
+            Some("daily-cloudcode-pa.googleapis.com")
+        );
+        assert_eq!(
+            t.refused_host.as_deref(),
+            Some("daily-cloudcode-pa.googleapis.com")
+        );
+        assert_eq!(
+            context.host.as_deref(),
+            Some("daily-cloudcode-pa.googleapis.com")
+        );
         // A URL line for some other host is not a gate host and changes nothing.
-        assert_eq!(url_host(b"I0918 x] URL: https://oauth2.googleapis.com/token"), None);
+        assert_eq!(
+            url_host(b"I0918 x] URL: https://oauth2.googleapis.com/token"),
+            None
+        );
         assert_eq!(
             url_host(b"I0918 x] URL: https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist Trace"),
             Some("cloudcode-pa.googleapis.com".to_string())
@@ -1255,19 +1533,51 @@ mod tests {
             )
         };
         let path = temp_log("history");
-        let refusal = "FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
+        let refusal =
+            "FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
         let answer = "URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: 0x1 ResponseID: abc";
-        append(&path, &format!("{}{}
-", stamp(1800, 'E'), refusal));
-        append(&path, &format!("{}{}
-", stamp(900, 'I'), answer));
-        append(&path, &format!("{}{}
-", stamp(120, 'E'), refusal));
-        append(&path, &format!("{}{}
-", stamp(60, 'E'), refusal));
+        append(
+            &path,
+            &format!(
+                "{}{}
+",
+                stamp(1800, 'E'),
+                refusal
+            ),
+        );
+        append(
+            &path,
+            &format!(
+                "{}{}
+",
+                stamp(900, 'I'),
+                answer
+            ),
+        );
+        append(
+            &path,
+            &format!(
+                "{}{}
+",
+                stamp(120, 'E'),
+                refusal
+            ),
+        );
+        append(
+            &path,
+            &format!(
+                "{}{}
+",
+                stamp(60, 'E'),
+                refusal
+            ),
+        );
         let files = [path.clone()];
         let h = history(&files, Duration::from_secs(600), Duration::from_secs(3600));
-        assert_eq!(h.refused_recent, newest_refusal(&files, Duration::from_secs(600)));
+        assert_eq!(
+            h.refused_recent,
+            newest_refusal(&files, Duration::from_secs(600))
+        );
         assert_eq!(h.refused, newest_refusal(&files, Duration::from_secs(3600)));
         assert_eq!(h.answered, newest_answer(&files, Duration::from_secs(3600)));
         assert_eq!(h.refused_recent.map(|s| s.count), Some(2));
@@ -1305,7 +1615,10 @@ mod tests {
         assert_eq!(parse_stamp(IDE_LINE), expected);
         // The IDE's own `2026-09-12 03:57:46.735` must not be mistaken for it:
         // what is read is the language server's stamp, inside the wrapper.
-        assert_eq!(parse_stamp("2026-09-12 03:57:46.735 [info] [LS Main] Args"), None);
+        assert_eq!(
+            parse_stamp("2026-09-12 03:57:46.735 [info] [LS Main] Args"),
+            None
+        );
         // And a stamp-shaped run deep inside a message is out of reach.
         let deep = format!("{}E0102 03:04:05.000000 x", "y".repeat(HEADER_SEARCH));
         assert_eq!(parse_stamp(&deep), None);
@@ -1452,10 +1765,10 @@ mod tests {
         assert_eq!(verify_in(old), None);
     }
 
-    /// A 503 and a 401 are read out with the newest 503's model, and only
-    /// inside the recent window.
+    /// Capacity and authentication errors use the recent window, while a
+    /// generation drop can supersede an answer over the full history window.
     #[test]
-    fn history_reads_overload_and_unauthorized() {
+    fn history_reads_overload_unauthorized_and_generation_drops() {
         let Some(now) = crate::utils::local_clock() else {
             return;
         };
@@ -1474,20 +1787,55 @@ mod tests {
             )
         };
         let path = temp_log("overload");
-        let busy = |m: &str| format!("Run: attempt 1 failed (UNAVAILABLE (code 503): No capacity available for model {m} on the server), retrying in 4s\n");
+        let busy = |m: &str| {
+            format!("Run: attempt 1 failed (UNAVAILABLE (code 503): No capacity available for model {m} on the server), retrying in 4s\n")
+        };
         append(&path, &format!("{}{}", stamp(1500), busy("old-model")));
-        append(&path, &format!("{}{}", stamp(200), busy("gemini-3.6-flash-high")));
-        append(&path, &format!("{}{}", stamp(100), busy("gemini-3.8-flash-high")));
-        append(&path, &format!("{}UNAUTHENTICATED (code 401): Request had invalid authentication credentials.\n", stamp(50)));
-        append(&path, &format!("{}UNAUTHENTICATED (code 401): Request had invalid authentication credentials.\n", stamp(40)));
+        append(
+            &path,
+            &format!("{}{}", stamp(200), busy("gemini-3.6-flash-high")),
+        );
+        append(
+            &path,
+            &format!("{}{}", stamp(100), busy("gemini-3.8-flash-high")),
+        );
+        append(
+            &path,
+            &format!(
+                "{}UNAUTHENTICATED (code 401): Request had invalid authentication credentials.\n",
+                stamp(50)
+            ),
+        );
+        append(
+            &path,
+            &format!(
+                "{}UNAUTHENTICATED (code 401): Request had invalid authentication credentials.\n",
+                stamp(40)
+            ),
+        );
+        append(
+            &path,
+            &format!(
+                "{}Run: attempt 1 failed (request failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\": EOF), retrying in 4s\n",
+                stamp(1200)
+            ),
+        );
 
-        let h = history(std::slice::from_ref(&path), Duration::from_secs(600), Duration::from_secs(3600));
+        let h = history(
+            std::slice::from_ref(&path),
+            Duration::from_secs(600),
+            Duration::from_secs(3600),
+        );
         let o = h.overloaded.expect("two 503s inside the window");
         assert_eq!(o.count, 2, "the 25-minute-old one is outside it");
+        assert_eq!(o.kind, OverloadKind::Capacity);
         assert_eq!(o.model, "gemini-3.8-flash-high");
         assert!((95..=115).contains(&o.ago.as_secs()), "{:?}", o.ago);
         let u = h.unauthorized.expect("two 401s");
         assert_eq!(u.count, 2);
+        let d = h.dropped.expect("generation drop inside history window");
+        assert_eq!(d.count, 1);
+        assert!(d.ago > Duration::from_secs(600));
         assert!(h.refused.is_none() && h.answered.is_none());
         let _ = fs::remove_file(&path);
     }
@@ -1504,12 +1852,49 @@ mod tests {
         assert!(!is_stream_drop(b"Run: attempt 1 failed (INTERNAL (code 500): Internal error encountered.), retrying in 4s"));
     }
 
+    /// Field log 2026-10-15: one EOF, then five retries each failing on the
+    /// client's own dead socket to our proxy - the streak must keep growing.
+    #[test]
+    fn a_closed_connection_retry_is_a_drop_too() {
+        let a = b"Run: attempt 2 failed (request failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\": write tcp 127.0.0.1:1834->127.0.0.1:53129: use of closed network connection), retrying in 6.9s";
+        assert!(is_stream_drop(a));
+        assert!(!is_stream_drop(b"Run: attempt 2 failed (request failed: Post \".../fetchAvailableModels\": write tcp 127.0.0.1:1->127.0.0.1:2: use of closed network connection), retrying in 4s"));
+    }
+
     #[test]
     fn overload_names_and_server_errors() {
-        assert!(is_overload(b"Run: attempt 2 failed (RESOURCE_EXHAUSTED (code 429): quota)"));
-        assert!(is_overload(b"Error Our servers are experiencing high traffic right now"));
-        assert!(!is_overload(b"Run: attempt 1 failed (INTERNAL (code 500): Internal error encountered.)"));
-        assert!(contains_ci(b"attempt 1 failed (INTERNAL (code 500): x", SERVER_500.as_bytes()));
+        assert_eq!(
+            overload_kind(b"Run: attempt 2 failed (RESOURCE_EXHAUSTED (code 429): quota)"),
+            Some(OverloadKind::Quota)
+        );
+        assert_eq!(
+            overload_kind(b"Run: attempt 1 failed (UNAVAILABLE (code 503): No capacity)"),
+            Some(OverloadKind::Capacity)
+        );
+        assert_eq!(
+            overload_kind(b"Error Our servers are experiencing high traffic right now"),
+            Some(OverloadKind::Capacity)
+        );
+        assert_eq!(
+            overload_kind(b"Run: attempt 1 failed (INTERNAL (code 500): Internal error encountered.)"),
+            None
+        );
+        assert_eq!(
+            overload_kind(b"The response was blocked by content safety filters."),
+            Some(OverloadKind::Safety)
+        );
+        assert_eq!(
+            overload_kind(b"stream ended with FINISH_REASON_PROHIBITED_CONTENT"),
+            Some(OverloadKind::Safety)
+        );
+        assert_eq!(
+            overload_kind(b"This action has been flagged as potentially unsafe."),
+            Some(OverloadKind::Safety)
+        );
+        assert!(contains_ci(
+            b"attempt 1 failed (INTERNAL (code 500): x",
+            SERVER_500.as_bytes()
+        ));
     }
 
     #[test]
@@ -1518,6 +1903,19 @@ mod tests {
             overload_model(b"(UNAVAILABLE (code 503): No capacity available for model gemini-3.8-flash-low on the server"),
             "gemini-3.8-flash-low"
         );
-        assert_eq!(overload_model(b"UNAVAILABLE (code 503): The service is currently unavailable."), "");
+        assert_eq!(
+            overload_model(b"UNAVAILABLE (code 503): The service is currently unavailable."),
+            ""
+        );
+    }
+
+    #[test]
+    fn direct_dial_wfp_10013_is_detected_without_proxyconnect() {
+        let en = br#"Post "https://oauth2.googleapis.com/token": dial tcp 209.85.233.95:443: connectex: An attempt was made to access a socket in a way forbidden by its access permissions."#;
+        let ru = "dial tcp 142.250.74.10:443: connectex: Сделана попытка доступа к сокету методом, запрещенным правами доступа.".as_bytes();
+        let via_proxy = br#"proxyconnect tcp: dial tcp 127.0.0.1:53130: connectex: An attempt was made to access a socket in a way forbidden by its access permissions."#;
+        assert!(is_direct_blocked_10013(en));
+        assert!(is_direct_blocked_10013(ru));
+        assert!(!is_direct_blocked_10013(via_proxy));
     }
 }

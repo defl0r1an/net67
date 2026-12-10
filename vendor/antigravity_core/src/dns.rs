@@ -52,9 +52,30 @@ const AG_NRPT_LEGACY_TAGS: &[&str] = &["AG_UNLOCKER_NRPT"];
 // a foreign rule on either name is left alone (so is a subtree rule, I44).
 // Everything else Antigravity talks to - oauth2/www/play/accounts and
 // jetski-webchannel - works on real Google and is deliberately not listed.
+//
+// `aicode` (2026-11-06, owner) is here for a different reason than the other
+// two: not because a provider substitutes it (only geohide was measured doing
+// so), but because it carries the voice session and the relay's loopback
+// answer is the only door a running client takes to the route table. A rule
+// is what sends its lookup to the relay at all; with the door down it is
+// answered from the pool like the rest, so it costs a passthrough at worst.
 const AG_NRPT_CORE: &[&str] = &[
     "cloudcode-pa.googleapis.com",
     "daily-cloudcode-pa.googleapis.com",
+    "aicode.googleapis.com",
+];
+
+const GEMINI_NRPT_FREE: &[&str] = &[
+    "gemini.google.com",
+    "gemini.google",
+    "gemini.gstatic.com",
+    "aistudio.google.com",
+    "makersuite.google.com",
+    "alkalimakersuite-pa.clients6.google.com",
+    "aisandbox-pa.googleapis.com",
+    "waa-pa.clients6.google.com",
+    "generativelanguage.googleapis.com",
+    "notebooklm.google.com",
 ];
 
 /// The names an NRPT rule always points at the relay - and therefore the ones
@@ -111,10 +132,11 @@ pub fn flush_client_cache() -> bool {
     // No such export: the whole cache, then. Heavier than needed and not free
     // for the rest of the machine, so it is the fallback and not the first
     // choice.
-    std::process::Command::new("ipconfig")
-        .arg("/flushdns")
+    let mut cmd = std::process::Command::new("ipconfig");
+    cmd.arg("/flushdns")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    crate::utils::no_window(&mut cmd)
         .status()
         .is_ok_and(|s| s.success())
 }
@@ -228,6 +250,39 @@ fn restore_ipv4_precedence() {
 #[cfg(not(target_os = "windows"))]
 pub fn remove_dns_nrpt() {}
 
+/// Full rollback must report errors instead of the legacy best-effort cleanup.
+#[cfg(not(target_os = "windows"))]
+pub fn remove_dns_nrpt_checked() -> Result<(), String> { Ok(()) }
+
+#[cfg(target_os = "windows")]
+pub fn remove_dns_nrpt_checked() -> Result<(), String> {
+    let mut errors = Vec::new();
+    if let Err(e) = hosts_pin::remove_entries() { errors.push(e); }
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $fail=@(); \
+         try {{ Get-DnsClientNrptRule | Where-Object {{$_.Comment -in @({})}} | \
+           Remove-DnsClientNrptRule -Force }} catch {{ $fail += $_.Exception.Message }}; \
+         try {{ \
+           $p=Get-NetPrefixPolicy | Where-Object {{$_.Prefix -eq '::ffff:0:0/96'}}; \
+           if ($p.Precedence -eq 46) {{ \
+             netsh interface ipv6 set prefixpolicy ::ffff:0:0/96 35 4 | Out-Null; \
+             if ($LASTEXITCODE -ne 0) {{ throw 'Не восстановлен приоритет IPv4' }} \
+           }} \
+         }} catch {{ $fail += $_.Exception.Message }}; \
+         try {{ Clear-DnsClientCache }} catch {{ $fail += $_.Exception.Message }}; \
+         if ($fail.Count) {{ [Console]::Error.WriteLine(($fail -join '; ')); exit 1 }}",
+        ps_string_list(&all_tags())
+    );
+    match powershell(&script) {
+        Some(out) if out.status.success() => {},
+        Some(out) => errors.push(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        None => errors.push("DNS cleanup timed out".into()),
+    }
+    if let Err(e) = egress::remove_legacy_routes_checked() { errors.push(e); }
+    invalidate_cache();
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+}
+
 #[cfg(target_os = "windows")]
 pub fn remove_dns_nrpt() {
     restore_ipv4_precedence();
@@ -283,9 +338,13 @@ pub fn is_nrpt_applied() -> bool {
     }
 
     let installed = installed_namespaces();
+    let free_gemini = crate::dns_forwarder::log_dir()
+        .join("free-gemini-enabled")
+        .is_file();
     let applied = AG_NRPT_CORE
         .iter()
-        .all(|ns| installed.iter().any(|i| i == &ns.to_lowercase()));
+        .all(|ns| installed.iter().any(|i| i == &ns.to_lowercase()))
+        && (!free_gemini || installed.iter().any(|i| i == "gemini.google.com"));
 
     if let Ok(mut cache) = NRPT_CACHE.lock() {
         *cache = Some(applied);
@@ -536,7 +595,13 @@ pub fn setup_dns_nrpt() -> Result<DnsOutcome, String> {
     // doing when the rules went in.
     let (_, client) = egress::vpn_verdict(egress.as_ref());
 
-    let namespaces: Vec<&str> = AG_NRPT_CORE.to_vec();
+    let mut namespaces: Vec<&str> = AG_NRPT_CORE.to_vec();
+    if crate::dns_forwarder::log_dir()
+        .join("free-gemini-enabled")
+        .is_file()
+    {
+        namespaces.extend_from_slice(GEMINI_NRPT_FREE);
+    }
 
     // Before ours go in: a leftover rule from another tool on the same name wins
     // silently and would make everything below pointless for that name.
@@ -948,10 +1013,13 @@ mod tests {
 
     #[test]
     fn without_the_relay_ipv6_is_listed_and_loopback_is_not() {
-        let servers = assemble_nameservers(false, &["45.155.204.190"]);
+        let servers = assemble_nameservers(false, &["31.25.239.132"]);
         assert!(!servers.iter().any(|s| s == dns_forwarder::LISTEN_IP));
-        assert!(
+        // Whatever v6 resolvers the pool has belong in the no-relay list (since
+        // 2.31.0 it has none: eu.geohide.ru is IPv4 only).
+        assert_eq!(
             servers.iter().any(|s| s.contains(':')),
+            !resolvers::all_v6().is_empty(),
             "v6 resolvers belong in the no-relay list: {:?}",
             servers
         );

@@ -14,10 +14,18 @@ use crate::patch_binary::RepatchOutcome;
 /// edit, and the revert restores from it.
 const JS_BAK: &str = ".ag_backup";
 
-fn backup_path(target: &Path) -> PathBuf {
+fn legacy_backup_path(target: &Path) -> PathBuf {
     let mut s = target.as_os_str().to_os_string();
     s.push(JS_BAK);
     PathBuf::from(s)
+}
+
+fn backup_path(target: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if crate::macos::bundle_of(target).is_some() {
+        return crate::macos::backup_path(target);
+    }
+    legacy_backup_path(target)
 }
 
 /// Copies `target` to its `.ag_backup` once - never overwriting an existing one,
@@ -27,8 +35,11 @@ fn backup_path(target: &Path) -> PathBuf {
 /// silent.
 fn backup_once(target: &Path) {
     let bak = backup_path(target);
-    if bak.exists() {
+    if bak.exists() || legacy_backup_path(target).exists() {
         return;
+    }
+    if let Some(parent) = bak.parent() {
+        let _ = fs::create_dir_all(parent);
     }
     if let Err(e) = fs::copy(target, &bak) {
         eprintln!("  [WARN] бэкап {} не создан: {}", target.display(), e);
@@ -39,7 +50,7 @@ fn backup_once(target: &Path) {
 /// on the same directory, then a rename over the target (atomic replace on
 /// Windows and POSIX). A crash or power loss leaves either the old file or the
 /// new one, never a half-written 15 MB `main.js`.
-fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     // Per process, for the reason `patch_binary::temp_path` gives.
     crate::patch_binary::sweep_stale_temps(path);
     let tmp = crate::patch_binary::temp_path(path);
@@ -61,31 +72,35 @@ fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
 /// was nothing of ours to undo.
 ///
 /// A backup is the only faithful revert (the body was rewritten, not marked), so
-/// this prefers it. If the backup is gone but our marker is present, it strips
-/// the marker as a last resort and says so - the auth body then stays rewritten,
-/// which still lets Antigravity run; a clean restore needs a reinstall.
+/// this prefers it. Without a backup the rewritten body cannot be recovered;
+/// report that failure and retain the marker for the next attempt.
 fn restore_js(target: &Path) -> Result<bool, String> {
-    let bak = backup_path(target);
+    let bak = {
+        let preferred = backup_path(target);
+        if preferred.exists() {
+            preferred
+        } else {
+            legacy_backup_path(target)
+        }
+    };
     if bak.exists() {
         let data = fs::read(&bak).map_err(|e| format!("не прочитать бэкап: {}", e))?;
         let text = String::from_utf8_lossy(&data).into_owned();
         write_atomic(target, &text)
             .map_err(|e| format!("не записать {}: {}", target.display(), e))?;
-        fs::remove_file(&bak).ok();
+        fs::remove_file(&bak).map_err(|e| format!("не удалить бэкап: {e}"))?;
         return Ok(true);
     }
-    let Ok(content) = fs::read_to_string(target) else {
-        return Ok(false);
-    };
-    if let Some(stripped) = strip_marker(&content) {
-        write_atomic(target, &stripped)
-            .map_err(|e| format!("не записать {}: {}", target.display(), e))?;
-        eprintln!(
-            "  [WARN] {}: бэкап отсутствует — снят только маркер, тело патча осталось \
-             (для чистого возврата переустановите Antigravity)",
-            target.display()
-        );
+    let content = fs::read_to_string(target).map_err(|e| format!("{}: {e}", target.display()))?;
+    #[cfg(windows)]
+    if crate::paid_windows::remove_bootstrap(target, &content)? && !has_marker(&content) {
         return Ok(true);
+    }
+    if has_marker(&content) {
+        return Err(format!(
+            "{}: бэкап отсутствует — для полного отката переустановите Antigravity",
+            target.display()
+        ));
     }
     Ok(false)
 }
@@ -563,17 +578,17 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// With no backup but our marker present, restore strips the marker as a last
-    /// resort (the body stays rewritten) rather than doing nothing.
+    /// A missing backup must not turn a partial restore into a clean result.
+    /// Keep the marker so that another attempt still detects the remaining edit.
     #[test]
-    fn restore_without_a_backup_at_least_strips_the_marker() {
+    fn restore_without_a_backup_reports_the_remaining_patch() {
         let dir = std::env::temp_dir().join("ag_js_restore_nombak");
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("main.js");
         fs::write(&target, "body\n// UNLOCKED").unwrap();
 
-        assert_eq!(restore_js(&target).unwrap(), true);
-        assert!(!has_marker(&fs::read_to_string(&target).unwrap()));
+        assert!(restore_js(&target).is_err());
+        assert!(has_marker(&fs::read_to_string(&target).unwrap()));
 
         fs::remove_dir_all(&dir).ok();
     }

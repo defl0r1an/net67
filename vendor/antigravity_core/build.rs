@@ -71,6 +71,10 @@ fn token_for(seed: &str, sep: &str, version: &str) -> String {
 }
 
 fn main() {
+    if env::var("TARGET").as_deref() == Ok("x86_64-apple-darwin") {
+        // Leave room for LC_CODE_SIGNATURE when the Universal 2 bundle is signed.
+        println!("cargo:rustc-link-arg-bin=ag_unlocker=-Wl,-headerpad,0x1000");
+    }
     println!("cargo:rerun-if-changed=src/canary.rs");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=AG_FULL_VERSION");
@@ -147,22 +151,26 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(exits)");
     println!("cargo:rerun-if-changed=.exits");
     println!("cargo:rerun-if-changed=src/exits.rs");
-    let exits = Path::new("src/exits.rs").exists() && Path::new(".exits").exists();
-    if exits {
-        println!("cargo:rustc-cfg=exits");
-        let list = fs::read_to_string(".exits").expect("read .exits");
-        // Comments and blank lines are stripped here rather than at runtime, so
-        // nothing but addresses is ever inside the binary.
-        let cleaned = list
+    // Comments and blank lines are stripped here rather than at runtime, so
+    // nothing but addresses is ever inside the binary. A list with no address
+    // left (every exit measured dead and struck off) is the same as no file: the
+    // route compiles out like it does in a public clone, instead of failing the
+    // build.
+    let exit_list = if Path::new("src/exits.rs").exists() && Path::new(".exits").exists() {
+        fs::read_to_string(".exits")
+            .expect("read .exits")
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .collect::<Vec<_>>()
-            .join("\n");
-        if cleaned.is_empty() {
-            panic!(".exits exists but lists no addresses");
-        }
-        bake_secret("exits_gen.rs", "EXITS", &cleaned);
+            .join("\n")
+    } else {
+        String::new()
+    };
+    let exits = !exit_list.is_empty();
+    if exits {
+        println!("cargo:rustc-cfg=exits");
+        bake_secret("exits_gen.rs", "EXITS", &exit_list);
     }
 
     println!("cargo:rerun-if-changed=.group");
@@ -192,29 +200,29 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
         let mut res = winres::WindowsResource::new();
         res.set_icon("icon.ico");
-        res.set("FileDescription", "Antigravity Configuration Tool");
-        res.set("ProductName", "Antigravity Configurator");
+        res.set("FileDescription", "AI Unlocker");
+        res.set("ProductName", "AI Unlocker");
         res.set("LegalCopyright", "Brent t.me/nova_txt");
         // Copyright management information in the version resource: survives
         // UPX (the resource directory stays readable on the packed file) and is
         // visible in the file's Properties dialog without any tooling.
         res.set(
             "LegalTrademarks",
-            "Antigravity Unlocker (c) 2026 Brent - github.com/confeden/Antigravity",
+            "AI Unlocker (c) 2026 Brent - github.com/confeden/Antigravity",
         );
         res.set(
             "Comments",
             &format!(
-                "Antigravity Unlocker (c) 2026 Brent, t.me/nova_txt. \
+                "AI Unlocker (c) 2026 Brent, t.me/nova_txt. \
                  Origin: github.com/confeden/Antigravity. \
-                 Non-Commercial & Restricted Use License - derivative works not permitted. \
+                 Source-Available Restricted Use License - derivative works not permitted. \
                  mark {} build {}",
                 static_canary, release_token
             ),
         );
-        // Kept in step with Cargo.toml, which build_rust.py rewrites per release.
-        res.set("FileVersion", &version);
-        res.set("ProductVersion", &version);
+        let full_version = env::var("AG_FULL_VERSION").unwrap_or_else(|_| version.clone());
+        res.set("FileVersion", &full_version);
+        res.set("ProductVersion", &full_version);
         res.compile().unwrap();
     }
 }

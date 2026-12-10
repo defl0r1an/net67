@@ -206,7 +206,25 @@ pub fn message_box(title: &str, text: &str) {
 /// run from a shell); the dialog is the copy the desktop user can see. Best
 /// effort by design: none of these three is guaranteed to be installed, and a
 /// missing one must not turn a diagnostic into a second failure.
-#[cfg(not(target_os = "windows"))]
+/// macOS: AppleScript's own alert, which every Mac has.
+#[cfg(target_os = "macos")]
+pub fn message_box(title: &str, text: &str) {
+    eprintln!("{}: {}", title, text);
+    let q = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "display alert \"{}\" message \"{}\" as critical",
+        q(title),
+        q(text)
+    );
+    Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok();
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 pub fn message_box(title: &str, text: &str) {
     eprintln!("{}: {}", title, text);
     let tried = [
@@ -266,7 +284,11 @@ pub fn open_url(url: &str) {
             );
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open").arg(url).status().ok();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         Command::new("xdg-open").arg(url).status().ok();
     }
@@ -277,13 +299,18 @@ pub fn open_url(url: &str) {
 /// The window usually runs elevated, and a browser started from it would be an
 /// elevated one - not necessarily the session signed in to the account the page
 /// is about. `explorer.exe` hands the link to the running, unelevated shell
-/// instead. Explorer reads a comma as an argument separator, so a link holding
-/// one takes the ordinary path.
+/// instead. Explorer splits an unquoted argument at `,` *and* `=`, then opens
+/// whichever piece looks like a URL - for Google's verification link that is
+/// the bare `continue=` target with `&plt` glued on, a 404 (measured). So the
+/// link always goes in double quotes, which `Command::arg` adds only for
+/// spaces; a link holding a quote of its own, or ending in a backslash (which
+/// would escape the closing quote), takes the ordinary path.
 pub fn open_url_as_user(url: &str) {
     #[cfg(target_os = "windows")]
-    if is_admin() && !url.contains(',') {
+    if is_admin() && !url.contains('"') && !url.ends_with('\\') {
+        use std::os::windows::process::CommandExt;
         let mut cmd = Command::new("explorer.exe");
-        cmd.arg(url);
+        cmd.raw_arg(format!("\"{url}\""));
         if no_window(&mut cmd).spawn().is_ok() {
             return;
         }
@@ -291,34 +318,11 @@ pub fn open_url_as_user(url: &str) {
     open_url(url);
 }
 
-/// The clipboard as text, or `None` if it holds none.
-///
-/// Through `arboard` rather than a hand-rolled `OpenClipboard`/`GetClipboardData`
-/// pair, and it costs nothing to do so: eframe's own clipboard support is
-/// `arboard`, so the crate is already linked into this binary — this only asks it
-/// a question eframe never exposes. egui hands a *paste* to the focused widget
-/// when the user presses Ctrl+V and offers no way to ask for one, which is why
-/// the right-click-to-paste on the licence field needs to read the clipboard
-/// itself.
-pub fn clipboard_text() -> Option<String> {
-    let mut cb = arboard::Clipboard::new().ok()?;
-    let text = cb.get_text().ok()?;
-    (!text.trim().is_empty()).then_some(text)
-}
-
-/// Puts `text` on the clipboard; false when there is no clipboard to reach (a
-/// Linux box with no X11 or Wayland session).
-pub fn set_clipboard_text(text: &str) -> bool {
-    arboard::Clipboard::new()
-        .and_then(|mut cb| cb.set_text(text.to_string()))
-        .is_ok()
-}
-
 /// What the saved report is called. One fixed name, not a stamped one: the
 /// point is a file the user can find and attach without being told a path, and
 /// a Desktop collecting `отчёт (7).txt` is its own kind of mess. Pressing the
 /// button again replaces it.
-pub const REPORT_FILE: &str = "Antigravity Unlocker - отчёт.txt";
+pub const REPORT_FILE: &str = "AI Unlocker - отчёт.txt";
 
 /// The user's Desktop.
 ///
@@ -455,7 +459,18 @@ pub fn reveal_in_explorer(path: &Path) {
         cmd.raw_arg(format!("/select,\"{}\"", path.display()));
         no_window(&mut cmd).spawn().ok();
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        // `open -R` opens Finder with the file selected.
+        Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         if let Some(dir) = path.parent() {
             Command::new("xdg-open")
@@ -467,6 +482,8 @@ pub fn reveal_in_explorer(path: &Path) {
         }
     }
 }
+
+pub const ELEVATION_PROFILE_NOTE: &str = "Если Windows запрашивает пароль другого пользователя, например доменного администратора, AI Unlocker откроется в его профиле. Настройки и программы вашего обычного профиля могут быть недоступны. Обратитесь к системному администратору, чтобы настроить AI Unlocker для вашей рабочей учётной записи.";
 
 /// Starts this exe again through the shell's `runas` verb, i.e. behind a UAC
 /// prompt, and reports whether the new process was actually launched.
@@ -587,15 +604,36 @@ pub struct LocalClock {
     pub second_of_day: u32,
 }
 
+/// Formats `second_of_day` (`0..86400`) as `HH:MM:SS`.
+pub fn format_hms(second_of_day: u32) -> String {
+    let s = second_of_day % 86_400;
+    format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+}
+
 impl LocalClock {
     pub fn hms(&self) -> String {
-        format!(
-            "{:02}:{:02}:{:02}",
-            self.second_of_day / 3600,
-            (self.second_of_day / 60) % 60,
-            self.second_of_day % 60
-        )
+        format_hms(self.second_of_day)
     }
+}
+
+/// Computes `now - ago` rounded to the nearest second using sub-second clock
+/// precision so whole-second quantization jitter cannot jump `±1 s` across frames.
+fn hms_ago_from(now_second_of_day: u32, now_millis: u16, ago: std::time::Duration) -> String {
+    let now_ms = i64::from(now_second_of_day % 86_400) * 1000 + i64::from(now_millis % 1000);
+    let ago_ms = (ago.as_millis() % 86_400_000) as i64;
+    let secs = (now_ms - ago_ms + 500).div_euclid(1000).rem_euclid(86_400) as u32;
+    format_hms(secs)
+}
+
+/// Formats `(now - ago)` in local wall-clock `HH:MM:SS`.
+pub fn local_hms_ago(ago: std::time::Duration) -> Option<String> {
+    let (c, millis) = local_clock_millis()?;
+    Some(hms_ago_from(c.second_of_day, millis, ago))
+}
+
+#[cfg(target_os = "windows")]
+pub fn local_clock() -> Option<LocalClock> {
+    local_clock_millis().map(|(c, _)| c)
 }
 
 /// `GetLocalTime`, because this is the only place in the tool that needs a
@@ -604,7 +642,7 @@ impl LocalClock {
 /// `None` where there is no such call: a caller that cannot compare against a
 /// local clock says nothing rather than guessing at an offset.
 #[cfg(target_os = "windows")]
-pub fn local_clock() -> Option<LocalClock> {
+fn local_clock_millis() -> Option<(LocalClock, u16)> {
     #[repr(C)]
     #[derive(Default)]
     struct SystemTime {
@@ -622,17 +660,27 @@ pub fn local_clock() -> Option<LocalClock> {
     }
     let mut t = SystemTime::default();
     unsafe { GetLocalTime(&mut t) };
-    Some(LocalClock {
-        month: t.month,
-        day: t.day,
-        second_of_day: t.hour as u32 * 3600 + t.minute as u32 * 60 + t.second as u32,
-    })
+    Some((
+        LocalClock {
+            month: t.month,
+            day: t.day,
+            second_of_day: t.hour as u32 * 3600 + t.minute as u32 * 60 + t.second as u32,
+        },
+        t.milliseconds,
+    ))
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn local_clock() -> Option<LocalClock> {
+    local_clock_millis().map(|(c, _)| c)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn local_clock_millis() -> Option<(LocalClock, u16)> {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let now = since_epoch.as_secs() as i64;
+    let millis = since_epoch.subsec_millis() as u16;
     #[repr(C)]
     struct Tm {
         tm_sec: i32,
@@ -656,11 +704,14 @@ pub fn local_clock() -> Option<LocalClock> {
         return None;
     }
     let tm = unsafe { tm.assume_init() };
-    Some(LocalClock {
-        month: (tm.tm_mon + 1) as u16,
-        day: tm.tm_mday as u16,
-        second_of_day: tm.tm_hour as u32 * 3600 + tm.tm_min as u32 * 60 + tm.tm_sec as u32,
-    })
+    Some((
+        LocalClock {
+            month: (tm.tm_mon + 1) as u16,
+            day: tm.tm_mday as u16,
+            second_of_day: tm.tm_hour as u32 * 3600 + tm.tm_min as u32 * 60 + tm.tm_sec as u32,
+        },
+        millis,
+    ))
 }
 
 #[cfg(test)]
@@ -780,5 +831,23 @@ mod tests {
 
         assert_eq!(bare, "VISIBLE", "the bug should reproduce without the flag");
         assert_ne!(flagged, "VISIBLE", "CREATE_NO_WINDOW must hide the console");
+    }
+
+    #[test]
+    fn hms_ago_from_does_not_jitter_across_second_boundaries() {
+        // Event at 16:15:30.200; checked at 16:15:31.950 (ago = 1.750s) and
+        // 100ms later at 16:15:32.050 (ago = 1.850s): both must stay 16:15:30.
+        let before_tick = hms_ago_from(
+            16 * 3600 + 15 * 60 + 31,
+            950,
+            std::time::Duration::from_millis(1750),
+        );
+        let after_tick = hms_ago_from(
+            16 * 3600 + 15 * 60 + 32,
+            50,
+            std::time::Duration::from_millis(1850),
+        );
+        assert_eq!(before_tick, "16:15:30");
+        assert_eq!(after_tick, "16:15:30");
     }
 }

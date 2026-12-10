@@ -1,17 +1,22 @@
 //! The desktop GUI.
 //!
-//! Replaces the numbered console menu. Two screens: a licence gate, then one
-//! window of switches. Nothing here blocks — everything that touches the system
-//! goes to the `ops` worker and comes back as status snapshots and log lines.
+//! The settings window sends system actions to the `ops` worker and receives
+//! status snapshots and log lines.
 
 mod icon;
-mod license;
 mod main_view;
+#[cfg(windows)]
+mod paid_activation;
 pub(crate) mod renderer;
 pub(crate) mod report;
 pub(crate) mod status;
+#[cfg(debug_assertions)]
+mod store_test;
 mod theme;
 mod widgets;
+#[cfg(windows)]
+mod windows_controls;
+mod update_controls;
 
 use eframe::egui;
 use std::sync::mpsc::{channel, Receiver};
@@ -22,40 +27,33 @@ use crate::settings::Settings;
 use crate::update::{self, ReleaseInfo};
 
 pub const TELEGRAM_GROUP_URL: &str = "https://t.me/nova_txt";
-/// The room the free keys are pinned in (spec item 9), not the group root.
 pub const TELEGRAM_KEYS_URL: &str = "https://t.me/nova_txt/69864";
-pub const DONATE_URL: &str = "https://nova-app.eu/donate";
+pub const DONATE_URL: &str = "https://nova.gratis/donate/";
 
-const WIN_W: f32 = 600.0;
-const WIN_H: f32 = 840.0;
+const WIN_W: f32 = 940.0;
+const WIN_H: f32 = 650.0;
 
 /// How many log lines are kept. The window can stay open for days; an unbounded
 /// Vec of every line a re-patch loop produced is a slow leak.
 const LOG_LIMIT: usize = 400;
 
 enum Screen {
-    License,
     Main,
+    Deactivated,
 }
 
 pub struct App {
     screen: Screen,
-    key_input: String,
-    key_rejected: bool,
-    /// Cleared after the first frame gives the key field focus, so a paste needs
-    /// no click and Enter works straight away.
-    key_needs_focus: bool,
-    /// When the next licence check may run.
-    key_next_attempt: Option<std::time::Instant>,
-    /// Timestamps of recent checks, newest last. Only the last second matters.
-    key_attempts: Vec<std::time::Instant>,
-    /// Current cooldown between checks.
-    key_cooldown: std::time::Duration,
-
-    /// Raised once a newer release is on GitHub and never lowered — the banner
-    /// has to survive the move from the licence screen to the main one.
+    #[cfg(windows)]
+    paid_activation: paid_activation::PaidActivation,
+    #[cfg(debug_assertions)]
+    store_test: Option<store_test::Activation>,
+    /// Raised when a newer release is on GitHub.
     update: Option<ReleaseInfo>,
-    update_rx: Receiver<ReleaseInfo>,
+    update_rx: Receiver<Option<ReleaseInfo>>,
+    app_update: update_controls::Update,
+    #[cfg(windows)]
+    startup: windows_controls::Startup,
 
     worker: Worker,
     events: Receiver<Event>,
@@ -75,13 +73,11 @@ pub struct App {
     /// galley and the journal is one label per line.
     log_all_selected: bool,
     busy: Option<String>,
+    main_view: main_view::ViewState,
 
     own_proxy_input: String,
-    /// The group code field; sent once it holds something shaped like a code.
+    custom_dns_input: String,
     group_key_input: String,
-    /// The group code last handed to the worker, so the field (which shows the
-    /// saved code) sends only a code that is actually new.
-    group_key_sent: String,
     /// The provider list as the window is drawing it right now.
     ///
     /// Kept beside the worker's snapshot so a drag can reorder it on the spot.
@@ -91,6 +87,9 @@ pub struct App {
     providers_local: Vec<crate::ops::ProviderRow>,
     /// True between picking a row up and the worker acknowledging the new order.
     providers_reordering: bool,
+    /// When «Добавить анлокер в исключения VPN» last copied the path: the
+    /// button says so for a few seconds.
+    vpn_path_copied: Option<std::time::Instant>,
     path_dialog: Option<String>,
     path_dialog_error: Option<String>,
     /// The report file the button last wrote, and when — for as long as the
@@ -100,14 +99,21 @@ pub struct App {
     /// Set instead when there was nowhere to write it and the text went to the
     /// clipboard alone.
     report_clipboard_at: Option<std::time::Instant>,
+    /// Last time running PAID processes were checked for missing proxy env.
+    last_paid_restart_check: Option<std::time::Instant>,
     /// Frames drawn so far, up to the few it takes to call the renderer proven
     /// (`renderer::confirm`).
     frames: u8,
+    theme: crate::settings::ThemeMode,
+    last_icon_dark: Option<bool>,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
+        if let Some(rs) = cc.wgpu_render_state.as_ref() {
+            renderer::watch_device(&rs.device);
+        }
 
         let (up_tx, update_rx) = channel();
         let up_ctx = cc.egui_ctx.clone();
@@ -132,22 +138,18 @@ impl App {
         // from here on — two writers each saving the whole thing meant whichever
         // saved last silently reverted the other.
         let settings = Settings::load();
-        let screen = first_screen(&settings);
-        // A debug build told to skip the key never passes the licence screen,
-        // which is where `Unlocked` is otherwise sent from.
-        if matches!(screen, Screen::Main) {
-            worker.send(Cmd::Unlocked);
-        }
+        theme::set_preference(&cc.egui_ctx, settings.theme);
         Self {
-            screen,
-            key_input: String::new(),
-            key_rejected: false,
-            key_needs_focus: true,
-            key_next_attempt: None,
-            key_attempts: Vec::new(),
-            key_cooldown: std::time::Duration::from_millis(100),
+            screen: Screen::Main,
+            #[cfg(debug_assertions)]
+            store_test: store_test::Activation::from_env(),
+            #[cfg(windows)]
+            paid_activation: paid_activation::PaidActivation::new(),
             update: None,
             update_rx,
+            app_update: update_controls::Update::default(),
+            #[cfg(windows)]
+            startup: windows_controls::Startup::default(),
             worker,
             events,
             status: None,
@@ -157,41 +159,32 @@ impl App {
             log: Vec::new(),
             log_all_selected: false,
             busy: None,
+            main_view: main_view::ViewState::default(),
             own_proxy_input: settings.own_proxy.clone(),
+            custom_dns_input: settings.custom_dns.clone(),
             // The saved code stays in the field across restarts and updates,
             // where it can be seen and replaced.
             group_key_input: settings.group_key.clone(),
-            group_key_sent: settings.group_key.clone(),
             providers_local: Vec::new(),
             providers_reordering: false,
+            vpn_path_copied: None,
             path_dialog: None,
             path_dialog_error: None,
             report_saved: None,
             report_clipboard_at: None,
+            last_paid_restart_check: None,
             frames: 0,
+            theme: settings.theme,
+            last_icon_dark: None,
         }
     }
 
     fn is_busy(&self) -> bool {
-        self.busy.is_some()
-    }
-
-    /// The "новая версия" button, drawn on both screens (spec item 10: it must
-    /// not disappear after the key is accepted).
-    fn update_banner(&self, ui: &mut egui::Ui) {
-        let Some(rel) = &self.update else { return };
-        let label = format!("⬆  Доступна новая версия — {}", rel.display_version());
-        let btn = egui::Button::new(egui::RichText::new(label).color(egui::Color32::BLACK))
-            .fill(theme::WARN)
-            .corner_radius(egui::CornerRadius::same(theme::RADIUS_SMALL))
-            .min_size(egui::vec2(ui.available_width(), 32.0));
-        if ui.add(btn).clicked() {
-            // Always /latest, never the tag URL from the API response: the point
-            // is to land the user on whatever is newest when they click, not on
-            // the release this process happened to see hours ago.
-            crate::utils::open_url(update::RELEASES_LATEST_URL);
+        #[cfg(windows)]
+        if self.paid_activation.busy() || self.startup.applying() {
+            return true;
         }
-        ui.add_space(10.0);
+        self.busy.is_some()
     }
 
     /// Re-launches this exe elevated and closes the current window.
@@ -203,7 +196,12 @@ impl App {
     fn request_elevation(&self) {
         #[cfg(target_os = "windows")]
         {
-            if crate::utils::relaunch_elevated() {
+            let elevated = if update::started_after_install() {
+                crate::utils::relaunch_elevated_with(update::UPDATED_FLAG)
+            } else {
+                crate::utils::relaunch_elevated()
+            };
+            if elevated {
                 std::process::exit(0);
             }
         }
@@ -211,7 +209,7 @@ impl App {
 
     fn drain_events(&mut self) {
         while let Ok(rel) = self.update_rx.try_recv() {
-            self.update = Some(rel);
+            self.update = rel;
         }
         while let Ok(signal) = self.gate_rx.try_recv() {
             match signal {
@@ -223,6 +221,17 @@ impl App {
                 // worker is the only thing that may take the measurement, so the
                 // request passes through here rather than going around it.
                 gate::Signal::MeasureVpn => self.worker.send(Cmd::RemeasureVpn),
+                gate::Signal::ProxyLog(entries) => {
+                    for (level, line) in entries {
+                        if self.log.last().is_some_and(|(_, prev)| prev == &line) {
+                            continue;
+                        }
+                        if self.log.len() >= LOG_LIMIT {
+                            self.log.remove(0);
+                        }
+                        self.log.push((level, line));
+                    }
+                }
             }
         }
         while let Ok(ev) = self.events.try_recv() {
@@ -237,8 +246,8 @@ impl App {
                     // The field is only refilled when the user is not mid-typing,
                     // otherwise a status push landing between keystrokes would
                     // overwrite what they are entering.
-                    if self.own_proxy_input.is_empty() && !status.own_proxy_text.is_empty() {
-                        self.own_proxy_input = status.own_proxy_text.clone();
+                    if self.custom_dns_input.is_empty() && !status.custom_dns_text.is_empty() {
+                        self.custom_dns_input = status.custom_dns_text.clone();
                     }
                     // A snapshot that arrives mid-drag must not overwrite the
                     // order under the pointer; the worker's copy is adopted
@@ -249,6 +258,16 @@ impl App {
                     self.status = Some(*status);
                 }
                 Event::Busy(what) => self.busy = what,
+                Event::ProxySaved(cap, result) => self.main_view.proxy_saved(cap, result),
+                Event::PaidRestartNeeded(list) => {
+                    if let Some(status) = &mut self.status {
+                        status.paid_restart_needed = list;
+                    }
+                }
+                Event::Deactivated => {
+                    self.busy = None;
+                    self.screen = Screen::Deactivated;
+                }
             }
         }
     }
@@ -271,45 +290,70 @@ impl eframe::App for App {
         }
         self.drain_events();
 
-        // The root `Ui` eframe hands over carries no margin and no background of
-        // its own; `central_panel` is what puts the window colour behind it.
-        //
-        // `set_min_size` is not cosmetic padding: a frame sized to its contents
-        // paints only as far down as the contents reach, and the rest of the
-        // window shows eframe's clear colour instead — a visible seam across the
-        // window wherever the screen is shorter than it is.
-        const MARGIN: f32 = 18.0;
-        // The footer is a bottom panel *inside* this frame, so whatever the frame
-        // keeps below itself becomes dead space under the signature — 18 px of it,
-        // which was most of the gap between that line and the window edge. The
-        // footer pays for its own breathing room (`Panel::bottom`'s margin), so
-        // the frame needs almost nothing here.
-        const BOTTOM: f32 = 4.0;
-        let avail = ui.available_size();
-        // Narrow on the right so the scroll bar sits out in the border strip
-        // rather than in a gutter of its own; the content keeps its full margin
-        // because the scrolling area adds it back on the inside.
-        let frame = egui::Frame::central_panel(&ui.style().clone()).inner_margin(egui::Margin {
-            left: MARGIN as i8,
-            right: 4,
-            top: MARGIN as i8,
-            bottom: BOTTOM as i8,
-        });
-        frame.show(ui, |ui| {
-            // Height only, and with the margins taken off. Forcing the *width*
-            // to the full window pushes the frame's own padding outside it, and
-            // everything anchored to the right edge — every switch, every pencil
-            // — ends up clipped by exactly that much.
-            ui.set_min_height(avail.y - MARGIN - BOTTOM);
-            match self.screen {
-                Screen::License => license::view(self, ui),
-                Screen::Main => main_view::view(self, ui),
+        let dark = ui.visuals().dark_mode;
+        if self.last_icon_dark != Some(dark) {
+            self.last_icon_dark = Some(dark);
+            if let Some(ico) = icon::window_icon_for_theme(dark) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Icon(Some(
+                    std::sync::Arc::new(ico),
+                )));
             }
-        });
+        }
 
-        if matches!(self.screen, Screen::Main) {
-            let ctx = ui.ctx().clone();
-            main_view::path_dialog(self, &ctx);
+        match self.screen {
+            Screen::Main => {
+                #[cfg(windows)]
+                {
+                    self.startup.tick();
+                    self.paid_activation.tick(ui.ctx());
+                    for line in self.paid_activation.take_logs() {
+                        if self.log.len() >= LOG_LIMIT {
+                            self.log.remove(0);
+                        }
+                        self.log.push((Level::Warn, line));
+                    }
+                    if self.paid_activation.take_applied() {
+                        self.last_paid_restart_check = None;
+                        self.worker.send(Cmd::RefreshSystem);
+                    }
+                    let should_poll_restart = crate::paid::enabled()
+                        || self
+                            .status
+                            .as_ref()
+                            .is_some_and(|s| !s.paid_restart_needed.is_empty());
+                    if should_poll_restart {
+                        let due = self.last_paid_restart_check.is_none_or(|at| {
+                            at.elapsed() >= std::time::Duration::from_secs(2)
+                        });
+                        if due {
+                            self.last_paid_restart_check = Some(std::time::Instant::now());
+                            self.worker.send(Cmd::RefreshPaidRestart);
+                        }
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_secs(2));
+                    }
+                }
+                #[cfg(debug_assertions)]
+                if let Some(activation) = &mut self.store_test {
+                    activation.tick(ui.ctx());
+                }
+                main_view::view(self, ui);
+                main_view::path_dialog(self, &ui.ctx().clone());
+                #[cfg(windows)]
+                {
+                    self.paid_activation.dialog(ui.ctx());
+                }
+                update_controls::update_dialog(self, ui.ctx());
+            }
+            Screen::Deactivated => {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.heading("Анлокер полностью деактивирован");
+                    ui.label("Патчи, обход ошибки 400 и фоновые службы удалены.");
+                    if ui.button("Закрыть").clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            }
         }
     }
 }
@@ -323,12 +367,17 @@ impl eframe::App for App {
 /// it on the next start (see `renderer`). Falling back costs nothing at runtime
 /// and is the difference between "it starts on other PCs" and a support thread.
 pub fn run() -> Result<(), String> {
+    crate::portable_log::init();
     fn options(kind: renderer::Kind) -> eframe::NativeOptions {
         eframe::NativeOptions {
             viewport: {
                 let mut vp = egui::ViewportBuilder::default()
                     .with_inner_size([WIN_W, WIN_H])
-                    .with_min_inner_size([520.0, 620.0])
+                    // Width is fixed: the layout is built for one width, and
+                    // only the height is the user's to change.
+                    .with_min_inner_size([WIN_W, 570.0])
+                    .with_max_inner_size([WIN_W, 4000.0])
+                    .with_maximize_button(false)
                     .with_title(title());
                 // The exe resource covers Explorer and the taskbar; this is what
                 // puts the same picture in the title bar and Alt-Tab.
@@ -386,24 +435,8 @@ fn without_source_location(msg: &str) -> &str {
         .unwrap_or(msg)
 }
 
-/// The licence screen, always - except in a *debug* build started with
-/// `AG_UNLOCKER_DEV_SKIP_KEY` set, so the main screen can be looked at while it
-/// is being worked on. Compiled out of every release build (`build_rust.py`
-/// builds release), so a shipped exe has no way past the key.
-fn first_screen(settings: &Settings) -> Screen {
-    #[cfg(debug_assertions)]
-    if std::env::var_os("AG_UNLOCKER_DEV_SKIP_KEY").is_some() {
-        return Screen::Main;
-    }
-    // A key accepted before and still good for this version: no screen.
-    if crate::auth::verify_key(&settings.license_key) {
-        return Screen::Main;
-    }
-    Screen::License
-}
-
 fn title() -> String {
-    format!("Antigravity Unlocker 2 v{}", update::current_version())
+    format!("{} {}", crate::APP_NAME, update::current_version())
 }
 
 #[cfg(test)]

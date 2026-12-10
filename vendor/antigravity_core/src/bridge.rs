@@ -1,5 +1,5 @@
 //! Окно net67 получает снимки и отправляет команды; сетевые задачи остаются
-//! в проверенном движке 2.22.0, чтобы сохранить его встроенные маршруты.
+//! в проверенном движке 2.39.0, чтобы сохранить его встроенные маршруты.
 
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -9,13 +9,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use crate::ops::{Cap, Cmd, Event, State, Status};
 
-const PAYLOAD_SHA: &str = "cb0a5c7c77a3e24dbb4e7f696c40d2b757355d51c772ea861d7471d028307f3a";
+const PAYLOAD_SHA: &str = "2b85caa67ffbdf3176a77cfea00efda4988cc8aa8cf6c8dd04625a35297fd2bc";
 pub const CAPS: &[(&str, Cap)] = &[
     ("client_patch", Cap::ClientPatch), ("watchdog", Cap::Watchdog),
     ("dns", Cap::Dns), ("local_proxy", Cap::LocalProxy),
-    ("own_proxy", Cap::OwnProxy), ("builtin_exits", Cap::BuiltinExits),
+    ("own_proxy", Cap::OwnProxy),
     ("group_proxy", Cap::GroupProxy), ("dns_rotation", Cap::DnsRotation),
-    ("verify_tls", Cap::VerifyTls),
 ];
 
 pub fn service_source() -> Result<PathBuf, String> {
@@ -53,8 +52,10 @@ fn status_json(s: &Status) -> Value {
         "installs": s.installs.iter().map(|i| json!({
             "label": i.label, "path": i.path, "patched": i.patched, "manual": i.manual
         })).collect::<Vec<_>>(),
-        "providers": s.providers.iter().map(|p| json!({"name": p.name, "enabled": p.enabled})).collect::<Vec<_>>(),
+        "providers": s.providers.iter().filter(|p| p.available)
+            .map(|p| json!({"name": p.name, "enabled": p.enabled})).collect::<Vec<_>>(),
         "own_proxy": s.own_proxy_text,
+        "custom_dns": s.custom_dns_text,
         "vpn": s.vpn.map(|v| format!("{v:?}")),
         "relay_running": s.relay_running, "relay_outdated": s.relay_outdated, "rules": s.rules,
     })
@@ -100,8 +101,9 @@ pub fn command(v: &Value) -> Result<Cmd, String> {
             Ok(Cmd::AddPath(path))
         }
         "forget_path" => Ok(Cmd::ForgetPath(PathBuf::from(text("path")?))),
-        "own_proxy" => Ok(Cmd::SetOwnProxy(text("value")?.to_string())),
-        "group_proxy" => Ok(Cmd::SetGroupKey(text("value")?.to_string())),
+        "own_proxy" => Ok(Cmd::SetOwnProxy { text: text("value")?.to_string(), enable: true }),
+        "group_proxy" => Ok(Cmd::SetGroupKey { text: text("value")?.to_string(), enable: true }),
+        "custom_dns" => Ok(Cmd::SetCustomDns(text("value")?.to_string())),
         "provider" => Ok(Cmd::SetProvider(text("name")?.to_string(),
             v.get("on").and_then(Value::as_bool).ok_or("Нет состояния DNS")?)),
         "provider_order" => {
@@ -119,7 +121,7 @@ pub fn run() {
     // Проверка файла сама по себе не запускает прокси и не меняет Windows.
     if std::env::args().any(|a| a == "--check") {
         match service_source() {
-            Ok(_) => output(json!({"event":"checked","version":"2.22.0","ok":true})),
+            Ok(_) => output(json!({"event":"checked","version":env!("CARGO_PKG_VERSION"),"ok":true})),
             Err(e) => { output(json!({"event":"checked","ok":false,"error":e})); std::process::exit(1); }
         }
         return;
@@ -138,6 +140,8 @@ pub fn run() {
                 Event::Completed(id, shutdown_verified) => output(json!({"event":"completed", "request_id":id,
                     "shutdown_verified":shutdown_verified})),
                 Event::Log(level, message) => output(json!({"event":"log", "level":format!("{level:?}"), "message":message})),
+                Event::ProxySaved(_, Err(error)) => output(json!({"event":"error","message":error})),
+                Event::ProxySaved(_, Ok(())) | Event::PaidRestartNeeded(_) | Event::Deactivated => {},
                 Event::Busy(message) => output(json!({"event":"busy","message":message})),
                 Event::Status(s) => {
                     output(json!({"event":"status","status":status_json(&s)}));
@@ -162,6 +166,11 @@ pub fn run() {
                     headline(&state);
                 }
                 crate::gate::Signal::MeasureVpn => gate_worker.send(Cmd::RemeasureVpn),
+                crate::gate::Signal::ProxyLog(entries) => {
+                    for (level, message) in entries {
+                        output(json!({"event": "log", "level": format!("{level:?}"), "message": message}));
+                    }
+                }
             }
         }
     });

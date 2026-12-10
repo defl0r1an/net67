@@ -135,11 +135,9 @@ CAPS = (
     ("watchdog", "Сохранять разблокировку после обновлений", "Автоматически применять изменение к новой версии клиента."),
     ("local_proxy", "Локальный прокси", "Соединения Antigravity проходят через службу обхода."),
     ("dns", "Правила DNS", "Направлять запросы рабочих доменов Antigravity на локальную службу."),
-    ("builtin_exits", "Встроенные маршруты", "Выбирать маршрут по настоящему ответу модели."),
     ("own_proxy", "Использовать свой HTTP-прокси", "Предпочитать сохранённый ниже прокси, когда он доступен."),
     ("group_proxy", "Дополнительный маршрут", "Использовать маршрут, заданный отдельным кодом доступа."),
     ("dns_rotation", "Ротация DNS-серверов", "Использовать весь включённый пул; при отключении — только первый сервер."),
-    ("verify_tls", "Проверять сертификат Google", "Принимать адрес, только если он предъявляет настоящий сертификат Google."),
 )
 
 
@@ -323,10 +321,10 @@ class AntigravityPage(BasePage):
         self.network_label = CaptionLabel("Состояние сети ещё не проверено", self.advanced_card)
         self.network_label.setWordWrap(True)
         advanced_layout.addWidget(self.network_label)
-        self._add_cap_rows(advanced_layout, CAPS[3:6], "Подключение", self.advanced_card)
+        self._add_cap_rows(advanced_layout, CAPS[3:5], "Подключение", self.advanced_card)
         self.add_widget(self.advanced_card)
         self.advanced_card.hide()
-        self._add_cap_rows(advanced_layout, CAPS[6:8], "Свои маршруты", self.advanced_card)
+        self._add_cap_rows(advanced_layout, CAPS[5:7], "Свои маршруты", self.advanced_card)
         routes = SettingsCard(parent=self.advanced_card)
         routes_layout = routes.main_layout
         routes_layout.addWidget(StrongBodyLabel("Адрес и код доступа", routes))
@@ -351,7 +349,7 @@ class AntigravityPage(BasePage):
         set_tooltip(self.route_request_button, "Скопировать запрос для подключения дополнительного маршрута")
         routes_layout.addWidget(self.route_request_button, 0, Qt.AlignmentFlag.AlignLeft)
         advanced_layout.addWidget(routes)
-        self._add_cap_rows(advanced_layout, CAPS[8:], "DNS и сертификат", self.advanced_card)
+        self._add_cap_rows(advanced_layout, CAPS[7:], "DNS", self.advanced_card)
         dns = SettingsCard(parent=self.advanced_card)
         dns_layout = dns.main_layout
         self.providers_host = QWidget(dns)
@@ -360,11 +358,21 @@ class AntigravityPage(BasePage):
         dns_layout.addWidget(StrongBodyLabel("DNS-серверы", dns))
         dns_layout.addWidget(CaptionLabel("Сторонние DNS для выбора маршрута Antigravity.", dns))
         dns_layout.addWidget(self.providers_host)
+        self.custom_dns = LineEdit(dns)
+        self.custom_dns.setPlaceholderText("Свой DNS (IP, DoH или DoT)")
+        set_control_accessibility(self.custom_dns, name="Свой DNS для Antigravity")
+        custom_row = QHBoxLayout()
+        custom_row.addWidget(self.custom_dns, 1)
+        custom_row.addWidget(self._button("Сохранить DNS", lambda: self._send("custom_dns", value=self.custom_dns.text())))
+        dns_layout.addLayout(custom_row)
         order = QHBoxLayout()
         self.first_provider = ComboBox(self.advanced_card)
         set_control_accessibility(self.first_provider, name="Первый DNS-сервер")
         order.addWidget(self.first_provider, 1)
-        order.addWidget(self._button("Поставить первым", self._put_provider_first))
+        self.first_provider_button = self._button("Поставить первым", self._put_provider_first)
+        order.addWidget(self.first_provider_button)
+        self.first_provider.hide()
+        self.first_provider_button.hide()
         dns_layout.addLayout(order)
         advanced_layout.addWidget(dns)
 
@@ -398,9 +406,9 @@ class AntigravityPage(BasePage):
         layout.addWidget(StrongBodyLabel(title, parent))
         short = {"client_patch": "Вход в аккаунт", "bypass": "Работа моделей", "watchdog": "Автопатч"}
         icons = {"client_patch": "fa5s.user-check", "bypass": "fa5s.globe", "watchdog": "fa5s.sync-alt",
-                 "local_proxy": "fa5s.plug", "dns": "fa5s.server", "builtin_exits": "fa5s.random",
+                 "local_proxy": "fa5s.plug", "dns": "fa5s.server",
                  "own_proxy": "fa5s.route", "group_proxy": "fa5s.network-wired",
-                 "dns_rotation": "fa5s.exchange-alt", "verify_tls": "fa5s.shield-alt"}
+                 "dns_rotation": "fa5s.exchange-alt"}
         for name, full_title, hint in caps:
             row = _CapRow(icons[name], short.get(name, full_title), hint, parent)
             row.toggled.connect(lambda on, cap=name: self._toggle_cap(cap, on))
@@ -505,7 +513,7 @@ PrimaryPushButton[antigravityStop="true"]:disabled {{color: {tokens.fg_muted}; b
     def _all_enabled(self):
         caps = self._status.get("caps", {})
         return self._ready and self._hosts_all_on() and all(caps.get(name, {}).get("on") and caps.get(name, {}).get("kind") != "partial"
-                                   for name in ("client_patch", "watchdog", "dns", "local_proxy", "builtin_exits", "group_proxy"))
+                                   for name in ("client_patch", "watchdog", "dns", "local_proxy"))
 
     def _install_missing(self):
         return "installs" in self._status and not any(install.get("path") for install in self._status["installs"])
@@ -671,6 +679,7 @@ PrimaryPushButton[antigravityStop="true"]:disabled {{color: {tokens.fg_muted}; b
         self.refresh_button.setEnabled(not busy)
         self.own_proxy.setEnabled(not busy)
         self.route_code.setEnabled(not busy)
+        self.custom_dns.setEnabled(self._ready and not busy)
         self.first_provider.setEnabled(self._ready and not busy)
         for checkbox in self.providers_host.findChildren(CheckBox):
             checkbox.setEnabled(not busy)
@@ -732,6 +741,8 @@ PrimaryPushButton[antigravityStop="true"]:disabled {{color: {tokens.fg_muted}; b
                 forget.setVisible(bool(install.get("manual")))
             if not self.own_proxy.hasFocus():
                 self.own_proxy.setText(self._status.get("own_proxy", ""))
+            if not self.custom_dns.hasFocus():
+                self.custom_dns.setText(self._status.get("custom_dns", ""))
             self._render_providers(self._status.get("providers", []))
             self._busy_changed(self.controller.busy, self.activity.text() if self.controller.busy else "")
             self._maybe_enable_all()
@@ -778,6 +789,8 @@ PrimaryPushButton[antigravityStop="true"]:disabled {{color: {tokens.fg_muted}; b
 
     def _render_providers(self, providers):
         names = [str(p.get("name", "")) for p in providers]
+        self.first_provider.setVisible(len(names) > 1)
+        self.first_provider_button.setVisible(len(names) > 1)
         if names != self._provider_names:
             while self.providers_layout.count():
                 item = self.providers_layout.takeAt(0)

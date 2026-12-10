@@ -25,6 +25,15 @@ use std::time::Instant;
 
 const FILE_NAME: &str = "settings.json";
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -42,11 +51,13 @@ pub struct Settings {
     #[serde(default)]
     pub group_key: String,
 
-    /// The licence key this machine last had accepted. Kept so a restart or an
-    /// `_N` update starts straight on the main screen; a key for another 3-digit
-    /// version fails `auth::verify_key` and the licence screen comes back.
-    #[serde(default)]
-    pub license_key: String,
+    // Preserve saved keys in existing settings for users who run an older build.
+    #[serde(
+        default,
+        rename = "license_key",
+        skip_serializing_if = "String::is_empty"
+    )]
+    legacy_license_key: String,
 
     /// When the group code and the user's own proxy were last set (unix
     /// seconds, 0 = never). The one added later goes first in the route table
@@ -77,13 +88,28 @@ pub struct Settings {
     /// on when any of its parts is, which keeps one truth instead of two.
     pub dns: bool,
     pub local_proxy: bool,
-    pub builtin_exits: bool,
     pub group_proxy: bool,
+
+    /// Diagnostics only, set by hand in `settings.json`, never by the window:
+    /// the one route the gate hosts may take (`own`, `group`, `exits`, `relay`,
+    /// `direct`, `vpn`), so a measurement can say which path it timed. Empty =
+    /// the normal route table. A named route that is not usable yields no route
+    /// at all rather than quietly measuring another one.
+    #[serde(default)]
+    pub debug_route: String,
 
     /// Providers the user turned off by name. A deny-list rather than an
     /// allow-list on purpose: a provider added in a later release is then on by
     /// default instead of silently missing from everyone's saved settings.
     pub disabled_providers: Vec<String>,
+
+    /// The user's own DNS server(s) for the bypass: IPv4 addresses separated by
+    /// spaces, commas or semicolons. They join the pool as one more provider
+    /// («свой DNS»): raced with the others, every answer judged against the
+    /// reference resolver, so a server that does not substitute the gate hosts
+    /// costs nothing. Empty means the slot is unused.
+    #[serde(default)]
+    pub custom_dns: String,
 
     /// Whether every enabled provider may answer, or only the first one.
     ///
@@ -110,15 +136,10 @@ pub struct Settings {
     /// a newer file still finds its field.
     pub vpn_detect: bool,
 
-    /// Whether a substituted address must prove itself with a real certificate
-    /// before it is handed to the client.
-    ///
-    /// On (the default): the liveness probe completes a full TLS handshake for
-    /// the gate hostname against the public CA roots, so an address that fronts
-    /// anything other than a genuine Google endpoint is dropped from the answer.
-    /// That is the one check standing between an unblock service and a listener
-    /// that could read the traffic. Off: TCP on 443 only — faster on a slow link,
-    /// and no protection against a substituted address that is not what it says.
+    /// No longer a switch: the certificate of a substituted address is always
+    /// verified, and an address that passed is trusted for a day (`resolvers.rs`,
+    /// `TLS_VERIFIED_FOR`). Stays in the file so an older build still finds it.
+    #[allow(dead_code)]
     pub verify_tls: bool,
 
     /// The user's own HTTP proxy ("bring your own exit"). Kept even while off so
@@ -129,26 +150,30 @@ pub struct Settings {
     /// Installs the user pointed at by hand, on top of the ones found by the
     /// scan (the pencil next to each path).
     pub manual_paths: Vec<PathBuf>,
+
+    /// UI color theme preference (`system`, `light`, or `dark`).
+    #[serde(default)]
+    pub theme: ThemeMode,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        // Отсутствие настроек не означает согласия на запуск службы или
-        // изменение клиента. В net67 каждую активную функцию включают вручную.
+        // Службу и изменение клиента включают отдельными действиями во вкладке.
         Self {
             client_patch: false,
             auto_patch: false,
             group_key: String::new(),
-            license_key: String::new(),
+            legacy_license_key: String::new(),
             group_key_at: 0,
             own_proxy_at: 0,
-            patch_declined: false,
+            patch_declined: true,
             decline_unrecorded: false,
             dns: false,
             local_proxy: false,
-            builtin_exits: false,
             group_proxy: false,
+            debug_route: String::new(),
             disabled_providers: Vec::new(),
+            custom_dns: String::new(),
             rotate_providers: true,
             provider_order: Vec::new(),
             vpn_detect: true,
@@ -156,6 +181,7 @@ impl Default for Settings {
             own_proxy: String::new(),
             own_proxy_enabled: false,
             manual_paths: Vec::new(),
+            theme: ThemeMode::System,
         }
     }
 }
@@ -212,6 +238,14 @@ impl Settings {
         self.auto_patch && !self.patch_declined
     }
 
+    pub fn group_proxy_configured(&self) -> bool {
+        !self.group_key.trim().is_empty()
+    }
+
+    pub fn group_proxy_wanted(&self) -> bool {
+        self.group_proxy && self.group_proxy_configured()
+    }
+
     pub fn provider_enabled(&self, name: &str) -> bool {
         !self
             .disabled_providers
@@ -228,8 +262,10 @@ impl Settings {
     }
 }
 
-/// Отсутствующие настройки не разрешают автопатч. Повреждённые отделяются
-/// от них, чтобы фоновые процессы могли сохранить последний читаемый выбор.
+/// What reading the file found. Missing and broken are told apart because they
+/// mean opposite things to the watchdog: no file is a machine nobody configured,
+/// and the defaults are right for it; a file that does not parse is usually one
+/// caught mid-write by another process, and the defaults say "patch" (D27).
 enum Read {
     Parsed(Settings),
     Missing,
@@ -262,10 +298,18 @@ fn parse(text: &str) -> Option<Settings> {
     let value: serde_json::Value =
         serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     let unrecorded = value.get("patch_declined").is_none();
+    let group_unrecorded = value.get("group_proxy").is_none();
     let mut s: Settings = serde_json::from_value(value).ok()?;
     if unrecorded {
         s.patch_declined = !s.client_patch;
         s.decline_unrecorded = true;
+    }
+    if group_unrecorded || !s.group_proxy_configured() {
+        s.group_proxy = s.group_proxy_configured();
+    }
+    // У старого пула могли оставаться только провайдеры, удалённые в 2.39.0.
+    if s.custom_dns.trim().is_empty() || !s.provider_enabled(crate::resolvers::CUSTOM_NAME) {
+        s.set_provider_enabled("dns-ai.ru", true);
     }
     Some(s)
 }
@@ -338,7 +382,10 @@ fn cached() -> Settings {
 
 #[cfg(not(test))]
 fn cached_from_disk() -> Settings {
-    const TTL: Duration = Duration::from_secs(20);
+    // Short on purpose: a switch flipped in the window has to reach the running
+    // relay within a couple of seconds, not half a minute. One small file read
+    // per TTL is nothing next to the DNS queries it sits behind.
+    const TTL: Duration = Duration::from_secs(2);
 
     if let Ok(guard) = CACHE.lock() {
         if let Some((s, at)) = guard.as_ref() {
@@ -362,9 +409,32 @@ fn cached_from_disk() -> Settings {
             .unwrap_or_else(Settings::unreadable),
     };
     if let Ok(mut guard) = CACHE.lock() {
+        let changed = guard.as_ref().is_some_and(|(old, _)| {
+            old.disabled_providers != fresh.disabled_providers
+                || old.provider_order != fresh.provider_order
+                || old.custom_dns != fresh.custom_dns
+                || old.rotate_providers != fresh.rotate_providers
+        });
+        if changed {
+            EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         *guard = Some((fresh.clone(), Instant::now()));
     }
     fresh
+}
+
+/// Bumped whenever a re-read finds the DNS pool's settings changed (a provider
+/// switched, reordered, the user's server edited, rotation flipped). The pool
+/// keeps a decision for minutes and a vetted answer for seconds; both were made
+/// under the old settings, so they compare this and start over when it moved.
+static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn pool_epoch() -> u64 {
+    EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn custom_dns_cached() -> String {
+    cached().custom_dns
 }
 
 pub fn disabled_providers_cached() -> Vec<String> {
@@ -385,12 +455,6 @@ pub fn rotation_enabled() -> bool {
 ///
 /// Read from `dns.rs`, which runs in the window *and* in the relay, so it goes
 /// through the cache like every other cross-process setting.
-/// Whether a substituted address must present a valid certificate for the gate
-/// host before it is used. Read on the resolver's hot path, so it goes through
-/// the cache like every other cross-process setting.
-pub fn verify_tls_enabled() -> bool {
-    cached().verify_tls
-}
 
 /// Whether the watchdog may patch what it finds: auto-patch on, and the patch
 /// not switched off by hand (D27).
@@ -415,19 +479,21 @@ pub fn manual_paths() -> Vec<PathBuf> {
 /// Read by the relay, which restores the proxy variable at every start: without
 /// this it put back a route the window had just switched off.
 pub fn local_proxy_wanted() -> bool {
-    cached().local_proxy
+    !crate::paid::antigravity_enabled() && cached().local_proxy
 }
 
-/// Whether the built-in permitted-region exits may be used as a route.
-///
-/// Defaults to on: a missing settings file means a machine that never opened the
-/// window (the relay's first start races the first save), and the route being
-/// there is the shipped behaviour.
+/// Whether the configured group proxy may be used as a route.
 pub fn group_proxy_enabled() -> bool {
-    cached().group_proxy
+    !crate::paid::antigravity_enabled() && cached().group_proxy_wanted()
+}
+
+pub(crate) fn free_bypass_wanted() -> bool {
+    let c = cached();
+    c.dns || c.local_proxy || c.group_proxy_wanted()
 }
 
 /// The user's own proxy was set after the group code, so it goes first.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn own_proxy_first() -> bool {
     let c = cached();
     c.own_proxy_at > c.group_key_at
@@ -437,9 +503,10 @@ pub fn group_key() -> String {
     cached().group_key.clone()
 }
 
-pub fn builtin_exits_enabled() -> bool {
-    cached().builtin_exits
+pub fn debug_route() -> String {
+    cached().debug_route.clone()
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -450,7 +517,8 @@ mod tests {
         // Nothing has been written in a test process, so this exercises the
         // "first run" path that every new user takes.
         let s = Settings::default();
-        assert!(!s.dns && !s.local_proxy && !s.builtin_exits && !s.group_proxy && !s.auto_patch);
+        assert!(!s.dns && !s.local_proxy && !s.auto_patch);
+        assert!(!s.group_proxy_wanted());
         assert!(s.rotate_providers, "the pool races by default");
         assert!(
             !s.client_patch,
@@ -458,15 +526,36 @@ mod tests {
         );
         assert!(
             !s.auto_patch_wanted(),
-            "новая установка не меняется без команды пользователя"
+            "в net67 автопатч включается вручную"
         );
+    }
+
+    #[test]
+    fn legacy_group_switch_requires_a_code_and_keeps_explicit_opt_out() {
+        let empty = parse(r#"{"group_proxy":true,"group_key":" "}"#).unwrap();
+        assert!(!empty.group_proxy);
+        assert!(!empty.group_proxy_wanted());
+        let enabled = parse(r#"{"group_proxy":true,"group_key":"saved"}"#).unwrap();
+        assert!(enabled.group_proxy_wanted());
+        let disabled = parse(r#"{"group_proxy":false,"group_key":"saved"}"#).unwrap();
+        assert!(disabled.group_proxy_configured());
+        assert!(!disabled.group_proxy_wanted());
+    }
+
+    #[test]
+    fn legacy_dns_pool_uses_dns_ai_if_no_custom_server_remains() {
+        let legacy = parse(r#"{"disabled_providers":["dns-ai.ru"]}"#).unwrap();
+        assert!(legacy.provider_enabled("dns-ai.ru"));
+        let custom = parse(r#"{"disabled_providers":["dns-ai.ru"],"custom_dns":"192.0.2.53"}"#).unwrap();
+        assert!(!custom.provider_enabled("dns-ai.ru"));
     }
 
     /// G38 under D27: switching the patch off keeps it off, whatever auto-patch
     /// says, until the user asks for the patch again.
     #[test]
     fn a_patch_switched_off_by_hand_is_not_put_back() {
-        let mut s = Settings { auto_patch: true, ..Settings::default() };
+        let mut s = Settings::default();
+        s.auto_patch = true;
         s.patch_declined = true;
         assert!(s.auto_patch, "the auto-patch wish itself is kept");
         assert!(!s.auto_patch_wanted());
@@ -498,7 +587,8 @@ mod tests {
         assert!(!on.patch_declined && on.decline_unrecorded);
         assert!(on.auto_patch_wanted());
 
-        let recorded = parse(r#"{"client_patch": false, "patch_declined": false, "auto_patch": true}"#).expect("loads");
+        let recorded = parse(r#"{"client_patch": false, "patch_declined": false, "auto_patch": true}"#)
+            .expect("loads");
         assert!(!recorded.patch_declined && !recorded.decline_unrecorded);
         assert!(
             recorded.auto_patch_wanted(),
@@ -557,6 +647,21 @@ mod tests {
         let json = r#"{"dns": false, "something_from_the_future": 7}"#;
         let s: Settings = serde_json::from_str(json).expect("unknown fields are ignored");
         assert!(!s.dns);
-        assert!(!s.local_proxy, "пропущенные функции остаются выключенными");
+        assert!(!s.local_proxy, "fields left out keep their default");
+        assert_eq!(s.theme, ThemeMode::System);
+    }
+
+    #[test]
+    fn theme_mode_defaults_to_system_and_round_trips() {
+        assert_eq!(Settings::default().theme, ThemeMode::System);
+        for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+            let s = Settings {
+                theme: mode,
+                ..Settings::default()
+            };
+            let json = serde_json::to_string(&s).unwrap();
+            let parsed = parse(&json).unwrap();
+            assert_eq!(parsed.theme, mode);
+        }
     }
 }

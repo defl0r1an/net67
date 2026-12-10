@@ -16,6 +16,22 @@ use crate::gate::{Report, View};
 use crate::ops::{State, Status};
 use crate::utils::mask_path;
 
+/// The report exists in development builds only (owner, 2026-11-03: «создавать
+/// отчёты больше не надо»). Release builds show no button, no TUI row and no
+/// `o` key, and no message sends a user to «Сохранить отчёт»; the relay's logs
+/// are untouched.
+pub const ENABLED: bool = cfg!(debug_assertions);
+
+/// The tail of a «what to try» message: the report when it can be made, the
+/// group otherwise.
+pub fn when_stuck() -> &'static str {
+    if ENABLED {
+        "нажмите «Сохранить отчёт» и пришлите файл с рабочего стола в группу."
+    } else {
+        "напишите об этом в группу."
+    }
+}
+
 /// How much of the relay's own log goes in: enough to cover the last few
 /// minutes of a busy session, short enough to paste into a chat.
 const LOG_LINES: usize = 60;
@@ -25,7 +41,8 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
     let now = crate::utils::local_clock().map_or_else(String::new, |c| c.hms());
     let _ = writeln!(
         out,
-        "net67 / Antigravity v{} — отчёт {}",
+        "{} v{} — отчёт {}",
+        crate::APP_NAME,
         crate::update::current_version(),
         now
     );
@@ -70,9 +87,16 @@ pub fn build(status: Option<&Status>, view: &View) -> String {
         } else {
             format!(", модель {}", o.model)
         };
+        let label = match o.kind {
+            crate::ls_log::OverloadKind::Capacity => "Ошибка 503 (нет мощностей у Google",
+            crate::ls_log::OverloadKind::Quota => "Ошибка 429 (исчерпан лимит токенов",
+            crate::ls_log::OverloadKind::Safety => {
+                "Фильтр безопасности Google (unsafe / prohibited content"
+            }
+        };
         let _ = writeln!(
             out,
-            "Ошибка 503 (нет мощностей у Google{model}): {}, строк за 10 мин: {}",
+            "{label}{model}): {}, строк за 10 мин: {}",
             super::status::ago_text(o.ago),
             o.count
         );
@@ -167,17 +191,21 @@ fn status_part(out: &mut String, s: &Status) {
     let _ = writeln!(out, "Автопатч: {}", onoff(&s.watchdog));
     let _ = writeln!(out, "Обход через DNS: {}", onoff(&s.dns));
     let _ = writeln!(out, "Локальный прокси: {}", onoff(&s.local_proxy));
-    let _ = writeln!(out, "Встроенные выходы: {}", onoff(&s.builtin_exits));
-    let key_present = if crate::settings::group_key().is_empty() { "нет" } else { "есть" };
+    let key_present = if crate::settings::group_key().is_empty() {
+        "нет"
+    } else if crate::group::key_rejected() {
+        "есть, но сервер его не принимает (перестал работать)"
+    } else {
+        "есть"
+    };
     let _ = writeln!(
         out,
-        "Дополнительный маршрут: {}, код доступа: {}, код ПК: {}",
+        "Прокси из группы: {}, ключ: {}, код ПК: {}",
         onoff(&s.group_proxy),
         key_present,
         crate::hwid::pc_code()
     );
     let _ = writeln!(out, "Свой прокси: {}", onoff(&s.own_proxy));
-    let _ = writeln!(out, "Сверять TLS: {}", onoff(&s.verify_tls));
     let _ = writeln!(
         out,
         "Служба: {}{}; правила DNS: {}",
@@ -268,6 +296,19 @@ fn relay_part(out: &mut String, r: &Report) {
             non_empty(&ok.route)
         );
     }
+    if let Some(err) = &r.last_paid_error {
+        let _ = writeln!(
+            out,
+            "Последний сбой PAID: {} с назад, host={}, stage={}, status={}, reason={}, conn={} — {}",
+            crate::gate::now_unix().saturating_sub(err.at),
+            err.host,
+            err.stage,
+            err.status,
+            err.reason,
+            err.conn_id,
+            err.summary
+        );
+    }
     if let Some(e) = &r.last_400 {
         let _ = writeln!(
             out,
@@ -313,10 +354,7 @@ fn relay_part(out: &mut String, r: &Report) {
         // of ten and for one that answers once in fifty, and three field
         // reports (2026-09-21) turned on telling those apart.
         if row.answers > 0 || row.refusals > 0 {
-            parts.push(format!(
-                "ответов {}, отказов {}",
-                row.answers, row.refusals
-            ));
+            parts.push(format!("ответов {}, отказов {}", row.answers, row.refusals));
         }
         if let Some(b) = row.bench_left.filter(|_| !row.usable) {
             parts.push(format!("отложен ещё на {} мин", b / 60 + 1));

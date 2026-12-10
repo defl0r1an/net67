@@ -1,14 +1,15 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::sync::Mutex;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::dns_client;
 use rustls::pki_types::ServerName;
-use rustls::ClientConnection;
+use rustls::{ClientConfig, ClientConnection};
+use serde::{Deserialize, Serialize};
 
 // Choosing an unblock resolver at query time instead of trusting one forever.
 //
@@ -42,6 +43,276 @@ pub enum Transport {
     Udp,
     /// DNS-over-HTTPS. Reachable only through the relay, never by Windows.
     Doh(&'static crate::doh::Endpoint),
+    /// The user's own DNS server(s), read from `settings.custom_dns` at query
+    /// time (`custom_dns_servers`). Like a DoH provider it carries empty `v4`/`v6`:
+    /// the addresses are not ours to put into an NRPT rule, only the relay asks.
+    Custom,
+}
+
+/// The slot the user fills in by hand. The name is what every switch, the
+/// deny-list and the saved order are keyed by, so it never changes.
+pub const CUSTOM_NAME: &str = "свой DNS";
+
+/// One server the user typed into the «свой DNS» slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CustomServer {
+    /// A plain resolver on UDP:53 - `77.88.8.8`.
+    Udp(Ipv4Addr),
+    /// DNS-over-HTTPS - `https://dns.example.com/dns-query`. Always port 443.
+    Doh { host: String, path: String },
+    /// DNS-over-TLS - `tls://dns.example.com` (port 853) or `tls://host:port`.
+    Dot { host: String, port: u16 },
+}
+
+impl CustomServer {
+    /// The one way a server is written back to the settings file and the field.
+    pub fn text(&self) -> String {
+        match self {
+            CustomServer::Udp(ip) => ip.to_string(),
+            CustomServer::Doh { host, path } => format!("https://{}{}", host, path),
+            CustomServer::Dot { host, port } => {
+                if *port == 853 {
+                    format!("tls://{}", host)
+                } else {
+                    format!("tls://{}:{}", host, port)
+                }
+            }
+        }
+    }
+}
+
+/// A hostname or an IPv4 literal; nothing that could smuggle a path, a port, a
+/// credential or an IPv6 bracket into a place that expects a bare name.
+fn valid_host(host: &str) -> Result<(), String> {
+    if host.is_empty() || host.len() > 253 {
+        return Err("пустой адрес сервера".into());
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        || host.starts_with('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+    {
+        return Err(format!("«{}» — не адрес сервера", host));
+    }
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+            return Err(format!("{} не подходит: это не внешний сервер", host));
+        }
+    } else if !host.contains('.') {
+        return Err(format!("«{}» — не адрес сервера", host));
+    }
+    Ok(())
+}
+
+/// One word of the field. The reason is Russian and complete: it is shown to the
+/// user as it is.
+pub fn parse_custom_server(token: &str) -> Result<CustomServer, String> {
+    let token = token.trim();
+    let lower = token.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("doh://"))
+    {
+        // Keep the path's own case: only the scheme and host are case-blind.
+        let rest_orig = &token[token.len() - rest.len()..];
+        let (hostport, path) = match rest_orig.find('/') {
+            Some(i) => (&rest_orig[..i], &rest_orig[i..]),
+            None => (rest_orig, "/dns-query"),
+        };
+        let host = match hostport.rsplit_once(':') {
+            Some((h, "443")) => h,
+            Some(_) => return Err(format!("{}: для DoH поддерживается только порт 443", token)),
+            None => hostport,
+        };
+        let host = host.to_ascii_lowercase();
+        valid_host(&host)?;
+        if path.len() > 200
+            || path
+                .chars()
+                .any(|c| c.is_whitespace() || c == '?' || c == '#')
+        {
+            return Err(format!("{}: путь DoH указан неверно", token));
+        }
+        return Ok(CustomServer::Doh {
+            host,
+            path: path.to_string(),
+        });
+    }
+    if let Some(rest) = lower
+        .strip_prefix("tls://")
+        .or_else(|| lower.strip_prefix("dot://"))
+    {
+        let rest = rest.trim_end_matches('/');
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((h, p)) => (
+                h,
+                p.parse::<u16>()
+                    .ok()
+                    .filter(|p| *p != 0)
+                    .ok_or_else(|| format!("{}: неверный порт", token))?,
+            ),
+            None => (rest, 853),
+        };
+        valid_host(host)?;
+        return Ok(CustomServer::Dot {
+            host: host.to_string(),
+            port,
+        });
+    }
+    if lower.starts_with("http://") {
+        return Err(format!("{}: для DoH нужен https://", token));
+    }
+    if lower.contains("://") {
+        return Err(format!(
+            "{}: поддерживаются IPv4-адрес, https:// (DoH) и tls:// (DoT)",
+            token
+        ));
+    }
+    match token.parse::<Ipv4Addr>() {
+        Ok(ip) => {
+            if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+                // The relay itself listens on 127.0.0.53: pointing it at itself loops.
+                Err(format!("{} не подходит: это не внешний сервер", token))
+            } else {
+                Ok(CustomServer::Udp(ip))
+            }
+        }
+        Err(_) => Err(format!(
+            "{}: нужен IPv4-адрес, https://… (DoH) или tls://… (DoT)",
+            token
+        )),
+    }
+}
+
+fn custom_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+}
+
+/// The user's own servers, strictly: any word that is not a server is an error
+/// naming it, and nothing is kept. Duplicates collapse. At most 8 - a field is
+/// not a list manager, and every one costs a handshake when it is the one asked.
+pub fn parse_custom_dns(text: &str) -> Result<Vec<CustomServer>, String> {
+    let mut out: Vec<CustomServer> = Vec::new();
+    for word in custom_words(text) {
+        let server = parse_custom_server(word)?;
+        if !out.contains(&server) {
+            out.push(server);
+        }
+    }
+    if out.len() > 8 {
+        return Err("Слишком много серверов — не больше 8.".into());
+    }
+    Ok(out)
+}
+
+/// What is stored, read leniently: a word that no longer parses is skipped
+/// rather than taking the rest down with it.
+pub fn custom_dns_servers() -> Vec<CustomServer> {
+    let text = crate::settings::custom_dns_cached();
+    let mut out: Vec<CustomServer> = Vec::new();
+    for word in custom_words(&text) {
+        if let Ok(s) = parse_custom_server(word) {
+            if !out.contains(&s) && out.len() < 8 {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// Addresses of a DoH/DoT host, remembered for ten minutes. An IPv4 literal is
+/// its own answer. Resolved by the system, which is fine here: the three gate
+/// hosts are the only names the relay ever has to keep away from it (D25), and
+/// the certificate still has to prove the name, so a poisoned answer fails
+/// the handshake rather than becoming anything.
+fn host_addrs(host: &str) -> Vec<IpAddr> {
+    use std::net::ToSocketAddrs;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return vec![ip];
+    }
+    static MEMO: Mutex<Option<HashMap<String, (Vec<IpAddr>, Instant)>>> = Mutex::new(None);
+    const KEEP: Duration = Duration::from_secs(600);
+    if let Ok(g) = MEMO.lock() {
+        if let Some((ips, at)) = g.as_ref().and_then(|m| m.get(host)) {
+            if at.elapsed() < KEEP && !ips.is_empty() {
+                return ips.clone();
+            }
+        }
+    }
+    let mut ips: Vec<IpAddr> = (host, 443u16)
+        .to_socket_addrs()
+        .map(|it| it.map(|a| a.ip()).collect())
+        .unwrap_or_default();
+    // IPv4 first: a line without IPv6 must not spend its slice on one.
+    ips.sort_by_key(|ip| ip.is_ipv6());
+    ips.dedup();
+    if let Ok(mut g) = MEMO.lock() {
+        let m = g.get_or_insert_with(HashMap::new);
+        if ips.is_empty() {
+            // Keep serving the last good answer rather than none.
+            if let Some((old, _)) = m.get(host) {
+                return old.clone();
+            }
+        } else {
+            m.insert(host.to_string(), (ips.clone(), Instant::now()));
+        }
+    }
+    ips
+}
+
+/// A DoH endpoint for a name typed by the user. `doh::Endpoint` borrows its
+/// strings for `'static` (the built-in ones are literals), so each distinct
+/// (host, path) is leaked once and handed out again - a handful of bytes for
+/// the life of the process, bounded by what the field can hold.
+fn custom_doh_endpoint(host: &str, path: &str) -> &'static crate::doh::Endpoint {
+    static MADE: Mutex<Vec<&'static crate::doh::Endpoint>> = Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ep) = made.iter().find(|e| e.host == host && e.path == path) {
+        return ep;
+    }
+    let ep: &'static crate::doh::Endpoint = Box::leak(Box::new(crate::doh::Endpoint {
+        host: Box::leak(host.to_string().into_boxed_str()),
+        path: Box::leak(path.to_string().into_boxed_str()),
+        addrs: &[],
+    }));
+    made.push(ep);
+    ep
+}
+
+fn ask_custom(
+    server: &CustomServer,
+    query: &[u8],
+    if_index: u32,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let mut reply = match server {
+        CustomServer::Udp(ip) => dns_client::query_raw_via(query, *ip, if_index, timeout).ok()?,
+        CustomServer::Doh { host, path } => {
+            let ips = host_addrs(host);
+            crate::doh::query_at(custom_doh_endpoint(host, path), &ips, query, timeout).ok()?
+        }
+        CustomServer::Dot { host, port } => {
+            let ips = host_addrs(host);
+            crate::dot::query(host, *port, &ips, query, timeout).ok()?
+        }
+    };
+    // Re-stamp the transaction id: a DoH/DoT server may answer with another one,
+    // and the reply is handed to Windows over UDP:53, where a mismatch is a drop.
+    if reply.len() >= 2 && query.len() >= 2 {
+        reply[0] = query[0];
+        reply[1] = query[1];
+    }
+    Some(reply)
+}
+
+/// Whether the «свой DNS» slot is empty. Without anything in it the slot is not
+/// a provider at all: nothing to ask.
+fn custom_is_empty() -> bool {
+    custom_dns_servers().is_empty()
 }
 
 /// One unblock service. Addresses are tried in order; the first that answers
@@ -93,17 +364,14 @@ pub const PROVIDERS: &[Provider] = &[
         v6: &[],
         transport: Transport::Doh(&DNS_AI),
     },
+    // Last on purpose: the user's own server(s). Not a provider at all until
+    // they type one in: `provider_disabled` keeps it out of the race, the
+    // rotation and the head-of-list choice while the field is empty.
     Provider {
-        name: "comss.one",
-        v4: &["83.220.169.155", "212.109.195.93", "195.133.25.16"],
+        name: CUSTOM_NAME,
+        v4: &[],
         v6: &[],
-        transport: Transport::Udp,
-    },
-    Provider {
-        name: "geohide.ru",
-        v4: &["45.155.204.190", "37.230.192.51"],
-        v6: &["2a0c:9300:0:54::1"],
-        transport: Transport::Udp,
+        transport: Transport::Custom,
     },
     // xbox-dns.ru is not here any more (owner, 2.14.0_1). Measured over the ISP
     // link on 2026-09-18, both its resolvers answer both gate hosts with genuine
@@ -131,18 +399,466 @@ pub const PROVIDERS: &[Provider] = &[
 /// dead address failed safely and therefore failed *quietly*.
 ///
 /// Every entry below is live and was verified answering on `/dns-query` before
-/// being written here. The third, `185.251.90.181`, replaced `94.232.43.149`
-/// (msk1, nginx) on 2026-09-27 at the service's request - the old node is being
-/// withdrawn; the new one answered `/dns-query` over h2 the same day. The walk spreads queries
-/// evenly across all three - which is the point of listing a node at all (G43).
-/// When re-checking (P14), check the ADDRESSES too, not only whether the
-/// provider still substitutes: a hardcoded address is a measurement with an
-/// expiry date.
+/// being written here.
+/// 2026-10-20: `192.144.59.14` (timeout) and `186.246.49.127` (refused) were
+/// replaced by `194.87.196.13` and the earlier second IPv4 node.
+/// 2026-11-27 (`endpoints.json` serial 9): replaced rotated node `45.151.102.219`
+/// / `2a12:5940:d4ef::219` with `45.15.184.29` / `2a12:5940:d4ef::2` (verified
+/// h2 with `*.dns-ai.ru` cert in ~0.15 s) and removed retired `185.251.90.181`
+/// (spb3; public `:443/:853` closed). Its IPv6 pair (`2a00:b700:5::3:62`,
+/// `2a12:5940:d4ef::2`) is listed too; `doh.rs` benches failing addresses (30 s,
+/// doubling to 15 min) so lines without IPv6 pay once per bench.
+/// 2026-11-30 (`endpoints.json` serial 10): replaced retired `194.87.196.13`
+/// / `2a00:b700:5::3:62` with `46.29.165.153` / `2a00:b700:3::1:96`.
+/// At runtime, when `DNS_AI` is enabled and used, `maybe_refresh_dns_ai_endpoints`
+/// refreshes this address list from `DNS_AI_ENDPOINTS_URL` on startup and every
+/// 24 hours.
 pub static DNS_AI: crate::doh::Endpoint = crate::doh::Endpoint {
     host: "dns.dns-ai.ru",
     path: "/dns-query",
-    addrs: &["192.144.59.14", "186.246.49.127", "185.251.90.181"],
+    addrs: &[
+        "45.15.184.29",
+        "46.29.165.153",
+        "2a12:5940:d4ef::2",
+        "2a00:b700:3::1:96",
+    ],
 };
+
+const DNS_AI_ENDPOINTS_URL: &str =
+    "https://github.com/confeden/DNS-AI/raw/refs/heads/main/endpoints.json";
+const DNS_AI_BUILTIN_SERIAL: u64 = 10;
+const DNS_AI_REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const DNS_AI_RETRY_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+const DNS_AI_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const DNS_AI_IO_TIMEOUT: Duration = Duration::from_secs(8);
+const DNS_AI_MAX_BODY: usize = 64 * 1024;
+const DNS_AI_MAX_ADDRS: usize = 16;
+
+#[derive(Debug, Deserialize)]
+struct EndpointsFeed {
+    v: u32,
+    serial: u64,
+    #[serde(default)]
+    updated: Option<String>,
+    #[serde(default)]
+    v4: Vec<String>,
+    #[serde(default)]
+    v6: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedEndpoints {
+    fetched_at_unix: u64,
+    serial: u64,
+    updated: Option<String>,
+    addrs: Vec<IpAddr>,
+}
+
+struct DnsAiDynamic {
+    loaded_disk: bool,
+    addrs: Vec<IpAddr>,
+    serial: u64,
+    in_flight: bool,
+    next_attempt_at: Option<Instant>,
+}
+
+impl DnsAiDynamic {
+    fn new() -> Self {
+        Self {
+            loaded_disk: false,
+            addrs: Vec::new(),
+            serial: DNS_AI_BUILTIN_SERIAL,
+            in_flight: false,
+            next_attempt_at: None,
+        }
+    }
+}
+
+static DNS_AI_STATE: OnceLock<Mutex<DnsAiDynamic>> = OnceLock::new();
+
+fn dns_ai_state() -> &'static Mutex<DnsAiDynamic> {
+    DNS_AI_STATE.get_or_init(|| Mutex::new(DnsAiDynamic::new()))
+}
+
+fn dns_ai_cache_path() -> std::path::PathBuf {
+    crate::dns_forwarder::log_dir().join("dns-ai-endpoints.json")
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+            let reserved_hi = o[0] >= 240;
+            !v4.is_unspecified()
+                && !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_multicast()
+                && !cgnat
+                && o[0] != 0
+                && !reserved_hi
+        }
+        IpAddr::V6(v6) => {
+            let s0 = v6.segments()[0];
+            let unique_local = (s0 & 0xfe00) == 0xfc00;
+            let link_local = (s0 & 0xffc0) == 0xfe80;
+            !v6.is_unspecified()
+                && !v6.is_loopback()
+                && !v6.is_multicast()
+                && !unique_local
+                && !link_local
+                && v6.to_ipv4_mapped().is_none()
+        }
+    }
+}
+
+fn parse_dns_ai_endpoints(raw: &[u8]) -> Result<(u64, Option<String>, Vec<IpAddr>), String> {
+    let feed: EndpointsFeed =
+        serde_json::from_slice(raw).map_err(|e| format!("invalid JSON: {}", e))?;
+    if feed.v != 1 {
+        return Err(format!("unsupported endpoints schema v={}", feed.v));
+    }
+    if feed.serial < DNS_AI_BUILTIN_SERIAL {
+        return Err(format!(
+            "stale endpoints serial {} < builtin {}",
+            feed.serial, DNS_AI_BUILTIN_SERIAL
+        ));
+    }
+
+    let mut addrs: Vec<IpAddr> = Vec::new();
+    let mut v4_count = 0usize;
+    for raw_ip in &feed.v4 {
+        let Ok(ip) = raw_ip.trim().parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
+        let ip = IpAddr::V4(ip);
+        if is_public_ip(ip) && !addrs.contains(&ip) {
+            addrs.push(ip);
+            v4_count += 1;
+            if addrs.len() >= DNS_AI_MAX_ADDRS {
+                break;
+            }
+        }
+    }
+    for raw_ip in &feed.v6 {
+        if addrs.len() >= DNS_AI_MAX_ADDRS {
+            break;
+        }
+        let Ok(ip) = raw_ip.trim().parse::<std::net::Ipv6Addr>() else {
+            continue;
+        };
+        let ip = IpAddr::V6(ip);
+        if is_public_ip(ip) && !addrs.contains(&ip) {
+            addrs.push(ip);
+        }
+    }
+    if v4_count == 0 {
+        return Err("endpoints feed contains no valid public IPv4 addresses".to_string());
+    }
+    Ok((feed.serial, feed.updated, addrs))
+}
+
+fn parse_allowed_github_url(url: &str) -> Result<(String, String), String> {
+    let rest = url
+        .trim()
+        .strip_prefix("https://")
+        .ok_or_else(|| "only https:// URLs are allowed".to_string())?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.contains('@') || authority.contains(':') {
+        return Err("disallowed userinfo or port in URL".to_string());
+    }
+    let host = authority.to_ascii_lowercase();
+    if host != "github.com" && host != "raw.githubusercontent.com" {
+        return Err(format!("disallowed redirect host: {}", host));
+    }
+    if path.is_empty() || !path.starts_with('/') {
+        return Err("invalid URL path".to_string());
+    }
+    Ok((host, path.to_string()))
+}
+
+fn endpoints_tls_config() -> Arc<ClientConfig> {
+    static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        let mut cfg = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(cfg)
+    })
+    .clone()
+}
+
+fn decode_http_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    while cursor < raw.len() {
+        let rem = &raw[cursor..];
+        let Some(pos) = rem.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let line = std::str::from_utf8(&rem[..pos])
+            .map_err(|e| format!("invalid chunk size encoding: {}", e))?
+            .trim();
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|e| format!("invalid chunk size hex '{}': {}", size_hex, e))?;
+        if chunk_size == 0 {
+            break;
+        }
+        let chunk_start = cursor + pos + 2;
+        let Some(chunk_end) = chunk_start.checked_add(chunk_size) else {
+            return Err("chunk size out of range".to_string());
+        };
+        if chunk_end > raw.len() {
+            return Err("truncated chunk data in HTTP response".to_string());
+        }
+        out.extend_from_slice(&raw[chunk_start..chunk_end]);
+        cursor = chunk_end + 2;
+    }
+    Ok(out)
+}
+
+fn fetch_https_json(start_url: &str) -> Result<Vec<u8>, String> {
+    let mut url = start_url.to_string();
+    for _ in 0..4 {
+        let (host, path) = parse_allowed_github_url(&url)?;
+        let addrs: Vec<_> = (host.as_str(), 443)
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS resolution failed for {}: {}", host, e))?
+            .collect();
+        let mut sock = None;
+        let mut last_err = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, DNS_AI_CONNECT_TIMEOUT) {
+                Ok(s) => {
+                    s.set_read_timeout(Some(DNS_AI_IO_TIMEOUT)).ok();
+                    s.set_write_timeout(Some(DNS_AI_IO_TIMEOUT)).ok();
+                    sock = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let mut sock = sock.ok_or_else(|| {
+            format!(
+                "connect {}:443 failed: {}",
+                host,
+                last_err.map_or_else(|| "no addresses".to_string(), |e| e.to_string())
+            )
+        })?;
+
+        let server_name = ServerName::try_from(host.clone())
+            .map_err(|e| format!("invalid TLS server name {}: {}", host, e))?;
+        let mut conn = ClientConnection::new(endpoints_tls_config(), server_name)
+            .map_err(|e| format!("TLS init failed: {}", e))?;
+        let mut stream = rustls::Stream::new(&mut conn, &mut sock);
+        let req = format!(
+            "GET {} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             User-Agent: ag_unlocker/{}\r\n\
+             Accept: application/json\r\n\
+             Connection: close\r\n\r\n",
+            path,
+            host,
+            crate::update::current_version()
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("write request failed: {}", e))?;
+        stream.flush().map_err(|e| format!("flush failed: {}", e))?;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > DNS_AI_MAX_BODY {
+                        return Err("endpoints response exceeded size limit".to_string());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(format!("read HTTPS response failed: {}", e)),
+            }
+        }
+
+        let header_end = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| "missing HTTP header delimiter".to_string())?;
+        let header_str = String::from_utf8_lossy(&buf[..header_end]);
+        let body = &buf[header_end + 4..];
+
+        let mut lines = header_str.lines();
+        let status_line = lines.next().unwrap_or("");
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| format!("invalid HTTP status line: {}", status_line))?;
+
+        let mut location = None;
+        let mut is_chunked = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim();
+                let v = v.trim();
+                if k.eq_ignore_ascii_case("location") {
+                    location = Some(v.to_string());
+                } else if k.eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                }
+            }
+        }
+
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            let next = location.ok_or_else(|| "redirect missing Location header".to_string())?;
+            url = if next.starts_with('/') {
+                format!("https://{}{}", host, next)
+            } else {
+                next
+            };
+            continue;
+        }
+        if status_code != 200 {
+            return Err(format!("HTTP {} from {}", status_code, host));
+        }
+        return if is_chunked {
+            decode_http_chunked(body)
+        } else {
+            Ok(body.to_vec())
+        };
+    }
+    Err("too many HTTP redirects".to_string())
+}
+
+fn ensure_dns_ai_cache_loaded(state: &mut DnsAiDynamic) {
+    if state.loaded_disk {
+        return;
+    }
+    state.loaded_disk = true;
+    let Ok(raw) = std::fs::read(dns_ai_cache_path()) else {
+        return;
+    };
+    let Ok(cached) = serde_json::from_slice::<CachedEndpoints>(&raw) else {
+        return;
+    };
+    if cached.serial < DNS_AI_BUILTIN_SERIAL {
+        return;
+    }
+    let valid: Vec<IpAddr> = cached
+        .addrs
+        .into_iter()
+        .filter(|ip| is_public_ip(*ip))
+        .take(DNS_AI_MAX_ADDRS)
+        .collect();
+    if valid.iter().any(|ip| ip.is_ipv4()) {
+        state.addrs = valid;
+        state.serial = cached.serial;
+    }
+}
+
+fn save_dns_ai_cache(cached: &CachedEndpoints) {
+    let path = dns_ai_cache_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(cached) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            std::fs::rename(&tmp, &path).ok();
+        }
+    }
+}
+
+fn dns_ai_addrs() -> Option<Vec<IpAddr>> {
+    let Ok(mut state) = dns_ai_state().lock() else {
+        return None;
+    };
+    ensure_dns_ai_cache_loaded(&mut state);
+    if state.addrs.is_empty() {
+        None
+    } else {
+        Some(state.addrs.clone())
+    }
+}
+
+fn maybe_refresh_dns_ai_endpoints() {
+    let now = Instant::now();
+    {
+        let Ok(mut state) = dns_ai_state().lock() else {
+            return;
+        };
+        ensure_dns_ai_cache_loaded(&mut state);
+        if state.in_flight {
+            return;
+        }
+        if let Some(next_at) = state.next_attempt_at {
+            if now < next_at {
+                return;
+            }
+        }
+        state.in_flight = true;
+    }
+
+    thread::spawn(|| {
+        let result = fetch_https_json(DNS_AI_ENDPOINTS_URL)
+            .and_then(|bytes| parse_dns_ai_endpoints(&bytes));
+        let Ok(mut state) = dns_ai_state().lock() else {
+            return;
+        };
+        state.in_flight = false;
+        match result {
+            Ok((serial, updated, addrs)) => {
+                state.next_attempt_at = Some(Instant::now() + DNS_AI_REFRESH_INTERVAL);
+                let changed = state.addrs != addrs || state.serial != serial;
+                state.addrs = addrs.clone();
+                state.serial = serial;
+                save_dns_ai_cache(&CachedEndpoints {
+                    fetched_at_unix: unix_now(),
+                    serial,
+                    updated: updated.clone(),
+                    addrs,
+                });
+                if changed {
+                    crate::dns_forwarder::log_proxy(&format!(
+                        "DNS-AI: обновлены адреса (serial={}, count={})",
+                        serial,
+                        state.addrs.len()
+                    ));
+                }
+            }
+            Err(why) => {
+                state.next_attempt_at = Some(Instant::now() + DNS_AI_RETRY_COOLDOWN);
+                crate::dns_forwarder::log_proxy(&format!(
+                    "DNS-AI: не удалось обновить список адресов ({})",
+                    why
+                ));
+            }
+        }
+    });
+}
 
 /// Resolvers used only to recognise an unsubstituted answer. They must be
 /// services with no geo-unblocking of their own - that is the whole point of
@@ -498,7 +1214,47 @@ fn cached_liveness(addr: &IpAddr) -> Option<bool> {
     (at.elapsed() < ttl).then_some(*alive)
 }
 
+/// How long a certificate check that passed is believed (once a day).
+///
+/// The chain and the name are verified against the public roots, always. Doing it
+/// on every 20-second liveness probe costs a full handshake each time for an
+/// answer that changes about as often as a provider rebuilds its proxy, so an
+/// address that passed is only re-checked after this long; in between, the probe
+/// is the connection alone. A failure is never remembered: it is retried at the
+/// liveness cadence like any dead address.
+const TLS_VERIFIED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+
+static TLS_VERIFIED: Mutex<Option<HashMap<(IpAddr, String), Instant>>> = Mutex::new(None);
+
+fn tls_verified_recently(addr: IpAddr, name: &str) -> bool {
+    let Ok(guard) = TLS_VERIFIED.lock() else {
+        return false;
+    };
+    guard
+        .as_ref()
+        .and_then(|m| m.get(&(addr, name.to_string())))
+        .is_some_and(|at| at.elapsed() < TLS_VERIFIED_FOR)
+}
+
+fn remember_tls_verified(addr: IpAddr, name: &str) {
+    if let Ok(mut guard) = TLS_VERIFIED.lock() {
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert((addr, name.to_string()), Instant::now());
+    }
+}
+
 fn remember_liveness(addr: IpAddr, alive: bool) {
+    // An address that stopped answering has to prove itself again when it comes
+    // back: the day's trust was for the endpoint that was there, not for
+    // whatever is listening after an outage.
+    if !alive {
+        if let Ok(mut guard) = TLS_VERIFIED.lock() {
+            if let Some(m) = guard.as_mut() {
+                m.retain(|(a, _), _| *a != addr);
+            }
+        }
+    }
     if let Ok(mut guard) = LIVENESS.lock() {
         guard
             .get_or_insert_with(HashMap::new)
@@ -520,8 +1276,8 @@ fn remember_liveness(addr: IpAddr, alive: bool) {
 /// paths below answer `false`: giving an unverifiable address the benefit of the
 /// doubt is exactly the doubt the check exists to remove.
 ///
-/// With no `sni` — the user switched the check off — it falls back to the
-/// connection alone.
+/// With no `sni` it falls back to the connection alone. A handshake that
+/// verified is remembered for `TLS_VERIFIED_FOR`.
 fn reachable(addr: IpAddr, budget: Duration, sni: Option<&str>) -> bool {
     let Ok(sock) =
         std::net::TcpStream::connect_timeout(&SocketAddr::new(addr, LIVENESS_PORT), budget)
@@ -531,6 +1287,9 @@ fn reachable(addr: IpAddr, budget: Duration, sni: Option<&str>) -> bool {
     let Some(name) = sni else {
         return true;
     };
+    if tls_verified_recently(addr, name) {
+        return true;
+    }
     let Ok(server) = ServerName::try_from(name.to_string()) else {
         return false;
     };
@@ -562,6 +1321,7 @@ fn reachable(addr: IpAddr, budget: Duration, sni: Option<&str>) -> bool {
             }
         }
     }
+    remember_tls_verified(addr, name);
     true
 }
 
@@ -601,14 +1361,7 @@ fn dead_addrs(addrs: &[IpAddr], fresh: bool, sni: Option<&str>) -> Vec<IpAddr> {
     for a in &unknown {
         let tx = tx.clone();
         let addr = *a;
-        // The switch is read here, at the one place the probe is started, so an
-        // answer already in the liveness cache is not re-judged by a rule that
-        // changed after it was measured — the cache entry expires on its own.
-        let sni = if crate::settings::verify_tls_enabled() {
-            sni.map(|s| s.to_string())
-        } else {
-            None
-        };
+        let sni = sni.map(|s| s.to_string());
         thread::spawn(move || {
             let ok = reachable(addr, budget, sni.as_deref());
             tx.send((addr, ok)).ok();
@@ -717,7 +1470,24 @@ fn learn_proxy_addrs(idx: usize, addrs: Vec<IpAddr>) {
     }
 }
 
+/// Forgets every remembered choice and answer once the pool's settings have
+/// changed since they were made, so a switch in the window acts on the very next
+/// query instead of after the cache expires (up to `CHOICE_TTL`).
+fn sync_with_settings() {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let now = crate::settings::pool_epoch();
+    if SEEN.swap(now, Ordering::Relaxed) != now {
+        if let Ok(mut g) = CHOICE.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = ANSWERS.lock() {
+            *g = None;
+        }
+    }
+}
+
 fn cached_choice(key: &(String, u16)) -> Option<(usize, Verdict)> {
+    sync_with_settings();
     let guard = CHOICE.lock().ok()?;
     let map = guard.as_ref()?;
     let (idx, verdict, at) = map.get(key)?;
@@ -760,6 +1530,7 @@ fn cached_answer(
     stale: bool,
     from_client: bool,
 ) -> Option<(Vec<u8>, &'static str, Verdict)> {
+    sync_with_settings();
     let key = answer_key(query)?;
     let mut guard = ANSWERS.lock().ok()?;
     let hit = guard.as_mut()?.get_mut(&key)?;
@@ -897,6 +1668,7 @@ fn only_provider() -> Option<&'static str> {
     in_user_order()
         .into_iter()
         .map(|p| p.name)
+        .filter(|n| *n != CUSTOM_NAME || !custom_is_empty())
         .find(|n| !disabled.iter().any(|d| d.eq_ignore_ascii_case(n)))
 }
 
@@ -974,6 +1746,11 @@ fn provider_disabled(name: &str) -> bool {
     if denied(name) {
         return true;
     }
+    // The user's slot with nothing in it: there is no server to ask, and with
+    // rotation off it must not be taken for the head of the list either.
+    if name == CUSTOM_NAME && custom_is_empty() {
+        return true;
+    }
     // Rotation off: everything below the head of the list is treated exactly the
     // way a switched-off provider is, so the race, the fallback list and the
     // NRPT nameservers all narrow together instead of disagreeing.
@@ -1004,8 +1781,30 @@ fn ask_provider(
             }
             None
         }
+        Transport::Custom => {
+            for server in custom_dns_servers() {
+                if let Some(reply) = ask_custom(&server, query, if_index, timeout) {
+                    return Some(reply);
+                }
+            }
+            None
+        }
         Transport::Doh(endpoint) => {
-            let mut reply = crate::doh::query(endpoint, query, timeout).ok()?;
+            let override_addrs = if std::ptr::eq(endpoint, &DNS_AI) {
+                if !provider_disabled(LEAD_PROVIDER) {
+                    maybe_refresh_dns_ai_endpoints();
+                }
+                dns_ai_addrs()
+            } else {
+                None
+            };
+            let result = match override_addrs.as_deref() {
+                Some(addrs) if !addrs.is_empty() => {
+                    crate::doh::query_at(endpoint, addrs, query, timeout)
+                }
+                _ => crate::doh::query(endpoint, query, timeout),
+            };
+            let mut reply = result.ok()?;
             // Re-stamp the transaction id. RFC 8484 tells a DoH client to send 0
             // and a server is free to answer with 0 whatever we asked with, but
             // the reply is handed to Windows over UDP:53, where an id that does
@@ -1232,6 +2031,17 @@ fn one_shot_floor(provider: &Provider, budget: Duration) -> Duration {
     match provider.transport {
         Transport::Doh(_) => budget.max(DOH_FAST_TIMEOUT),
         Transport::Udp => budget,
+        // A DoH/DoT server needs a handshake before it can answer at all.
+        Transport::Custom => {
+            if custom_dns_servers()
+                .iter()
+                .any(|c| !matches!(c, CustomServer::Udp(_)))
+            {
+                budget.max(DOH_FAST_TIMEOUT)
+            } else {
+                budget
+            }
+        }
     }
 }
 
@@ -1660,16 +2470,46 @@ pub fn resolve_a_best(name: &str, if_index: u32) -> Option<(Vec<Ipv4Addr>, &'sta
     Some((addrs, provider, verdict))
 }
 
+/// Candidates, not a DNS verdict: even when today's race returns genuine
+/// Google (or nothing), another provider's known proxy may carry this SNI.
+/// Every address MUST pass the host-specific TLS/HTTP probe before use.
+pub fn dns_proxy_candidates(name: &str, if_index: u32) -> Vec<Ipv4Addr> {
+    ensure_proxy_sets_learned(if_index);
+    let mut out = match resolve_a_best(name, if_index) {
+        Some((ips, provider, Verdict::Substituted)) if !provider_disabled(provider) => ips,
+        _ => Vec::new(),
+    };
+    for (idx, provider) in PROVIDERS.iter().enumerate() {
+        if provider_disabled(provider.name) {
+            continue;
+        }
+        for addr in known_proxy_addrs(idx) {
+            if let IpAddr::V4(ip) = addr {
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Genuine Google for `name`, as the routing table's own path resolves it: the
 /// reference resolvers asked over the **default route**, i.e. through the
 /// user's VPN when one holds it, so the edge is the one that tunnel's exit is
 /// served from. What the `Vpn` route connects to.
+///
+/// When the default route returns nothing usable (e.g. a TUN `hijack-dns`
+/// returning FakeIP `198.18/15`, loopback, or dropping raw UDP:53) and a
+/// physical ISP interface is pinned, falls back to asking the reference
+/// resolvers via that physical interface and logs the reason.
 ///
 /// Cached for a minute: it is asked once per gate connection on that route, and
 /// Google's edge for a name does not move on that scale.
 pub fn genuine_a(name: &str) -> Vec<Ipv4Addr> {
     const TTL: Duration = Duration::from_secs(60);
     const BUDGET: Duration = Duration::from_secs(2);
+    const PIN_FALLBACK_BUDGET: Duration = Duration::from_secs(1);
     static CACHE: Mutex<Option<HashMap<String, (Vec<Ipv4Addr>, Instant)>>> = Mutex::new(None);
 
     let key = name.trim_end_matches('.').to_ascii_lowercase();
@@ -1682,21 +2522,60 @@ pub fn genuine_a(name: &str) -> Vec<Ipv4Addr> {
     }
     let query = dns_client::build_query(&key, 0x7A7A);
     let mut out: Vec<Ipv4Addr> = Vec::new();
+    let mut rejected: Vec<Ipv4Addr> = Vec::new();
+    let mut last_err: Option<String> = None;
     for server in REFERENCE_V4 {
         let Ok(ip) = server.parse::<Ipv4Addr>() else {
             continue;
         };
-        if let Ok(reply) = dns_client::query_raw_via(&query, ip, 0, BUDGET) {
-            out = dns_client::answer_addrs(&reply)
-                .into_iter()
-                .filter_map(|a| match a {
-                    IpAddr::V4(v4) if is_public_v4(v4) => Some(v4),
-                    _ => None,
-                })
-                .collect();
-            if !out.is_empty() {
-                break;
+        match dns_client::query_raw_via(&query, ip, 0, BUDGET) {
+            Ok(reply) => {
+                let addrs = dns_client::answer_addrs(&reply);
+                let (public, non_public) = split_genuine_v4(&addrs);
+                if !public.is_empty() {
+                    out = public;
+                    break;
+                }
+                for bad in non_public {
+                    if !rejected.contains(&bad) {
+                        rejected.push(bad);
+                    }
+                }
             }
+            Err(why) => last_err = Some(why),
+        }
+    }
+    if out.is_empty() {
+        let why = describe_genuine_miss(&rejected, last_err.as_deref());
+        let pin = crate::net::pin_interface();
+        if pin != 0 {
+            for server in REFERENCE_V4 {
+                let Ok(ip) = server.parse::<Ipv4Addr>() else {
+                    continue;
+                };
+                if let Ok(reply) = dns_client::query_raw_via(&query, ip, pin, PIN_FALLBACK_BUDGET) {
+                    let addrs = dns_client::answer_addrs(&reply);
+                    let (public, _) = split_genuine_v4(&addrs);
+                    if !public.is_empty() {
+                        out = public;
+                        break;
+                    }
+                }
+            }
+            if out.is_empty() {
+                crate::dns_forwarder::log_proxy(&format!(
+                    "DNS genuine {key}: не разрешается по умолчанию ({why}) и через if{pin}"
+                ));
+            } else {
+                crate::dns_forwarder::log_proxy(&format!(
+                    "DNS genuine {key}: по умолчанию пусто ({why}) — получено через if{pin} ({} IP)",
+                    out.len()
+                ));
+            }
+        } else {
+            crate::dns_forwarder::log_proxy(&format!(
+                "DNS genuine {key}: не разрешается ({why})"
+            ));
         }
     }
     if !out.is_empty() {
@@ -1707,6 +2586,43 @@ pub fn genuine_a(name: &str) -> Vec<Ipv4Addr> {
         }
     }
     out
+}
+
+fn split_genuine_v4(addrs: &[IpAddr]) -> (Vec<Ipv4Addr>, Vec<Ipv4Addr>) {
+    let mut public = Vec::new();
+    let mut non_public = Vec::new();
+    for a in addrs {
+        if let IpAddr::V4(v4) = *a {
+            if is_public_v4(v4) {
+                public.push(v4);
+            } else {
+                non_public.push(v4);
+            }
+        }
+    }
+    (public, non_public)
+}
+
+fn describe_genuine_miss(rejected: &[Ipv4Addr], last_err: Option<&str>) -> String {
+    if !rejected.is_empty() {
+        let list: Vec<String> = rejected.iter().take(4).map(ToString::to_string).collect();
+        let joined = list.join(", ");
+        if rejected.iter().any(|ip| {
+            let o = ip.octets();
+            o[0] == 198 && (18..20).contains(&o[1])
+        }) {
+            return format!("FakeIP/непубличный ответ [{joined}]");
+        }
+        if rejected.iter().any(Ipv4Addr::is_loopback) {
+            return format!("loopback [{joined}]");
+        }
+        return format!("непубличный ответ [{joined}]");
+    }
+    last_err
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("пустой ответ")
+        .to_string()
 }
 
 /// An address Google could actually be at. Not the DPI's stubs, and not the
@@ -1860,6 +2776,110 @@ mod tests {
     }
 
     #[test]
+    fn custom_dns_takes_ipv4_doh_and_dot_and_refuses_junk() {
+        let got = parse_custom_dns(
+            "77.88.8.8, 77.88.8.8;1.1.1.1 https://dns.example.com/dns-query tls://Dns.Example.com tls://x.example.org:8853 https://dns.example.com",
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                CustomServer::Udp("77.88.8.8".parse().unwrap()),
+                CustomServer::Udp("1.1.1.1".parse().unwrap()),
+                CustomServer::Doh {
+                    host: "dns.example.com".into(),
+                    path: "/dns-query".into()
+                },
+                CustomServer::Dot {
+                    host: "dns.example.com".into(),
+                    port: 853
+                },
+                CustomServer::Dot {
+                    host: "x.example.org".into(),
+                    port: 8853
+                },
+            ]
+        );
+        assert!(parse_custom_dns("").unwrap().is_empty());
+        for bad in [
+            "127.0.0.53",
+            "0.0.0.0",
+            "224.0.0.1",
+            "junk",
+            "dns.example.com",
+            "http://dns.example.com/dns-query",
+            "quic://dns.example.com",
+            "https://dns.example.com:8443/dns-query",
+            "https://localhost/dns-query",
+            "tls://dns.example.com:0",
+            "https://127.0.0.1/dns-query",
+        ] {
+            assert!(parse_custom_dns(bad).is_err(), "{} must be refused", bad);
+        }
+        // One bad word spoils the whole line: nothing half-saved.
+        assert!(parse_custom_dns("77.88.8.8 junk").is_err());
+    }
+
+    /// Live: each kind of custom server answers a real question.
+    #[test]
+    #[ignore = "needs a live network"]
+    fn live_custom_servers_answer_over_udp_doh_and_dot() {
+        let query = dns_client::build_query("example.com", 0x2222);
+        for text in [
+            "8.8.8.8",
+            "https://dns.google/dns-query",
+            "tls://dns.google",
+            "tls://1.1.1.1",
+        ] {
+            let server = parse_custom_server(text).unwrap();
+            let reply = ask_custom(&server, &query, 0, Duration::from_secs(5))
+                .unwrap_or_else(|| panic!("{} gave no answer", text));
+            assert!(!dns_client::answer_addrs(&reply).is_empty(), "{}", text);
+            assert_eq!(&reply[0..2], &query[0..2], "{}", text);
+        }
+    }
+
+    #[test]
+    fn a_custom_server_is_written_back_the_way_it_was_read() {
+        for text in [
+            "77.88.8.8",
+            "https://dns.example.com/dns-query",
+            "tls://dns.example.com",
+            "tls://a.example.org:8853",
+        ] {
+            assert_eq!(parse_custom_server(text).unwrap().text(), text);
+        }
+        assert_eq!(
+            parse_custom_server("https://dns.example.com")
+                .unwrap()
+                .text(),
+            "https://dns.example.com/dns-query"
+        );
+    }
+
+    /// The slot carries no address of its own (like a DoH provider): it must never
+    /// leak into an NRPT nameserver list, and it must be in the pool.
+    #[test]
+    fn the_custom_slot_is_in_the_pool_and_offers_no_nameserver() {
+        let p = PROVIDERS
+            .iter()
+            .find(|p| matches!(p.transport, Transport::Custom))
+            .expect("a custom slot");
+        assert!(p.v4.is_empty() && p.v6.is_empty());
+        assert!(!fallback_v4().iter().any(|a| a.is_empty()));
+    }
+
+    #[test]
+    fn dns_ai_is_the_only_builtin_and_no_doh_address_leaks_to_nrpt() {
+        let builtin: Vec<_> = PROVIDERS.iter().filter(|p| !matches!(p.transport, Transport::Custom)).collect();
+        assert_eq!(builtin.len(), 1);
+        assert_eq!(builtin[0].name, "dns-ai.ru");
+        assert!(matches!(builtin[0].transport, Transport::Doh(_)));
+        assert!(fallback_v4().is_empty());
+        assert!(all_v6().is_empty());
+    }
+
+    #[test]
     fn every_udp_provider_has_at_least_one_address() {
         assert!(!PROVIDERS.is_empty());
         for p in udp_providers() {
@@ -1978,12 +2998,14 @@ mod tests {
             .iter()
             .find(|p| matches!(p.transport, Transport::Doh(_)))
             .expect("a DoH provider");
-        let udp = PROVIDERS
-            .iter()
-            .find(|p| matches!(p.transport, Transport::Udp))
-            .expect("a UDP provider");
+        let udp = Provider {
+            name: "fixture",
+            v4: &["192.0.2.53"],
+            v6: &[],
+            transport: Transport::Udp,
+        };
         assert_eq!(one_shot_floor(doh, FAST_PATH_TIMEOUT), DOH_FAST_TIMEOUT);
-        assert_eq!(one_shot_floor(udp, FAST_PATH_TIMEOUT), FAST_PATH_TIMEOUT);
+        assert_eq!(one_shot_floor(&udp, FAST_PATH_TIMEOUT), FAST_PATH_TIMEOUT);
         // A caller that already budgeted more keeps it.
         assert_eq!(one_shot_floor(doh, QUERY_TIMEOUT), QUERY_TIMEOUT);
         // And the whole thing still fits inside the second Windows waits (I23).
@@ -2502,8 +3524,8 @@ mod tests {
     /// ten-minute verdict meant the relay advertised a corpse for nine of them.
     #[test]
     fn the_warm_path_re_probes_instead_of_trusting_what_it_knows() {
-        let addr = v4("203.0.113.9");
-        // A blackhole address in TEST-NET-3: nothing there, so a probe says dead.
+        let addr = v4("127.0.0.254");
+        // A blackhole address: nothing there, so a probe says dead.
         remember_liveness(addr, true);
         assert_eq!(cached_liveness(&addr), Some(true));
 
@@ -2511,6 +3533,21 @@ mod tests {
         assert!(dead_addrs(&[addr], false, None).is_empty());
         // ...while the warm path asks the network and finds out otherwise.
         assert_eq!(dead_addrs(&[addr], true, None), vec![addr]);
+    }
+
+    /// A certificate check that passed is remembered for a day, per address and
+    /// name; nothing else is remembered, and another name is checked afresh.
+    #[test]
+    fn a_verified_certificate_is_remembered_for_a_day_and_per_name() {
+        let addr: IpAddr = "203.0.113.77".parse().unwrap();
+        assert!(!tls_verified_recently(addr, "a.example"));
+        remember_tls_verified(addr, "a.example");
+        assert!(tls_verified_recently(addr, "a.example"));
+        assert!(!tls_verified_recently(addr, "b.example"));
+        assert_eq!(TLS_VERIFIED_FOR, Duration::from_secs(86_400));
+        // ...but an outage ends it: the address is checked afresh on its return.
+        remember_liveness(addr, false);
+        assert!(!tls_verified_recently(addr, "a.example"));
     }
 
     /// Believing "alive" for longer than the providers keep an address alive is
@@ -2601,5 +3638,117 @@ mod tests {
             dns_client::question_name(&queries[0]).as_deref(),
             Some("warm-unseen.example")
         );
+    }
+
+    #[test]
+    fn dns_ai_defaults_use_current_endpoints_without_retired_nodes() {
+        assert!(DNS_AI.addrs.contains(&"45.15.184.29"));
+        assert!(DNS_AI.addrs.contains(&"46.29.165.153"));
+        assert!(DNS_AI.addrs.contains(&"2a12:5940:d4ef::2"));
+        assert!(DNS_AI.addrs.contains(&"2a00:b700:3::1:96"));
+        assert!(!DNS_AI.addrs.contains(&"194.87.196.13"));
+        assert!(!DNS_AI.addrs.contains(&"2a00:b700:5::3:62"));
+        assert!(!DNS_AI.addrs.contains(&"45.151.102.219"));
+        assert!(!DNS_AI.addrs.contains(&"2a12:5940:d4ef::219"));
+        assert!(!DNS_AI.addrs.contains(&"185.251.90.181"));
+    }
+
+    #[test]
+    fn parse_dns_ai_endpoints_validates_schema_serial_and_public_ips() {
+        let good = br#"{
+            "v": 1,
+            "serial": 10,
+            "updated": "2026-11-30",
+            "v4": ["45.15.184.29", "127.0.0.1", "46.29.165.153", "192.168.1.1"],
+            "v6": ["2a12:5940:d4ef::2", "::1", "2a00:b700:3::1:96"]
+        }"#;
+        let (serial, updated, addrs) = parse_dns_ai_endpoints(good).unwrap();
+        assert_eq!(serial, 10);
+        assert_eq!(updated.as_deref(), Some("2026-11-30"));
+        assert_eq!(
+            addrs,
+            vec![
+                "45.15.184.29".parse::<IpAddr>().unwrap(),
+                "46.29.165.153".parse::<IpAddr>().unwrap(),
+                "2a12:5940:d4ef::2".parse::<IpAddr>().unwrap(),
+                "2a00:b700:3::1:96".parse::<IpAddr>().unwrap(),
+            ]
+        );
+
+        let stale = br#"{"v":1,"serial":9,"v4":["45.15.184.29"],"v6":[]}"#;
+        assert!(parse_dns_ai_endpoints(stale).is_err());
+
+        let wrong_schema = br#"{"v":2,"serial":11,"v4":["45.15.184.29"],"v6":[]}"#;
+        assert!(parse_dns_ai_endpoints(wrong_schema).is_err());
+
+        let no_public_v4 = br#"{"v":1,"serial":11,"v4":["10.0.0.1"],"v6":["2a12:5940:d4ef::2"]}"#;
+        assert!(parse_dns_ai_endpoints(no_public_v4).is_err());
+    }
+
+    #[test]
+    fn parse_allowed_github_url_restricts_scheme_and_hosts() {
+        assert_eq!(
+            parse_allowed_github_url(DNS_AI_ENDPOINTS_URL).unwrap(),
+            (
+                "github.com".to_string(),
+                "/confeden/DNS-AI/raw/refs/heads/main/endpoints.json".to_string()
+            )
+        );
+        assert_eq!(
+            parse_allowed_github_url(
+                "https://raw.githubusercontent.com/confeden/DNS-AI/refs/heads/main/endpoints.json"
+            )
+            .unwrap(),
+            (
+                "raw.githubusercontent.com".to_string(),
+                "/confeden/DNS-AI/refs/heads/main/endpoints.json".to_string()
+            )
+        );
+        assert!(parse_allowed_github_url("http://github.com/a/b").is_err());
+        assert!(parse_allowed_github_url("https://evil.example/endpoints.json").is_err());
+        assert!(parse_allowed_github_url("https://github.com:8443/a/b").is_err());
+        assert!(parse_allowed_github_url("https://user@github.com/a/b").is_err());
+    }
+
+    #[test]
+    fn genuine_v4_splits_public_from_fakeip_loopback_and_stubs() {
+        let addrs = [
+            IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
+            v4("198.18.0.1"),
+            v4("127.65.71.1"),
+            v4("8.6.112.0"),
+            v4("142.250.150.95"),
+        ];
+        let (public, non_public) = split_genuine_v4(&addrs);
+        assert_eq!(public, vec![Ipv4Addr::new(142, 250, 150, 95)]);
+        assert_eq!(
+            non_public,
+            vec![
+                Ipv4Addr::new(198, 18, 0, 1),
+                Ipv4Addr::new(127, 65, 71, 1),
+                Ipv4Addr::new(8, 6, 112, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn genuine_miss_describes_fakeip_loopback_stub_and_error() {
+        assert_eq!(
+            describe_genuine_miss(&[Ipv4Addr::new(198, 18, 0, 15)], None),
+            "FakeIP/непубличный ответ [198.18.0.15]"
+        );
+        assert_eq!(
+            describe_genuine_miss(&[Ipv4Addr::new(127, 65, 71, 1)], None),
+            "loopback [127.65.71.1]"
+        );
+        assert_eq!(
+            describe_genuine_miss(&[Ipv4Addr::new(8, 6, 112, 0)], None),
+            "непубличный ответ [8.6.112.0]"
+        );
+        assert_eq!(
+            describe_genuine_miss(&[], Some("резолвер не ответил")),
+            "резолвер не ответил"
+        );
+        assert_eq!(describe_genuine_miss(&[], None), "пустой ответ");
     }
 }

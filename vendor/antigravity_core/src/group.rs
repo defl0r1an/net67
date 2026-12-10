@@ -1,4 +1,4 @@
-//! Group proxy: the owner's dedicated server, whitelisted to the 2 gate hosts.
+//! Group proxy: the owner's dedicated server, whitelisted to the gate hosts.
 //! Credential is private in `.group`.
 //! No region probe because the server refuses trace hosts (cloudflare etc.) by design;
 //! its region is known to be correct.
@@ -36,6 +36,10 @@ struct Server {
     tunnel_ok: bool,
     /// CPU load in percent from its last status answer; None = never answered.
     cpu: Option<i64>,
+    /// Region-400 came back through it: its exit is not in a permitted country.
+    /// Kept apart from `tunnel_ok` too — the tunnel to it opens fine and a
+    /// passing probe (which never reaches a gate host) must not clear this.
+    benched_until: Option<Instant>,
 }
 
 impl Server {
@@ -47,7 +51,11 @@ impl Server {
             ok: true,
             tunnel_ok: true,
             cpu: None,
+            benched_until: None,
         }
+    }
+    fn benched(&self) -> bool {
+        self.benched_until.is_some_and(|t| Instant::now() < t)
     }
     fn name(&self) -> String {
         format!("{}:{}", self.host, self.port)
@@ -61,6 +69,10 @@ struct GroupState {
     /// The server new tunnels go to. Changes only while no tunnel is open, or
     /// when it stops answering — a switch never cuts a model answer midway.
     current: Option<usize>,
+    /// Servers that answered this key with a refusal (a plain 404, the way they
+    /// answer anyone who is not a patcher) since one last accepted it. Network
+    /// trouble never counts: only an answer does.
+    refusals: u32,
 }
 
 fn group_state() -> &'static Mutex<GroupState> {
@@ -71,8 +83,47 @@ fn group_state() -> &'static Mutex<GroupState> {
             parsed: None,
             servers: Vec::new(),
             current: None,
+            refusals: 0,
         })
     })
+}
+
+/// Refusals in a row, with no acceptance between, after which the key counts as
+/// dead. A poll asks up to `STATUS_TRIES` servers, so one poll of a two-server
+/// pool already gets there; a single stray answer does not.
+const REJECT_AFTER: u32 = 2;
+
+/// What the switch says once the pool refuses this PC's key: the key was
+/// replaced by a newer one (one PC per user), or this PC's code changed.
+pub const KEY_DEAD_NOTE: &str = "код перестал работать — получите новый в группе и вставьте его";
+
+/// A server answered this key with a refusal.
+fn note_refused(key: &GroupKey) {
+    let mut state = group_state().lock().unwrap();
+    if state.parsed.as_ref().map(key_id) == Some(key_id(key)) {
+        state.refusals = state.refusals.saturating_add(1);
+    }
+}
+
+/// A server accepted this key (a signed status answer, or a CONNECT that
+/// opened): whatever refusals came before were not about the key.
+fn note_accepted(key: &GroupKey) {
+    let mut state = group_state().lock().unwrap();
+    if state.parsed.as_ref().map(key_id) == Some(key_id(key)) {
+        state.refusals = 0;
+    }
+}
+
+/// The saved key is one the pool no longer accepts. False with no key, with a
+/// key just pasted (the count starts over with it) and while servers merely
+/// do not answer.
+pub fn key_rejected() -> bool {
+    let saved = settings::group_key();
+    if saved.is_empty() {
+        return false;
+    }
+    let state = group_state().lock().unwrap();
+    state.key_string == saved && state.parsed.is_some() && state.refusals >= REJECT_AFTER
 }
 
 /// Tunnels open through the group right now (any server).
@@ -218,6 +269,24 @@ fn initial_servers(key: &GroupKey) -> Vec<Server> {
     out
 }
 
+/// Drops every server the live pool does not list, the key's own bootstrap
+/// excepted. Empty `listed` drops nothing: a status with no names says nothing.
+fn prune_unlisted(
+    servers: &mut Vec<Server>,
+    bootstrap: &(String, u16),
+    listed: &[(String, u16)],
+) -> bool {
+    if listed.is_empty() {
+        return false;
+    }
+    let before = servers.len();
+    servers.retain(|s| {
+        (&s.host, s.port) == (&bootstrap.0, bootstrap.1)
+            || listed.iter().any(|(h, p)| *h == s.host && *p == s.port)
+    });
+    servers.len() != before
+}
+
 fn save_servers(key: &GroupKey, names: Vec<String>) {
     if let Some(p) = pool_file() {
         let v = serde_json::json!({ "key": key_id(key), "servers": names });
@@ -245,17 +314,19 @@ fn ensure_pool(key: &GroupKey) {
 
 /// The server new tunnels go to: its number (for logs) and its `host:port`
 /// (its identity — indices shift when the key and so the pool changes).
-fn pick_server(key: &GroupKey) -> (usize, String) {
+fn pick_server(key: &GroupKey, skip: Option<&str>) -> Option<(usize, String)> {
     ensure_pool(key);
     let mut state = group_state().lock().unwrap();
     if state.servers.is_empty() {
-        return (0, format!("{}:{}", key.host, key.port));
+        let bootstrap = format!("{}:{}", key.host, key.port);
+        return (skip != Some(bootstrap.as_str())).then_some((0, bootstrap));
     }
+    let eligible = |server: &Server| skip.is_none_or(|skip| server.name() != skip);
     let cands: Vec<Cand> = state
         .servers
         .iter()
         .map(|s| Cand {
-            ok: s.ok && s.tunnel_ok,
+            ok: eligible(s) && s.ok && s.tunnel_ok && !s.benched(),
             cpu: s.cpu,
         })
         .collect();
@@ -265,7 +336,7 @@ fn pick_server(key: &GroupKey) -> (usize, String) {
         ACTIVE.load(Ordering::SeqCst),
         unit_random(),
     )
-    .unwrap_or(0);
+    .or_else(|| state.servers.iter().position(eligible))?;
     let name = state.servers[pick].name();
     if state.current != Some(pick) {
         let cpu = state.servers[pick]
@@ -281,7 +352,38 @@ fn pick_server(key: &GroupKey) -> (usize, String) {
             cpu
         ));
     }
-    (pick, name)
+    Some((pick, name))
+}
+
+/// How long a server whose exit drew region-400 sits out of the walk.
+const REGION_BENCH: Duration = Duration::from_secs(5 * 60);
+
+/// Region-400 came through the group with no answer on it: bench the server new
+/// tunnels were going to, so the next one lands on another. Returns whether
+/// another server is left to try (with one server there is nothing to switch to).
+pub fn bench_current_server() -> bool {
+    let mut state = group_state().lock().unwrap();
+    let Some(cur) = state.current.filter(|&c| c < state.servers.len()) else {
+        return false;
+    };
+    // One host on two ports is one exit: both entries sit out together.
+    let host = state.servers[cur].host.clone();
+    let until = Instant::now() + REGION_BENCH;
+    for srv in state.servers.iter_mut().filter(|s| s.host == host) {
+        srv.benched_until = Some(until);
+    }
+    state.current = None;
+    drop(state);
+    crate::dns_forwarder::log_proxy(&format!(
+        "Прокси из группы: сервер #{} отдал region-400 — отложен на 5 мин, следующее соединение пойдёт на другой",
+        cur + 1
+    ));
+    group_state()
+        .lock()
+        .unwrap()
+        .servers
+        .iter()
+        .any(|s| s.ok && s.tunnel_ok && !s.benched())
 }
 
 fn set_tunnel_ok(name: &str, ok: bool) {
@@ -330,6 +432,7 @@ pub fn get_active_key() -> Option<GroupKey> {
         state.parsed = parsed;
         state.servers = servers;
         state.current = None;
+        state.refusals = 0;
     }
     state.parsed.clone()
 }
@@ -542,8 +645,14 @@ fn open_agu2(
         .unwrap_or_default();
 
     if !status.contains(" 200") {
+        // Additional hosts can be denied by the server's destination policy.
+        // Only replies on core hosts are evidence that the key was refused.
+        if status.starts_with("HTTP/") && crate::proxy::is_gate_host(target_host) {
+            note_refused(key);
+        }
         return Err(format!("сервер группы отказал: {}", status));
     }
+    note_accepted(key);
 
     STAGES.with(|c| {
         let mut v = c.get();
@@ -567,19 +676,35 @@ fn idle_expired(idle: Duration, awaiting: bool) -> bool {
     }
 }
 
-enum End {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PumpEnd {
     Client,
     Idle,
     Upstream,
     NoAnswer,
+    Stopped,
 }
 
-fn drain_tls_reader(conn: &mut ClientConnection, pending: &mut Vec<u8>) -> bool {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PumpOutcome {
+    pub why: PumpEnd,
+    pub to_client: u64,
+    pub to_upstream: u64,
+    pub duration: Duration,
+    pub io_err: Option<String>,
+}
+
+/// `closed` is set when the server ended the stream cleanly (close_notify): rustls
+/// then stops asking to read, so the socket never reports EOF by itself.
+fn drain_tls_reader(conn: &mut ClientConnection, pending: &mut Vec<u8>, closed: &mut bool) -> bool {
     let mut moved = false;
     let mut buf = [0u8; 16 * 1024];
     loop {
         match conn.reader().read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => {
+                *closed = true;
+                break;
+            }
             Ok(n) => {
                 pending.extend_from_slice(&buf[..n]);
                 moved = true;
@@ -591,27 +716,51 @@ fn drain_tls_reader(conn: &mut ClientConnection, pending: &mut Vec<u8>) -> bool 
     moved
 }
 
-fn tls_pump(
+pub(crate) fn tls_pump(
+    client: TcpStream,
+    conn: ClientConnection,
+    upstream_sock: TcpStream,
+    leftover: Vec<u8>,
+    keep_open: impl FnMut() -> bool,
+) {
+    let _ = tls_pump_report(client, conn, upstream_sock, leftover, keep_open);
+}
+
+pub(crate) fn tls_pump_report(
     mut client: TcpStream,
     mut conn: ClientConnection,
     mut upstream_sock: TcpStream,
     leftover: Vec<u8>,
-) {
+    mut keep_open: impl FnMut() -> bool,
+) -> PumpOutcome {
     client.set_nonblocking(true).ok();
     upstream_sock.set_nonblocking(true).ok();
+    conn.set_buffer_limit(Some(256 * 1024));
+    let started = Instant::now();
     let activity = crate::routes::serving_activity();
     let mut buf = [0u8; 16 * 1024];
     let mut pending: Vec<u8> = leftover;
+    let mut pending_up: Vec<u8> = Vec::new();
     let mut idle = Duration::ZERO;
     let mut backoff = crate::proxy::PUMP_MIN_SLEEP;
     let mut client_eof = false;
+    let mut client_fin_pending = false;
     let mut upstream_eof = false;
-    let mut _delivered: u64 = 0;
-    let mut _sent: u64 = 0;
+    let mut closed = false;
+    let mut delivered: u64 = 0;
+    let mut sent: u64 = 0;
     let mut awaiting = false;
-    let mut _why = End::Client;
+    let mut why = PumpEnd::Client;
+    let mut io_err: Option<String> = None;
 
-    while !(client_eof && upstream_eof && pending.is_empty()) {
+    loop {
+        if client_eof && pending_up.is_empty() && !client_fin_pending && upstream_eof && pending.is_empty() {
+            break;
+        }
+        if !keep_open() {
+            why = PumpEnd::Stopped;
+            break;
+        }
         let mut moved = false;
         let mut payload = false;
 
@@ -619,42 +768,55 @@ fn tls_pump(
             match conn.read_tls(&mut upstream_sock) {
                 Ok(0) => {
                     let _ = conn.process_new_packets();
-                    let m = drain_tls_reader(&mut conn, &mut pending);
+                    let m = drain_tls_reader(&mut conn, &mut pending, &mut closed);
                     moved |= m;
                     if m {
                         payload = true;
                     }
+                    if !closed && !client_eof {
+                        io_err.get_or_insert_with(|| "tls_unexpected_eof".to_string());
+                    }
                     upstream_eof = true;
-                    _why = End::Upstream;
+                    if !client_eof {
+                        why = PumpEnd::Upstream;
+                    }
                 }
                 Ok(_) => match conn.process_new_packets() {
                     Ok(_) => moved = true,
-                    Err(_) => {
-                        let _ = drain_tls_reader(&mut conn, &mut pending);
+                    Err(err) => {
+                        let _ = drain_tls_reader(&mut conn, &mut pending, &mut closed);
                         client_eof = true;
                         upstream_eof = true;
-                        _why = End::Upstream;
+                        why = PumpEnd::Upstream;
+                        io_err.get_or_insert_with(|| format!("tls:{err}"));
                     }
                 },
                 Err(e) if crate::proxy::would_block(&e) => {}
-                Err(_) => {
-                    let _ = drain_tls_reader(&mut conn, &mut pending);
+                Err(e) => {
+                    let _ = drain_tls_reader(&mut conn, &mut pending, &mut closed);
                     client_eof = true;
                     upstream_eof = true;
-                    _why = End::Upstream;
+                    if !client_eof {
+                        why = PumpEnd::Upstream;
+                    }
+                    io_err.get_or_insert_with(|| format!("upstream_read:{}", e.kind() as u32));
                 }
             }
         }
 
         // Drain reader unconditionally if there are decrypted packets waiting
         if pending.is_empty() {
-            let m = drain_tls_reader(&mut conn, &mut pending);
+            let m = drain_tls_reader(&mut conn, &mut pending, &mut closed);
             if m {
                 moved = true;
                 payload = true;
                 awaiting = false;
-            } else if upstream_eof {
-                // we have hit upstream eof and there's really nothing left to drain
+            }
+            if closed && !upstream_eof {
+                upstream_eof = true;
+                if !client_eof {
+                    why = PumpEnd::Upstream;
+                }
             }
         }
 
@@ -664,11 +826,11 @@ fn tls_pump(
                     client_eof = true;
                     upstream_eof = true;
                     pending.clear();
-                    _why = End::Client;
+                    why = PumpEnd::Client;
                 }
                 Ok(n) => {
                     pending.drain(..n);
-                    _delivered += n as u64;
+                    delivered += n as u64;
                     if let Some(a) = &activity {
                         a.to_client(n as u64);
                     }
@@ -676,52 +838,129 @@ fn tls_pump(
                     payload = true;
                 }
                 Err(e) if crate::proxy::would_block(&e) => break,
-                Err(_) => {
+                Err(e) => {
                     client_eof = true;
                     upstream_eof = true;
                     pending.clear();
-                    _why = End::Client;
+                    why = PumpEnd::Client;
+                    if !matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                    ) {
+                        io_err.get_or_insert_with(|| format!("client_write:{}", e.kind() as u32));
+                    }
                 }
             }
         }
-        if !client_eof {
-            match client.read(&mut buf) {
-                Ok(0) => {
-                    conn.send_close_notify();
-                    client_eof = true;
-                    _why = End::Client;
-                }
-                Ok(n) => {
-                    if conn.writer().write_all(&buf[..n]).is_ok() {
-                        _sent += n as u64;
-                        if let Some(a) = &activity {
-                            a.to_upstream(n as u64);
-                        }
-                        moved = true;
-                        payload = true;
-                        awaiting = true;
-                    } else {
-                        client_eof = true;
-                        upstream_eof = true;
-                        _why = End::Upstream;
+        if !pending_up.is_empty() {
+            match conn.writer().write(&pending_up) {
+                Ok(0) => {}
+                Ok(k) => {
+                    pending_up.drain(..k);
+                    sent += k as u64;
+                    if let Some(a) = &activity {
+                        a.to_upstream(k as u64);
                     }
+                    moved = true;
+                    payload = true;
+                    awaiting = true;
                 }
                 Err(e) if crate::proxy::would_block(&e) => {}
                 Err(_) => {
-                    conn.send_close_notify();
+                    pending_up.clear();
+                    client_fin_pending = false;
                     client_eof = true;
-                    _why = End::Client;
+                    upstream_eof = true;
+                    if !client_eof {
+                        why = PumpEnd::Upstream;
+                    }
+                    io_err.get_or_insert_with(|| "upstream_write".to_string());
+                }
+            }
+        }
+        if client_fin_pending && pending_up.is_empty() {
+            conn.send_close_notify();
+            client_fin_pending = false;
+        }
+        if !client_eof && pending_up.is_empty() && !conn.wants_write() {
+            match client.read(&mut buf) {
+                Ok(0) => {
+                    client_eof = true;
+                    why = PumpEnd::Client;
+                    if pending_up.is_empty() {
+                        conn.send_close_notify();
+                    } else {
+                        client_fin_pending = true;
+                    }
+                }
+                Ok(n) => {
+                    match conn.writer().write(&buf[..n]) {
+                        Ok(k) => {
+                            if k > 0 {
+                                sent += k as u64;
+                                if let Some(a) = &activity {
+                                    a.to_upstream(k as u64);
+                                }
+                                moved = true;
+                                payload = true;
+                                awaiting = true;
+                            }
+                            if k < n {
+                                pending_up.extend_from_slice(&buf[k..n]);
+                            }
+                        }
+                        Err(e) if crate::proxy::would_block(&e) => {
+                            pending_up.extend_from_slice(&buf[..n]);
+                        }
+                        Err(_) => {
+                            pending_up.clear();
+                            client_fin_pending = false;
+                            client_eof = true;
+                            upstream_eof = true;
+                            why = PumpEnd::Upstream;
+                            io_err.get_or_insert_with(|| "upstream_write".to_string());
+                        }
+                    }
+                }
+                Err(e) if crate::proxy::would_block(&e) => {}
+                Err(e) => {
+                    client_eof = true;
+                    why = PumpEnd::Client;
+                    if pending_up.is_empty() {
+                        conn.send_close_notify();
+                    } else {
+                        client_fin_pending = true;
+                    }
+                    if !matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                    ) {
+                        io_err.get_or_insert_with(|| format!("client_read:{}", e.kind() as u32));
+                    }
                 }
             }
         }
         while conn.wants_write() {
             match conn.write_tls(&mut upstream_sock) {
-                Ok(_) => moved = true,
+                Ok(0) => break,
+                Ok(_) => {
+                    moved = true;
+                    payload = true;
+                }
                 Err(e) if crate::proxy::would_block(&e) => break,
-                Err(_) => {
+                Err(e) => {
+                    pending_up.clear();
+                    client_fin_pending = false;
                     client_eof = true;
                     upstream_eof = true;
-                    _why = End::Upstream;
+                    if !client_eof {
+                        why = PumpEnd::Upstream;
+                    }
+                    io_err.get_or_insert_with(|| format!("upstream_tls_write:{}", e.kind() as u32));
                     break;
                 }
             }
@@ -730,7 +969,7 @@ fn tls_pump(
         if upstream_eof {
             // Plaintext rustls already decrypted is still owed to the client:
             // take all of it before calling the upstream finished.
-            if drain_tls_reader(&mut conn, &mut pending) {
+            if drain_tls_reader(&mut conn, &mut pending, &mut closed) {
                 moved = true;
             }
             if pending.is_empty() && !conn.wants_write() {
@@ -749,7 +988,11 @@ fn tls_pump(
         idle += backoff;
         backoff = (backoff * 2).min(crate::proxy::PUMP_MAX_SLEEP);
         if idle_expired(idle, awaiting) {
-            _why = if awaiting { End::NoAnswer } else { End::Idle };
+            why = if awaiting {
+                PumpEnd::NoAnswer
+            } else {
+                PumpEnd::Idle
+            };
             break;
         }
     }
@@ -774,25 +1017,70 @@ fn tls_pump(
             Err(_) => break,
         }
     }
+
+    PumpOutcome {
+        why,
+        to_client: delivered,
+        to_upstream: sent,
+        duration: started.elapsed(),
+        io_err,
+    }
 }
 
-pub fn tunnel(mut client: TcpStream, host: &str, _port: u16) -> Result<(), TcpStream> {
-    if !available() {
+fn enabled_for_host(host: &str) -> bool {
+    if crate::settings::group_proxy_enabled() {
+        return true;
+    }
+    !crate::proxy::is_gate_host(host)
+        && crate::dns_forwarder::log_dir()
+            .join("free-gemini-enabled")
+            .is_file()
+}
+
+pub fn tunnel(mut client: TcpStream, host: &str, same_gemini_exit: bool) -> Result<(), TcpStream> {
+    let core = crate::proxy::is_gate_host(host);
+    if !enabled_for_host(host) || (core && !available()) {
         return Err(client);
     }
 
     if let Some(key) = get_active_key() {
         let route = group_route();
-        // The chosen server, then — if it fails — the next choice once.
-        for _ in 0..2 {
-            let (idx, server) = pick_server(&key);
+        let attempts = if same_gemini_exit { 1 } else { 2 };
+        let mut previous = None;
+        for _ in 0..attempts {
+            if !enabled_for_host(host) {
+                return Err(client);
+            }
+            let (idx, server) = if same_gemini_exit {
+                ensure_pool(&key);
+                let state = group_state().lock().unwrap();
+                let Some((idx, server)) = state
+                    .servers
+                    .iter()
+                    .enumerate()
+                    .find(|(_, server)| server.host == "ag-proxy4.nova-app.eu" && !server.benched())
+                else {
+                    return Err(client);
+                };
+                (idx, server.name())
+            } else {
+                let Some(selected) = pick_server(&key, previous.as_deref()) else {
+                    break;
+                };
+                selected
+            };
             match open_agu2(&key, &server, false, host) {
                 Ok((tls, sock, leftover)) => {
+                    if !enabled_for_host(host) {
+                        return Err(client);
+                    }
                     let _active = ActiveGuard::new();
                     if client.write_all(crate::proxy::RESP_ESTABLISHED).is_err() {
                         return Ok(());
                     }
                     crate::routes::note_used(crate::routes::Kind::Group);
+                    #[cfg(not(target_os = "windows"))]
+                    crate::routes::note_upstream_source(&sock);
                     crate::dns_forwarder::log_proxy(&format!(
                         "{} #{} -> {}",
                         route.label(),
@@ -800,7 +1088,15 @@ pub fn tunnel(mut client: TcpStream, host: &str, _port: u16) -> Result<(), TcpSt
                         host
                     ));
 
-                    tls_pump(client, tls, sock, leftover);
+                    let mut check_at = Instant::now();
+                    tls_pump(client, tls, sock, leftover, || {
+                        let now = Instant::now();
+                        if now < check_at {
+                            return true;
+                        }
+                        check_at = now + Duration::from_millis(250);
+                        enabled_for_host(host)
+                    });
                     return Ok(());
                 }
                 Err(why) => {
@@ -810,20 +1106,24 @@ pub fn tunnel(mut client: TcpStream, host: &str, _port: u16) -> Result<(), TcpSt
                         idx + 1,
                         scrub(&why)
                     ));
-                    let pool = group_state().lock().unwrap().servers.len();
-                    set_tunnel_ok(&server, false);
-                    if pool < 2 {
-                        break;
+                    if core {
+                        set_tunnel_ok(&server, false);
                     }
+                    previous = Some(server);
                 }
             }
         }
-        route.health.note(false);
+        if core {
+            route.health.note(false);
+        }
     }
     Err(client)
 }
 
 pub fn probe_health() {
+    if !crate::settings::group_proxy_enabled() {
+        return;
+    }
     let key = match get_active_key() {
         Some(k) => k,
         None => return,
@@ -895,6 +1195,7 @@ fn fetch_status(key: &GroupKey, server: &str) -> Result<Status, String> {
     let head = String::from_utf8_lossy(&raw[..end]).into_owned();
     let body = &raw[end + 4..];
     if !head.lines().next().unwrap_or("").contains(" 200") {
+        note_refused(key);
         return Err("сервер отказал".to_string());
     }
     let sig = head
@@ -909,6 +1210,7 @@ fn fetch_status(key: &GroupKey, server: &str) -> Result<Status, String> {
     if !crate::group_key::ct_eq(want.as_bytes(), sig.as_bytes()) {
         return Err("подпись не сходится".to_string());
     }
+    note_accepted(key);
     let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     Ok(Status {
         cpu: v["cpu"].as_i64().unwrap_or(-1),
@@ -987,6 +1289,19 @@ fn poll_pool(key: &GroupKey) {
                         }
                     }
                 }
+                // What the live servers list is the pool; a name an earlier run
+                // saved that they no longer list is a server taken down.
+                let listed: Vec<(String, u16)> = st
+                    .servers
+                    .iter()
+                    .chain(st.pool.iter().map(|(n, _)| n))
+                    .filter_map(|n| valid_server_name(n))
+                    .collect();
+                let bootstrap = (key.host.to_ascii_lowercase(), key.port);
+                if prune_unlisted(&mut state.servers, &bootstrap, &listed) {
+                    state.current = None;
+                    learned = true;
+                }
                 for name in st.servers.iter().chain(st.pool.iter().map(|(n, _)| n)) {
                     if let Some((h, p)) = valid_server_name(name) {
                         if state.servers.len() < MAX_SERVERS
@@ -1032,13 +1347,13 @@ fn poll_pool(key: &GroupKey) {
         let ok = probe_via(key, &name, false).is_ok();
         set_tunnel_ok(&name, ok);
     }
-    pick_server(key);
+    let _ = pick_server(key, None);
 }
 
 /// One request to Google through the group server: proof the tunnel carries
 /// TLS end to end, not just that the CONNECT was accepted.
 fn probe_once(key: &GroupKey, force_refresh: bool) -> Result<(), String> {
-    let (_, server) = pick_server(key);
+    let (_, server) = pick_server(key, None).ok_or("нет сервера группы")?;
     let r = probe_via(key, &server, force_refresh);
     set_tunnel_ok(&server, r.is_ok());
     r.map_err(|e| scrub(&e))
@@ -1103,6 +1418,73 @@ fn probe_via(key: &GroupKey, server: &str, force_refresh: bool) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusals_count_until_a_server_accepts_the_key() {
+        let key = GroupKey {
+            host: "h.example".into(),
+            port: 443,
+            tg: 777_001,
+            code: "aaaaaaaa".into(),
+            issued: 1,
+            user_key: [0; 32],
+        };
+        let other = GroupKey { issued: 2, ..key.clone() };
+        {
+            let mut st = group_state().lock().unwrap();
+            st.parsed = Some(key.clone());
+            st.refusals = 0;
+        }
+        note_refused(&key);
+        note_refused(&other); // another key's refusal is not this key's
+        assert_eq!(group_state().lock().unwrap().refusals, 1);
+        note_refused(&key);
+        assert!(group_state().lock().unwrap().refusals >= REJECT_AFTER);
+        note_accepted(&other); // nor does another key's acceptance clear it
+        assert!(group_state().lock().unwrap().refusals >= REJECT_AFTER);
+        note_accepted(&key);
+        assert_eq!(group_state().lock().unwrap().refusals, 0);
+        group_state().lock().unwrap().parsed = None;
+    }
+
+    #[test]
+    fn a_server_the_pool_no_longer_lists_is_dropped() {
+        let mut v = vec![
+            Server::new("a.example".into(), 443),
+            Server::new("b.example".into(), 8443),
+            Server::new("c.example".into(), 443),
+        ];
+        let listed = vec![
+            ("a.example".to_string(), 443),
+            ("c.example".to_string(), 443),
+        ];
+        assert!(prune_unlisted(&mut v, &("a.example".into(), 443), &listed));
+        assert_eq!(v.len(), 2);
+        assert!(!prune_unlisted(&mut v, &("a.example".into(), 443), &listed));
+        assert!(!prune_unlisted(&mut v, &("a.example".into(), 443), &[]));
+    }
+
+    #[test]
+    fn benched_server_is_skipped_until_the_bench_ends() {
+        let mut a = Server::new("a.example".into(), 443);
+        assert!(!a.benched());
+        a.benched_until = Some(Instant::now() + Duration::from_secs(60));
+        assert!(a.benched());
+        a.benched_until = Some(Instant::now() - Duration::from_secs(1));
+        assert!(!a.benched());
+        // A benched current server is not "ok", so a fresh pick leaves it.
+        let cands = [
+            Cand {
+                ok: false,
+                cpu: Some(0),
+            },
+            Cand {
+                ok: true,
+                cpu: Some(90),
+            },
+        ];
+        assert_eq!(choose(&cands, Some(0), 0, 0.3), Some(1));
+    }
 
     /// Live: this client against a running agate. The key is built from a test
     /// master (no baked secret); the address is seeded so the SNI/cert name and

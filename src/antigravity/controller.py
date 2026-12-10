@@ -10,7 +10,7 @@ import threading
 from PyQt6.QtCore import QObject, pyqtSignal
 
 
-VERSION = "2.22.0"
+VERSION = "2.39.0"
 
 
 def engine_directory() -> Path:

@@ -151,7 +151,46 @@ pub const LISTEN_PORT: u16 = 53;
 ///     (nor when it is added) - the region-400 watch stands it down instead.
 /// 41 = the third DoH node of dns-ai moved to a new address. An older relay
 ///     keeps dialling the withdrawn one and loses a third of the DoH walk.
-pub const RELAY_VERSION: u32 = 41;
+/// 42 = dns-ai's two dead IPv4 nodes replaced by the live ones, its IPv6 pair
+///     added, and an address that fails sits out of the DoH walk for a while
+///     (`doh::plan`). An older relay still spends 2.5 s of every walk on two
+///     dead addresses - the slow start of the 400 bypass.
+/// 45 = per-host DNS proxy checks off the warm loop, ten-minute route probes,
+///     region evidence per DNS endpoint, and serialised patch writers.
+/// 46 = the pool is eu.geohide.ru + dns-ai.ru + the user's own server (IPv4,
+///     DoH or DoT); a provider switch reaches the relay within 2 s and drops its
+///     cached decisions. An older relay still races comss and geohide.ru and
+///     reads the switches every 20 s.
+/// 47 = the sign-in refusal (`onboardUser` 403 UNSUPPORTED_LOCATION) is a region
+///     refusal like the 400, so the route that carried it is benched (G91); no
+///     built-in exits. An older relay keeps the refused route.
+/// 48 = the update watchdog closes the whole app (not just its server) to free a
+///     locked language server and starts it again after the patch (G92). An older
+///     one kills the server alone and the app gives up on it after three restarts.
+/// 49 = DNS-AI is the only built-in DNS provider; NRPT has only the local relay.
+/// 50 = Report observed VPN egress for the relay's open gate connections.
+/// 51 = Desktop patches before the installer-requested shortcut launch and
+///      the watchdog leaves a running Desktop alone.
+/// 54 = Dedicated PAID loopback proxy on port 53130 separated from FREE port 53129.
+/// 55 = Desktop per-process opt-out from shared PAID proxy port 53130 via Windows socket owner.
+/// 56 = PAID gateway diagnostics (conn ID, stage, reason), post-CONNECT drop logging, and PAID tunnel attribution.
+/// 57 = Backpressure-safe upload buffering in tls_pump_report (fixes >100 KB unexpected EOF) and clean TLS EOF handling.
+/// 58 = Updated DNS-AI default endpoints (removed retired spb3) and 24h auto-refresh from GitHub endpoints.json.
+/// 59 = Write gate.json immediately on relay start before egress WMI probe, reuse warm_forever's egress probe in cache, and refresh gate.json mid-pass.
+/// 60 = Always arm Antigravity Desktop shortcut on relay enable/fast-path and watchdog loop, retry locked Desktop binary immediately upon unlock, and patch on any Start Menu launch via stamp cache.
+/// 64 = Pause FREE background probes while PAID is active and no IDE uses FREE; recognize Codex CLI daemon/helper images in serve_paid.
+/// 65 = Report free_probes_paused and note_reached on PAID gateway answers so active PAID never triggers a false firewall cut-off warning.
+/// 66 = Updated DNS-AI default endpoints to serial 10, detect TUN split default routes (0.0.0.0/1 + 128.0.0.0/1), fall back genuine_a to ISP interface on hijack-dns/FakeIP, and log loopback/gate/egress diagnostics.
+/// 67 = Allow a PAID CONNECT reply to arrive after the gateway's Store retries and destination dial.
+/// 68 = Stop existing group proxy tunnels when FREE is switched off.
+/// 69 = Multi-node PAID failover, RU1 load-ranked directory, and sticky route pinning.
+/// 70 = Distinguish individual account sign-in location denials in the journal.
+/// 72 = Protected ChatGPT Desktop launch and PAID routing for its Windows packages.
+/// 73 = Block unproxied stock ChatGPT Desktop launches during PAID and integrate Cockpit Tools CDP/relaunch.
+/// 74 = Deliver blocked-launch notice via WTSSendMessageW and Cockpit relaunches via Interactive user session from S4U Session 0.
+/// 75 = Defer Antigravity shortcut launches until PAID transition & stale processes exit, and inject fresh proxy env.
+/// 76 = Detect Google safety/unsafe blocks in Antigravity status and eliminate hot-loop PROCESS_VM_READ in ChatGPT launch guard.
+pub const RELAY_VERSION: u32 = 76;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.
@@ -291,6 +330,7 @@ fn log(line: &str) {
     if cfg!(test) {
         return;
     }
+    crate::portable_log::write("relay", line);
     let (note, write_line) = collapse_repeat(line);
     if note.is_none() && !write_line {
         return;
@@ -393,7 +433,17 @@ fn invalidate_interface() {
     }
 }
 
-fn isp_interface() -> u32 {
+fn cache_egress(eg: Option<&egress::Egress>) {
+    let (idx, good_for) = match eg {
+        Some(e) => (e.if_index, EGRESS_TTL),
+        None => (0, EGRESS_RETRY),
+    };
+    if let Ok(mut cache) = EGRESS_CACHE.lock() {
+        *cache = Some((idx, Instant::now(), good_for));
+    }
+}
+
+pub(crate) fn isp_interface() -> u32 {
     if let Ok(cache) = EGRESS_CACHE.lock() {
         if let Some((idx, at, good_for)) = *cache {
             if at.elapsed() < good_for {
@@ -405,14 +455,9 @@ fn isp_interface() -> u32 {
     // physical egress to name, but a poor thing to remember for long: at logon
     // the network is often simply not up yet, and caching the miss would leave
     // half an hour of unsubstituted answers.
-    let (idx, good_for) = match egress::detect() {
-        Some(eg) => (eg.if_index, EGRESS_TTL),
-        None => (0, EGRESS_RETRY),
-    };
-    if let Ok(mut cache) = EGRESS_CACHE.lock() {
-        *cache = Some((idx, Instant::now(), good_for));
-    }
-    idx
+    let eg = egress::detect();
+    cache_egress(eg.as_ref());
+    eg.map_or(0, |e| e.if_index)
 }
 
 /// Relays one query and reports which provider answered and whether that answer
@@ -454,7 +499,7 @@ const WARM_EVERY: Duration = Duration::from_secs(15);
 /// re-timed while healthy. Rare, because a working route needs no supervision
 /// and each probe is a real request. The relay is deliberately kept off this
 /// clock - see the warm loop below for why.
-const PROBE_HEALTHY_EVERY: Duration = Duration::from_secs(2 * 60);
+const PROBE_HEALTHY_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// Where the relay asks the routing table to send a packet, to notice a tunnel
 /// coming up or going down between the full scans. Any public address works;
@@ -526,6 +571,59 @@ fn network_fingerprint(isp: u32, best: Option<u32>, tunnel: bool) -> u64 {
     1 + ((isp as u64) << 33) + ((best.unwrap_or(0) as u64) << 1) + tunnel as u64
 }
 
+fn free_checks_paused_for(
+    active_paid: &[crate::paid::PaidApp],
+    free_bypass_wanted: bool,
+    has_desktop_install: bool,
+) -> bool {
+    use crate::paid::PaidApp;
+    if active_paid.is_empty() {
+        return false;
+    }
+    if active_paid.iter().any(|app| app.is_antigravity()) {
+        let ag_env_paid = active_paid.iter().any(|app| {
+            matches!(
+                app,
+                PaidApp::AntigravityDesktop | PaidApp::AntigravityCli | PaidApp::AntigravityVscode
+            )
+        });
+        let desktop_on_free =
+            ag_env_paid && !active_paid.contains(&PaidApp::AntigravityDesktop) && has_desktop_install;
+        return !desktop_on_free;
+    }
+    !free_bypass_wanted
+}
+
+pub(crate) fn free_checks_paused() -> bool {
+    use crate::paid::PaidApp;
+    if log_dir().join("free-gemini-enabled").is_file() {
+        return false;
+    }
+    let active_paid = crate::paid::active_apps();
+    if active_paid.is_empty() {
+        return false;
+    }
+    let ag_env_paid = active_paid.iter().any(|app| {
+        matches!(
+            app,
+            PaidApp::AntigravityDesktop | PaidApp::AntigravityCli | PaidApp::AntigravityVscode
+        )
+    });
+    let has_desktop_install = if ag_env_paid && !active_paid.contains(&PaidApp::AntigravityDesktop) {
+        crate::discover_installs_fast()
+            .into_iter()
+            .chain(crate::settings::manual_paths())
+            .any(|path| crate::install_label(&path) == "Antigravity 2.0")
+    } else {
+        false
+    };
+    free_checks_paused_for(
+        &active_paid,
+        crate::settings::free_bypass_wanted(),
+        has_desktop_install,
+    )
+}
+
 fn warm_forever() {
     let mut since_upstream = PROBE_HEALTHY_EVERY;
     let mut since_exits = PROBE_HEALTHY_EVERY;
@@ -533,7 +631,18 @@ fn warm_forever() {
     let mut since_vpn = VPN_CHECK_EVERY;
     let mut since_exit_check = Duration::ZERO;
     let mut last_best: Option<u32> = None;
+    let mut last_logged_egress: Option<(u32, Option<u32>, bool)> = None;
+    let mut was_free_paused = false;
     loop {
+        let free_paused = free_checks_paused();
+        if was_free_paused && !free_paused {
+            since_upstream = PROBE_HEALTHY_EVERY;
+            since_exits = PROBE_HEALTHY_EVERY;
+            since_direct = PROBE_HEALTHY_EVERY;
+            since_exit_check = VPN_EXIT_EVERY;
+            crate::dns_route::wake();
+        }
+        was_free_paused = free_paused;
         // One small record per pass, for a window that is another process and
         // can otherwise only read the log meant for a person (P29). **First** in
         // the pass, not last: a pass opens with a PowerShell VPN check and runs
@@ -551,6 +660,7 @@ fn warm_forever() {
             tunnel: net::tunnel_up(),
             vpn_exit: &exit_country,
             routes: routes::rows(|k| proxy::route_usable(k, ROUTE_PROBE_HOST)),
+            free_probes_paused: free_paused,
         });
         // One syscall, every pass: where the default route goes now. A change
         // is a VPN coming up or going down, or a different network - worth the
@@ -579,7 +689,15 @@ fn warm_forever() {
             // own (`routes::Kind::Vpn`), whenever it exits somewhere the gate
             // does not apply.
             let eg = egress::detect();
+            cache_egress(eg.as_ref());
+            let eg_idx = eg.as_ref().map_or(0, |e| e.if_index);
             let tunnel = eg.as_ref().is_some_and(|e| e.vpn_active);
+            let egress_state = (eg_idx, best, tunnel);
+            if last_logged_egress != Some(egress_state) {
+                let best_text = best.map_or_else(|| "none".to_string(), |b| format!("if{b}"));
+                log(&format!("egress: if{eg_idx}, best: {best_text}, vpn: {tunnel}"));
+                last_logged_egress = Some(egress_state);
+            }
             let was = net::tunnel_up();
             net::set_pin_interface(match &eg {
                 Some(e) if tunnel => e.if_index,
@@ -591,7 +709,11 @@ fn warm_forever() {
             // address reached from the tunnel's exit is refused by the RU-only
             // providers (N25) - so the relay answers as the tunnel would (D13's
             // old rule, now the fallback D25 leaves in place).
-            let (stand_down, _) = if tunnel && !loopback::active() {
+            //
+            // Never outside Windows: there the client's gate traffic reaches us
+            // through the renamed proxy variable, not through a DNS answer, so
+            // there is no answer to change and no door to be down.
+            let (stand_down, _) = if cfg!(target_os = "windows") && tunnel && !loopback::active() {
                 egress::vpn_verdict(eg.as_ref())
             } else {
                 (false, egress::ClientEgress::Unknown)
@@ -611,7 +733,7 @@ fn warm_forever() {
                     "VPN отключён"
                 });
             }
-            if tunnel && (!was || proxy::vpn_exit().is_none()) {
+            if !free_paused && tunnel && (!was || proxy::vpn_exit().is_none()) {
                 measure_vpn_exit();
                 since_exit_check = Duration::ZERO;
             }
@@ -623,7 +745,8 @@ fn warm_forever() {
             }
             since_vpn = Duration::ZERO;
         }
-        if net::tunnel_up() && since_exit_check >= VPN_EXIT_EVERY {
+        gate::touch();
+        if !free_paused && net::tunnel_up() && since_exit_check >= VPN_EXIT_EVERY {
             measure_vpn_exit();
             since_exit_check = Duration::ZERO;
         }
@@ -633,13 +756,27 @@ fn warm_forever() {
         // network wiped every bench - and put back first the route the gate had
         // just refused - twice per hiccup.
         if egress != 0 && routes::set_context(network_fingerprint(egress, best, net::tunnel_up())) {
+            crate::dns_route::network_changed();
+            since_upstream = PROBE_HEALTHY_EVERY;
+            since_exits = PROBE_HEALTHY_EVERY;
+            since_direct = PROBE_HEALTHY_EVERY;
             log_proxy("сеть изменилась — что работает, выясняется заново");
+        }
+        if free_paused {
+            since_upstream = PROBE_HEALTHY_EVERY;
+            since_exits = PROBE_HEALTHY_EVERY;
+            since_direct = PROBE_HEALTHY_EVERY;
+            thread::sleep(WARM_EVERY);
+            since_vpn += WARM_EVERY;
+            continue;
         }
         // The client logs are watched on a thread of their own every two
         // seconds (`watch_client_logs`), not here: a refusal costs the user
         // every request until it is answered, and a warm pass is fifteen
         // seconds plus its probes.
+        crate::dns_route::refresh_settings();
         resolvers::warm(dns::core_namespaces(), egress);
+        gate::touch();
         // The relay is somebody else's server, so it is the one route we never
         // probe on a timer. A health check every two minutes, from every machine
         // running this tool, is precisely the `handshake_completed` beacon a relay
@@ -656,7 +793,7 @@ fn warm_forever() {
         // it must be stood down before a request meets it, and picked back up
         // the moment it works again - which is what they asked for when they
         // gave us one.
-        if upstream::OWN.health.is_benched() || since_upstream >= PROBE_HEALTHY_EVERY {
+        if since_upstream >= PROBE_HEALTHY_EVERY {
             upstream::probe_health();
             since_upstream = Duration::ZERO;
         }
@@ -677,7 +814,6 @@ fn warm_forever() {
         // route table compares like with like. Not more often while penalised:
         // a region penalty is a clock, and no measurement shortens it.
         if since_direct >= PROBE_HEALTHY_EVERY {
-            proxy::probe_direct(egress);
             proxy::probe_vpn();
             since_direct = Duration::ZERO;
         }
@@ -701,6 +837,11 @@ const LOG_WATCH_EVERY: Duration = Duration::from_secs(2);
 fn watch_client_logs() {
     loop {
         thread::sleep(LOG_WATCH_EVERY);
+        // The user switched their own proxy off: its open tunnels go too. A pooled
+        // client connection would otherwise keep using it for as long as it lives.
+        if upstream::configured().is_none() {
+            routes::cut_kind(routes::Kind::Own);
+        }
         let hits = ls_log::poll();
         if !hits.is_empty() {
             answer_log(&hits);
@@ -733,17 +874,28 @@ fn answer_log(hits: &[(std::path::PathBuf, ls_log::Tally)]) {
     let mut drops = 0usize;
     let mut dropped_ago: Option<Duration> = None;
     let mut dropped_host: Option<String> = None;
+    let mut direct_blocked_10013 = 0usize;
     for (path, t) in hits {
         let file = path
             .file_name()
             .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
-        if t.refusals > 0 {
+        direct_blocked_10013 += t.direct_blocked_10013;
+        if t.account_location > 0 {
+            log_proxy(&format!(
+                "{} — проверьте подписку AI Plus/Pro/Ultra на one.google.com (x{} в {})",
+                ls_log::ACCOUNT_LOCATION_NOTICE,
+                t.account_location,
+                file
+            ));
+        }
+        let generic_refusals = t.refusals - t.account_location_refusals;
+        if generic_refusals > 0 {
             // The host, when the log named one: a refusal about a name we do
             // not route at all is a different story from one on a gate host,
             // and the line said neither (three field reports, 2026-09-21).
             log_proxy(&format!(
                 "region-400 x{} в {}{} — Antigravity упёрся в гейт",
-                t.refusals,
+                generic_refusals,
                 file,
                 t.refused_host
                     .as_deref()
@@ -794,7 +946,44 @@ fn answer_log(hits: &[(std::path::PathBuf, ls_log::Tally)]) {
     // After the answers and refusals: an answer older than the drop must not
     // wipe the streak the drop is about to add to.
     if let Some(d) = drop {
-        on_drops(drops, d, dropped_host.as_deref(), answer.is_some_and(|a| a > d));
+        on_drops(
+            drops,
+            d,
+            dropped_host.as_deref(),
+            answer.is_some_and(|a| a > d),
+        );
+    }
+    if direct_blocked_10013 > 0 && crate::paid::antigravity_enabled() {
+        on_direct_blocked_10013(direct_blocked_10013);
+    }
+}
+
+fn on_direct_blocked_10013(count: usize) {
+    static LAST_REPAIR: Mutex<Option<Instant>> = Mutex::new(None);
+    let due = LAST_REPAIR
+        .lock()
+        .map(|mut guard| {
+            let due = guard.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+            if due {
+                *guard = Some(Instant::now());
+            }
+            due
+        })
+        .unwrap_or(false);
+    if !due {
+        return;
+    }
+    log_proxy(&format!(
+        "Antigravity пытается выйти в сеть мимо PAID (блокировка WFP 10013, x{count}) — проверяю настройки и прокси"
+    ));
+    #[cfg(windows)]
+    match crate::paid_windows::repair_antigravity_paid_state() {
+        Ok(notes) => {
+            for note in notes {
+                log_proxy(&format!("автопочинка PAID: {note}"));
+            }
+        }
+        Err(err) => log_proxy(&format!("автопочинка PAID не удалась: {err}")),
     }
 }
 
@@ -819,15 +1008,37 @@ fn on_drops(count: usize, at: Instant, host: Option<&str>, answered_after: bool)
         return;
     }
     let streak = DROP_STREAK.fetch_add(count, Relaxed) + count;
-    let carried = routes::attribute_tunnel(at, host);
-    let label = carried.map_or("не наш", |(k, _)| k.label());
+    let carried = routes::attribute_any(at, host);
+    let label = match &carried {
+        Some(routes::Attributed::Free(kind, _)) => kind.label(),
+        Some(routes::Attributed::Paid(_, _)) => routes::PAID_LABEL,
+        None => "не наш",
+    };
+    if let Some(routes::Attributed::Paid(_, conn_id)) = &carried {
+        log_proxy(&format!(
+            "обрыв соединения при ответе модели (маршрут «{}», conn={}, подряд {})",
+            routes::PAID_LABEL,
+            conn_id,
+            streak
+        ));
+        gate::record_paid_error(gate::PaidFailure {
+            at: gate::now_unix(),
+            conn_id: conn_id.clone(),
+            host: host.unwrap_or("daily-cloudcode-pa.googleapis.com").to_string(),
+            stage: "tunnel".into(),
+            status: 200,
+            reason: "stream_eof".into(),
+            summary: "Запрос к модели через сервер PAID оборвался".into(),
+        });
+        return;
+    }
     if streak < DROP_BENCH_AT {
         log_proxy(&format!(
             "обрыв соединения при ответе модели (маршрут «{label}») — первый, повтор клиента идёт тем же путём"
         ));
         return;
     }
-    let Some((kind, _)) = carried else {
+    let Some(routes::Attributed::Free(kind, _)) = carried else {
         log_proxy(&format!(
             "обрыв соединения при ответе модели {streak} раз подряд, но не через наш маршрут — переключать нечего"
         ));
@@ -902,7 +1113,23 @@ fn on_refusals(count: usize, at: Instant, host: Option<&str>) {
         Some((kind, tunnel)) => {
             let shape = routes::tunnel_shape(tunnel);
             log_proxy(&connection_note(kind, tunnel, shape));
-            match routes::blame(kind) {
+            let blamed = routes::blame(kind);
+            if matches!(blamed, routes::Blamed::Benched(_) | routes::Blamed::AlreadyBenched) {
+                if let Some((host, ip)) = routes::dns_endpoint(tunnel) {
+                    crate::dns_route::feedback(&host, ip, false);
+                }
+            }
+            // A route-wide bench is not enough for the group: the same server
+            // would be picked again when it ends. Bench the server itself.
+            if matches!(kind, routes::Kind::Group)
+                && matches!(
+                    blamed,
+                    routes::Blamed::Benched(_) | routes::Blamed::AlreadyBenched
+                )
+            {
+                crate::group::bench_current_server();
+            }
+            match blamed {
                 routes::Blamed::Benched(penalty) => {
                     log_proxy(&format!(
                         "маршрут «{}» нёс region-400 — отложен на {}, его соединения закрыты",
@@ -1016,20 +1243,29 @@ fn on_refusals(count: usize, at: Instant, host: Option<&str>) {
 
 fn on_answers(count: usize, at: Instant, host: Option<&str>) {
     DROP_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
-    let carried = routes::attribute_tunnel(at, host);
-    if let Some((kind, tunnel)) = carried {
-        routes::credit(kind);
-        // The tunnel as well as the route: while *it* is open the answer is
-        // still arriving, and nothing is allowed to bench or cut it (D32).
-        routes::credit_tunnel(tunnel);
-        // A model answer is the one thing that settles whether the relay works,
-        // so it clears the relay's dud streak and lifts any bench: a client fans
-        // out several gate tunnels and the short ancillary ones the relay closes
-        // early otherwise read as an outage and park a working relay on the slow
-        // route (no-op in a build without the relay module).
-        if kind == routes::Kind::Relay {
-            crate::proxy::note_relay_answer();
+    let carried = routes::attribute_any(at, host);
+    match &carried {
+        Some(routes::Attributed::Free(kind, tunnel)) => {
+            routes::credit(*kind);
+            // The tunnel as well as the route: while *it* is open the answer is
+            // still arriving, and nothing is allowed to bench or cut it (D32).
+            routes::credit_tunnel(*tunnel);
+            if let Some((host, ip)) = routes::dns_endpoint(*tunnel) {
+                crate::dns_route::feedback(&host, ip, true);
+            }
+            // A model answer is the one thing that settles whether the relay works,
+            // so it clears the relay's dud streak and lifts any bench: a client fans
+            // out several gate tunnels and the short ancillary ones the relay closes
+            // early otherwise read as an outage and park a working relay on the slow
+            // route (no-op in a build without the relay module).
+            if *kind == routes::Kind::Relay {
+                crate::proxy::note_relay_answer();
+            }
         }
+        Some(routes::Attributed::Paid(id, _)) => {
+            routes::credit_paid_tunnel(*id);
+        }
+        None => {}
     }
     // One line a minute at most: a user in a long session produces an answer
     // every few seconds, and the log is 64 KB. What is held back is *counted*,
@@ -1046,7 +1282,11 @@ fn on_answers(count: usize, at: Instant, host: Option<&str>) {
         held: 0,
         route: None,
     });
-    let label = carried.map_or("не наш", |(k, _)| k.label());
+    let label = match &carried {
+        Some(routes::Attributed::Free(kind, _)) => kind.label(),
+        Some(routes::Attributed::Paid(_, _)) => routes::PAID_LABEL,
+        None => "не наш",
+    };
     let mut lines: Vec<(usize, &'static str)> = Vec::new();
     if let Ok(mut g) = LAST_LINE.lock() {
         // A change of route ends the old line first: what was held back came
@@ -1071,7 +1311,12 @@ fn on_answers(count: usize, at: Instant, host: Option<&str>) {
             held, route
         ));
     }
-    gate::record_answer(carried.map(|(k, _)| k.label()));
+    let route_proof = match carried {
+        Some(routes::Attributed::Free(kind, _)) => Some(kind.label()),
+        Some(routes::Attributed::Paid(_, _)) => Some(routes::PAID_LABEL),
+        None => None,
+    };
+    gate::record_answer(route_proof);
 }
 
 /// How long one refusal through a tunnel the relay stood down for keeps
@@ -1104,16 +1349,12 @@ const PROXY_START_BUDGET: Duration = Duration::from_secs(30);
 /// watchdog. Not one of those needs port 53. That user had a working bypass
 /// available the whole time and got nothing.
 pub fn run() -> Result<(), String> {
-    // Detect once up front. Otherwise the first query pays for a cold probe,
-    // which is long enough that Windows gives up on us and falls back to the
-    // direct resolvers - and then caches that unsubstituted answer for its full
-    // TTL, so one slow startup is felt for minutes.
-    log(&format!("egress: if{}", isp_interface()));
     record_version();
-    // Before any listener is tried: from here on the window can tell this
-    // process from its own watchdog by the age of what it writes (P54).
+    // Before any listener or WMI egress check: from here on the window can tell
+    // this process from its own watchdog by the age of what it writes (P54).
     gate::note_started();
     thread::spawn(warm_forever);
+    crate::dns_route::start();
     // The proxy variable is user-wide and must never outlive the listener it
     // names, so the watchdog takes it off when the listener is dead for a while
     // (G20). This is the other half: the listener is up, so the route is back.
@@ -1133,10 +1374,14 @@ pub fn run() -> Result<(), String> {
     // that knows which provider is substituting right now. It only ever carries
     // traffic that is actually pointed at it, so starting it here costs a
     // listening socket and nothing else.
-    let egress = isp_interface();
-    thread::spawn(move || {
-        if let Err(e) = proxy::run(egress) {
+    thread::spawn(|| {
+        if let Err(e) = proxy::run(0) {
             log_proxy(&format!("not started: {}", e));
+        }
+    });
+    thread::spawn(|| {
+        if let Err(e) = proxy::run_paid() {
+            log_proxy(&format!("paid proxy not started: {}", e));
         }
     });
     // The gate hosts' own door (`loopback`). If it cannot be bound the relay
@@ -1161,8 +1406,14 @@ pub fn run_proxy_service() -> Result<(), String> {
     record_version();
     gate::note_started();
     thread::spawn(warm_forever);
+    crate::dns_route::start();
     thread::spawn(watch_client_logs);
     spawn_proxy_env_maintainer();
+    thread::spawn(|| {
+        if let Err(e) = proxy::run_paid() {
+            log_proxy(&format!("paid proxy not started: {}", e));
+        }
+    });
     proxy::run(0)
 }
 
@@ -1181,7 +1432,65 @@ fn spawn_proxy_env_maintainer() {
             Err(e) => log_proxy(&format!("прежняя HTTPS_PROXY не снята: {}", e)),
         }
         let mut waiting_said = false;
+        let mut preflight_port: Option<u16> = None;
         loop {
+            if crate::paid::antigravity_env_paid() {
+                let Some(port) = proxy::wait_for_our_paid_listener(PROXY_START_BUDGET) else {
+                    if !waiting_said {
+                        log_proxy(&format!(
+                            "{} не выставлена: локальный прокси PAID не поднялся",
+                            var
+                        ));
+                        waiting_said = true;
+                    }
+                    continue;
+                };
+                waiting_said = false;
+                if preflight_port != Some(port) {
+                    preflight_port = Some(port);
+                    #[cfg(windows)]
+                    if let Ok(notes) = crate::paid_windows::preflight_sync(port) {
+                        for note in notes {
+                            log_proxy(&format!("предполётная проверка PAID: {note}"));
+                        }
+                    }
+                }
+                let url = proxy::url_at(port);
+                match crate::endpoint::ensure_paid_proxy_env(&url) {
+                    Ok(crate::endpoint::Outcome::Applied) => {
+                        log_proxy(&format!("{} указывает на локальный прокси PAID", var))
+                    }
+                    Ok(crate::endpoint::Outcome::AlreadySet) => {}
+                    Err(e) => log_proxy(&format!("{} не выставлена: {}", var, e)),
+                }
+                thread::sleep(proxy::REBIND_EVERY);
+                continue;
+            }
+            if crate::paid::antigravity_enabled() {
+                if preflight_port.is_none() {
+                    if let Some(port) = proxy::wait_for_our_paid_listener(PROXY_START_BUDGET) {
+                        preflight_port = Some(port);
+                        #[cfg(windows)]
+                        if let Ok(notes) = crate::paid_windows::preflight_sync(port) {
+                            for note in notes {
+                                log_proxy(&format!("предполётная проверка PAID: {note}"));
+                            }
+                        }
+                    }
+                }
+                if crate::endpoint::proxy_env_is_ours() {
+                    match crate::endpoint::remove_proxy(&proxy::proxy_url(), "") {
+                        Ok(()) => log_proxy(&format!(
+                            "{} снята: для Antigravity IDE используется встроенный PAID-прокси",
+                            var
+                        )),
+                        Err(e) => log_proxy(&format!("{} не снята: {}", var, e)),
+                    }
+                }
+                thread::sleep(proxy::REBIND_EVERY);
+                continue;
+            }
+            preflight_port = None;
             // The port that answered is the one named: the proxy may have moved
             // while this waited (P26), and only our own listener counts - not a
             // program of someone else's answering on the default port.
@@ -1377,18 +1686,30 @@ fn serve_queries(sock: &UdpSocket) {
 /// layer "working" (P40); an HTTPS record can carry address hints of its own.
 /// Anything else is relayed as before.
 fn own_answer(query: &[u8], name: &str) -> Option<Vec<u8>> {
-    if !proxy::is_gate_host(name) {
-        return None;
+    if proxy::is_gate_host(name) {
+        return match dns_client::question_type(query)? {
+            1 => {
+                let ip = loopback::answer_for(name)?;
+                note_loopback(name);
+                dns_client::synth_reply(query, Some(ip), loopback::ANSWER_TTL)
+            }
+            28 | 64 | 65 => dns_client::synth_reply(query, None, loopback::ANSWER_TTL),
+            _ => None,
+        };
     }
-    match dns_client::question_type(query)? {
-        1 => {
-            let ip = loopback::answer_for(name)?;
-            note_loopback(name);
-            dns_client::synth_reply(query, Some(ip), loopback::ANSWER_TTL)
-        }
-        28 | 64 | 65 => dns_client::synth_reply(query, None, loopback::ANSWER_TTL),
-        _ => None,
+    if proxy::is_gemini_web_host(name) && log_dir().join("free-gemini-enabled").is_file() {
+        return match dns_client::question_type(query)? {
+            // Suppress AAAA/SVCB/HTTPS so browsers stay on IPv4 SNI-proxy routes
+            // instead of mixing IPv6 and IPv4 egresses (which triggers /sorry).
+            28 | 64 | 65 => dns_client::synth_reply(query, None, loopback::ANSWER_TTL),
+            1 => {
+                let ip = crate::dns_route::addresses(name).into_iter().next()?;
+                dns_client::synth_reply(query, Some(ip), 60)
+            }
+            _ => None,
+        };
     }
+    None
 }
 
 /// Logs that a gate host is being answered with our own address - once, and
@@ -1561,6 +1882,19 @@ mod tests {
         assert!(EGRESS_RETRY <= Duration::from_secs(60));
     }
 
+    #[test]
+    fn cache_egress_populates_isp_interface_without_shell() {
+        let eg = egress::Egress {
+            if_index: 42,
+            vpn_active: false,
+        };
+        cache_egress(Some(&eg));
+        assert_eq!(isp_interface(), 42);
+        cache_egress(None);
+        assert_eq!(isp_interface(), 0);
+        invalidate_interface();
+    }
+
     /// Relays a real query end to end through the running upstream, and prints
     /// the verdict for every routed name.
     ///
@@ -1627,5 +1961,25 @@ mod tests {
              providers dropped every name"
         );
         println!("substituted: {:?}", substituted);
+    }
+
+    #[test]
+    fn free_checks_pause_only_when_paid_is_active_and_no_ide_uses_free() {
+        use crate::paid::PaidApp::*;
+
+        assert!(!free_checks_paused_for(&[], false, true));
+        assert!(!free_checks_paused_for(&[], true, true));
+
+        assert!(free_checks_paused_for(
+            &[AntigravityDesktop, AntigravityIde, AntigravityCli, AntigravityVscode],
+            true,
+            true,
+        ));
+        assert!(free_checks_paused_for(&[AntigravityIde], true, true));
+        assert!(!free_checks_paused_for(&[AntigravityCli], false, true));
+        assert!(free_checks_paused_for(&[AntigravityCli], false, false));
+
+        assert!(free_checks_paused_for(&[CodexCli], false, true));
+        assert!(!free_checks_paused_for(&[CodexCli], true, true));
     }
 }

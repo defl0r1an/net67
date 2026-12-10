@@ -1,9 +1,9 @@
 {
-  "version": "2.22.0",
-  "source_tag": "v2.22.0",
-  "source_commit": "94663a7",
+  "version": "2.39.0",
+  "source_tag": "v2.39.0",
+  "source_commit": "fcf5f2f62e7448ac67f4c98d99cc45601ed3c239",
   "files": {
-    "net67_antigravity.exe": "a596103bc02474d45263eaead43cbfed505ad04349dda8373b72fad16270fc7a",
-    "ag_network.exe": "cb0a5c7c77a3e24dbb4e7f696c40d2b757355d51c772ea861d7471d028307f3a"
+    "net67_antigravity.exe": "a6ab82e56c1a985e0c8465d5341f6f10931ebd94e189fa30d70b6d4da76d7d8a",
+    "ag_network.exe": "2b85caa67ffbdf3176a77cfea00efda4988cc8aa8cf6c8dd04625a35297fd2bc"
   }
 }

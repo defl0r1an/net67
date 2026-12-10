@@ -4,6 +4,55 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+/// All writers (window, relay and standalone watchdog) share one transaction.
+/// A second watchdog must re-read the winner's patched file, not kill the LS
+/// to commit an obsolete copy it read before the first writer finished.
+#[cfg(windows)]
+struct PatchLock(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl PatchLock {
+    fn acquire(path: &Path) -> Result<Self, String> {
+        use sha2::{Digest, Sha256};
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        let absolute = fs::canonicalize(path).map_err(|e| e.to_string())?;
+        let id = hex::encode(Sha256::digest(
+            absolute.to_string_lossy().to_lowercase().as_bytes(),
+        ));
+        let name: Vec<_> = format!("Global\\AGUnlocker.Patch.{id}")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let waited = unsafe { WaitForSingleObject(handle, 15_000) };
+        if waited == 0 || waited == 0x80 {
+            return Ok(Self(handle));
+        }
+        let error = if waited == 258 {
+            "another patch writer is still busy".into()
+        } else {
+            std::io::Error::last_os_error().to_string()
+        };
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+        }
+        Err(error)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PatchLock {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Threading::ReleaseMutex(self.0);
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
 // Two edits are made to the native binaries, both same-length renames of a
 // string literal. Same length means offsets, relocations and the PE layout are
 // untouched, and the revert is byte-exact.
@@ -56,12 +105,38 @@ fn count_occurrences(data: &[u8], needle: &[u8]) -> usize {
 /// to launch. A running executable is locked on Windows, so the owning process is
 /// killed and the write retried only if the first attempt actually fails.
 fn write_binary(bin_path: &Path, data: &[u8]) -> Result<(), String> {
-    if write_atomic(bin_path, data).is_ok() {
-        return Ok(());
+    let res = match write_atomic(bin_path, data) {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {
+            kill_holder(bin_path);
+            thread::sleep(Duration::from_millis(500));
+            write_atomic(bin_path, data).map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    // macOS: a bundle changed under a quarantine flag is "damaged" to
+    // Gatekeeper on its first launch, so the flag goes with the patch; a
+    // refused write into a bundle says which switch macOS wants.
+    #[cfg(target_os = "macos")]
+    let res = match res {
+        Ok(()) => {
+            if let Some(app) = crate::macos::bundle_of(bin_path) {
+                crate::macos::strip_quarantine(&app);
+            }
+            Ok(())
+        }
+        Err(e) => Err(crate::macos::app_management_hint(bin_path, &e)),
+    };
+    res
+}
+
+/// Zero-I/O probe for whether a Windows process currently holds the image open.
+#[cfg(windows)]
+pub(crate) fn is_image_locked(path: &Path) -> bool {
+    match fs::OpenOptions::new().write(true).open(path) {
+        Ok(_) => false,
+        Err(e) => matches!(e.raw_os_error(), Some(5 | 32 | 33)),
     }
-    kill_holder(bin_path);
-    thread::sleep(Duration::from_millis(500));
-    write_atomic(bin_path, data).map_err(|e| e.to_string())
 }
 
 /// Kills whatever process holds `bin_path` open so the write can be retried.
@@ -81,7 +156,12 @@ pub fn kill_holder(bin_path: &Path) {
     crate::utils::no_window(&mut cmd).output().ok();
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+pub fn kill_holder(bin_path: &Path) {
+    crate::macos::kill_processes(Some(bin_path), &[]);
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 pub fn kill_holder(bin_path: &Path) {
     let name = bin_path
         .file_name()
@@ -96,6 +176,132 @@ pub fn kill_holder(bin_path: &Path) {
             .status()
             .ok();
     }
+}
+
+/// The Antigravity app that owns a language server: the first directory above
+/// `target` (at most six levels) holding the Desktop or IDE executable. `None`
+/// for a CLI `agy` and anything else with no app around it.
+///
+/// Killing the server alone does not release the file for long: the app starts
+/// it again within two seconds, the new process takes the lock, and after three
+/// such restarts it stops trying and is left open with no server at all (seen
+/// 2026-11-11 on the 2.31.1 update, G92). Closing the app is what makes the
+/// release stick.
+pub fn owner_app(target: &Path) -> Option<PathBuf> {
+    const APPS: [&str; 2] = ["Antigravity.exe", "Antigravity IDE.exe"];
+    target
+        .ancestors()
+        .skip(1)
+        .take(6)
+        .find_map(|dir| APPS.iter().map(|n| dir.join(n)).find(|p| p.is_file()))
+}
+
+/// Closes the app and everything it started. Windows only; elsewhere the
+/// server kill is all there is.
+#[cfg(target_os = "windows")]
+pub fn quit_app(app: &Path) {
+    let name = app
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let mut cmd = Command::new("taskkill");
+    cmd.args(["/F", "/T", "/IM", &name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::utils::no_window(&mut cmd).output().ok();
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn quit_app(_app: &Path) {}
+
+/// True when this process runs in Windows session 0 - the non-interactive one
+/// the S4U tasks (watchdog, relay) live in. Anything started from there has no
+/// desktop to draw on.
+#[cfg(target_os = "windows")]
+fn in_service_session() -> bool {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    let mut sid: u32 = u32::MAX;
+    // SAFETY: plain out-parameter call with a valid pointer.
+    let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) };
+    ok != 0 && sid == 0
+}
+
+/// Starts the app in the user's own session through a one-shot Interactive
+/// scheduled task (no password, no SeTcb privilege needed; the user must be
+/// signed in, which they are when there is something to reopen). Succeeds only
+/// when the app's process is seen in a session other than 0.
+#[cfg(target_os = "windows")]
+fn launch_in_user_session(app: &Path) -> std::io::Result<()> {
+    let q = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let stem = app
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $n='AG Unlocker Reopen'; \
+         $a=New-ScheduledTaskAction -Execute '{exe}' -WorkingDirectory '{dir}'; \
+         $p=New-ScheduledTaskPrincipal -UserId \"$env:USERDOMAIN\\$env:USERNAME\" \
+              -LogonType Interactive -RunLevel Limited; \
+         $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries \
+              -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew \
+              -ExecutionTimeLimit ([TimeSpan]::Zero); \
+         Register-ScheduledTask -TaskName $n -Action $a -Principal $p -Settings $s \
+              -Description 'AI Unlocker: reopen the app in the user session' \
+              -Force | Out-Null; \
+         Start-ScheduledTask -TaskName $n; \
+         for ($i=0; $i -lt 20; $i++) {{ \
+           if (Get-Process -Name '{stem}' -ErrorAction SilentlyContinue \
+                 | Where-Object {{ $_.SessionId -ne 0 }}) {{ exit 0 }}; \
+           Start-Sleep -Milliseconds 500 }}; \
+         [Console]::Error.WriteLine('process not seen in a user session'); exit 1",
+        exe = q(app),
+        dir = q(app.parent().unwrap_or(Path::new("."))),
+        stem = stem,
+    );
+    let out = crate::utils::powershell_within(&script, std::time::Duration::from_secs(45))
+        .ok_or_else(|| std::io::Error::other("powershell did not answer"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ))
+    }
+}
+
+/// Starts the app again, detached from whoever asks (the watchdog's task).
+///
+/// From session 0 (the watchdog is an S4U task) a plain spawn starts the app on
+/// no desktop: no window, yet it holds Electron's single-instance lock, so every
+/// later launch by the user is silently forwarded to it and nothing appears
+/// (G96, seen after the 2.32.1 update). There the app is started through the
+/// user's own session instead, and never by a plain spawn.
+#[cfg(target_os = "windows")]
+pub fn launch_app(app: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    // Keep the client at user integrity even when the patch window is elevated.
+    // Otherwise its orphaned sidecars cannot be reaped by the Limited agent.
+    if in_service_session() || crate::utils::is_admin() {
+        return launch_in_user_session(app);
+    }
+    let mut cmd = Command::new(app);
+    cmd.current_dir(app.parent().unwrap_or(Path::new(".")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    crate::launch_guard::configure_launch_proxy_env(&mut cmd);
+    cmd.spawn().map(|_| ())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn launch_app(_app: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Where a patched copy of `target` is written before it is renamed over it.
@@ -173,6 +379,19 @@ fn write_atomic(bin_path: &Path, data: &[u8]) -> std::io::Result<()> {
             .unwrap_or(0o755);
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
     }
+    // macOS: the edited Mach-O no longer matches its signature and Apple
+    // Silicon would kill it at exec. The temp is re-signed before the rename,
+    // so the name never points at a binary the kernel refuses (S80). The
+    // rename also gives it a fresh vnode - an in-place write would keep the
+    // kernel's cached signature of the old one.
+    #[cfg(target_os = "macos")]
+    if crate::macos::is_macho(data) {
+        if let Err(e) = crate::macos::resign(&tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(std::io::Error::other(e));
+        }
+        crate::macos::strip_quarantine(&tmp);
+    }
     match fs::rename(&tmp, bin_path) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -206,6 +425,8 @@ pub(crate) fn proxy_var_original() -> [u8; 11] {
 }
 
 fn rewrite(bin_path: &Path, from: &[u8], to: &[u8]) -> Result<usize, String> {
+    #[cfg(windows)]
+    let _transaction = PatchLock::acquire(bin_path)?;
     let mut data = fs::read(bin_path).map_err(|e| e.to_string())?;
     let replaced = replace_all(&mut data, from, to);
     if replaced == 0 {
@@ -218,6 +439,45 @@ fn rewrite(bin_path: &Path, from: &[u8], to: &[u8]) -> Result<usize, String> {
     }
     write_binary(bin_path, &data)?;
     Ok(replaced)
+}
+
+/// What each patch target of an install is, for the line that says a build is
+/// not known: its kind (ELF / script / PE / other), size, and where a symlink
+/// really points. A report of "не знакома" without this cannot tell a changed
+/// binary from a launcher stub or a symlink to the real file elsewhere.
+pub fn describe_targets(inst: &Path) -> String {
+    let mut parts = Vec::new();
+    for bin in binary_targets(inst) {
+        let Ok(meta) = fs::symlink_metadata(&bin) else {
+            continue;
+        };
+        let mut head = [0u8; 4];
+        let n = fs::File::open(&bin)
+            .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+            .unwrap_or(0);
+        let kind = match &head[..n] {
+            [0x7f, b'E', b'L', b'F'] => "ELF",
+            [b'#', b'!', ..] => "скрипт",
+            [b'M', b'Z', ..] => "PE",
+            [0xcf | 0xca, 0xfa | 0xfe, ..] => "Mach-O",
+            _ => "другое",
+        };
+        let name = bin.file_name().unwrap_or_default().to_string_lossy();
+        let link = if meta.file_type().is_symlink() {
+            match fs::canonicalize(&bin) {
+                Ok(t) => format!(
+                    ", ссылка → {}",
+                    crate::utils::mask_path(&t.display().to_string())
+                ),
+                Err(_) => ", битая ссылка".to_string(),
+            }
+        } else {
+            String::new()
+        };
+        let size = fs::metadata(&bin).map(|m| m.len()).unwrap_or(0);
+        parts.push(format!("{name}: {kind}, {} КБ{link}", size / 1024));
+    }
+    parts.join("; ")
 }
 
 pub fn patch_binary(_inst: &Path, bin_path: &Path) -> Result<usize, String> {
@@ -280,24 +540,659 @@ pub fn unpatch_binary(bin_path: &Path) -> Result<usize, String> {
 /// eligibility rename: no relocation moves, no size change, byte-exact revert.
 pub const PROXY_VAR_NEW: &str = "AG_LS_PROXY";
 
-/// Points the language server's proxy lookup at [`PROXY_VAR_NEW`].
+mod plugin_proxy_patch {
+    const PE_MACHINE_AMD64: u16 = 0x8664;
+    const PE32_PLUS_MAGIC: u16 = 0x020b;
+    const GOPCLNTAB_MAGIC: [u8; 8] = [0xf1, 0xff, 0xff, 0xff, 0x00, 0x00, 0x01, 0x08];
+    const PROXY_STUB_LEN: usize = 24;
+    const DIAL_STUB_LEN: usize = 70;
+    // Candidate ModRM base registers for `*Proxy` in `proxy.New` (`rcx`, `rdx`, `rbx`, `rsi`, `rdi`).
+    const PROXY_REGS: [u8; 5] = [6, 7, 3, 1, 2];
+
+    #[derive(Clone, Copy)]
+    struct Section {
+        virtual_size: u32,
+        virtual_address: u32,
+        raw_size: u32,
+        raw_ptr: u32,
+    }
+
+    struct ProxyNewLayout {
+        fn_fo: usize,
+        fn_size: usize,
+        fn_va: u64,
+        funcval_va: u64,
+    }
+
+    struct SafeDialLayout {
+        fn_fo: usize,
+        fn_size: usize,
+        fn_va: u64,
+        is_blocked_ip_va: u64,
+        parse_addr_port_va: u64,
+        cave_fo: usize,
+        cave_va: u64,
+        slack_len: usize,
+    }
+
+    struct TargetLayouts {
+        proxy_new: Option<ProxyNewLayout>,
+        safe_dial: Option<SafeDialLayout>,
+    }
+
+    fn read_u16(data: &[u8], off: usize) -> Option<u16> {
+        let bytes: [u8; 2] = data.get(off..off.checked_add(2)?)?.try_into().ok()?;
+        Some(u16::from_le_bytes(bytes))
+    }
+
+    fn read_u32(data: &[u8], off: usize) -> Option<u32> {
+        let bytes: [u8; 4] = data.get(off..off.checked_add(4)?)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    }
+
+    fn read_i32(data: &[u8], off: usize) -> Option<i32> {
+        let bytes: [u8; 4] = data.get(off..off.checked_add(4)?)?.try_into().ok()?;
+        Some(i32::from_le_bytes(bytes))
+    }
+
+    fn read_u64(data: &[u8], off: usize) -> Option<u64> {
+        let bytes: [u8; 8] = data.get(off..off.checked_add(8)?)?.try_into().ok()?;
+        Some(u64::from_le_bytes(bytes))
+    }
+
+    fn find_pe64_sections(data: &[u8]) -> Option<(u64, Section, Section)> {
+        if !data.starts_with(b"MZ") {
+            return None;
+        }
+        let pe_off = read_u32(data, 0x3c)? as usize;
+        if data.get(pe_off..pe_off.checked_add(4)?)? != b"PE\0\0" {
+            return None;
+        }
+        let coff_off = pe_off.checked_add(4)?;
+        if read_u16(data, coff_off)? != PE_MACHINE_AMD64 {
+            return None;
+        }
+        let num_sections = read_u16(data, coff_off + 2)? as usize;
+        let opt_size = read_u16(data, coff_off + 16)? as usize;
+        let opt_off = coff_off.checked_add(20)?;
+        if opt_size < 32 || read_u16(data, opt_off)? != PE32_PLUS_MAGIC {
+            return None;
+        }
+        let image_base = read_u64(data, opt_off + 24)?;
+        let sec_table_off = opt_off.checked_add(opt_size)?;
+        let mut text = None;
+        let mut rdata = None;
+        for idx in 0..num_sections {
+            let hdr = sec_table_off.checked_add(idx.checked_mul(40)?)?;
+            let raw_name = data.get(hdr..hdr.checked_add(8)?)?;
+            let name_len = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
+            let name = &raw_name[..name_len];
+            let virtual_size = read_u32(data, hdr + 8)?;
+            let virtual_address = read_u32(data, hdr + 12)?;
+            let raw_size = read_u32(data, hdr + 16)?;
+            let raw_ptr = read_u32(data, hdr + 20)?;
+            let raw_end = (raw_ptr as usize).checked_add(raw_size as usize)?;
+            if raw_end > data.len() {
+                return None;
+            }
+            let sec = Section {
+                virtual_size,
+                virtual_address,
+                raw_size,
+                raw_ptr,
+            };
+            if name == b".text" {
+                text = Some(sec);
+            } else if name == b".rdata" {
+                rdata = Some(sec);
+            }
+        }
+        Some((image_base, text?, rdata?))
+    }
+
+    fn va_to_text_fo(image_base: u64, text: Section, va: u64, size: usize, data_len: usize) -> Option<usize> {
+        let fn_rva = va.checked_sub(image_base)?;
+        let rel_in_text = fn_rva.checked_sub(text.virtual_address as u64)?;
+        if rel_in_text.checked_add(size as u64)? > text.raw_size as u64 {
+            return None;
+        }
+        let fn_fo = (text.raw_ptr as usize).checked_add(usize::try_from(rel_in_text).ok()?)?;
+        if fn_fo.checked_add(size)? > data_len {
+            return None;
+        }
+        Some(fn_fo)
+    }
+
+    fn locate_targets(data: &[u8]) -> Option<TargetLayouts> {
+        let (image_base, text, rdata) = find_pe64_sections(data)?;
+        let rdata_start = rdata.raw_ptr as usize;
+        let rdata_end = rdata_start.checked_add(rdata.raw_size as usize)?;
+        let rdata_bytes = data.get(rdata_start..rdata_end)?;
+
+        let mut search_from = 0usize;
+        while let Some(rel) = rdata_bytes[search_from..]
+            .windows(GOPCLNTAB_MAGIC.len())
+            .position(|w| w == GOPCLNTAB_MAGIC)
+        {
+            let pcln_off = rdata_start + search_from + rel;
+            search_from += rel + 1;
+            let Some(nfunc) = read_u64(data, pcln_off + 8) else {
+                continue;
+            };
+            if nfunc == 0 || nfunc >= 5_000_000 {
+                continue;
+            }
+            let nfunc = nfunc as usize;
+            let text_start = read_u64(data, pcln_off + 24)?;
+            let funcname_rel = usize::try_from(read_u64(data, pcln_off + 32)?).ok()?;
+            let pcln_rel = usize::try_from(read_u64(data, pcln_off + 64)?).ok()?;
+            let funcnametab = pcln_off.checked_add(funcname_rel)?;
+            let ftab = pcln_off.checked_add(pcln_rel)?;
+            let ftab_end = ftab.checked_add(nfunc.checked_add(1)?.checked_mul(8)?)?;
+            if funcnametab >= data.len() || ftab_end > data.len() {
+                continue;
+            }
+            let base_va = if text_start != 0 {
+                text_start
+            } else {
+                image_base.checked_add(text.virtual_address as u64)?
+            };
+
+            let mut proxy_new_fn: Option<(u64, usize)> = None;
+            let mut pfe_va: Option<u64> = None;
+            let mut safe_dial_fn: Option<(u64, usize)> = None;
+            let mut is_blocked_ip_va: Option<u64> = None;
+            let mut parse_addr_port_va: Option<u64> = None;
+            for i in 0..nfunc {
+                let entry_off = read_u32(data, ftab + i * 8)?;
+                let func_off = read_u32(data, ftab + i * 8 + 4)? as usize;
+                let name_off = read_i32(data, ftab.checked_add(func_off)?.checked_add(4)?)?;
+                if name_off < 0 {
+                    continue;
+                }
+                let name_start = funcnametab.checked_add(name_off as usize)?;
+                let rest = data.get(name_start..)?;
+                let nul = rest.iter().position(|&b| b == 0)?;
+                let name = &rest[..nul];
+                if name == b"google3/devtools/ai/sandbox/proxy.New" {
+                    let next_entry_off = read_u32(data, ftab + (i + 1) * 8)?;
+                    let fn_size = usize::try_from(next_entry_off.checked_sub(entry_off)?).ok()?;
+                    let fn_va = base_va.checked_add(entry_off as u64)?;
+                    proxy_new_fn = Some((fn_va, fn_size));
+                } else if name == b"net/http.ProxyFromEnvironment" {
+                    pfe_va = Some(base_va.checked_add(entry_off as u64)?);
+                } else if name == b"google3/devtools/ai/sandbox/proxy.safeDialControl" {
+                    let next_entry_off = read_u32(data, ftab + (i + 1) * 8)?;
+                    let fn_size = usize::try_from(next_entry_off.checked_sub(entry_off)?).ok()?;
+                    let fn_va = base_va.checked_add(entry_off as u64)?;
+                    safe_dial_fn = Some((fn_va, fn_size));
+                } else if name == b"google3/devtools/ai/sandbox/proxy.isBlockedIP" {
+                    is_blocked_ip_va = Some(base_va.checked_add(entry_off as u64)?);
+                } else if name == b"net/netip.ParseAddrPort" {
+                    parse_addr_port_va = Some(base_va.checked_add(entry_off as u64)?);
+                }
+                if proxy_new_fn.is_some()
+                    && pfe_va.is_some()
+                    && safe_dial_fn.is_some()
+                    && is_blocked_ip_va.is_some()
+                    && parse_addr_port_va.is_some()
+                {
+                    break;
+                }
+            }
+
+            let proxy_new = (|| {
+                let (fn_va, fn_size) = proxy_new_fn?;
+                let pfe_va = pfe_va?;
+                let needle = pfe_va.to_le_bytes();
+                let mut funcval_rel: Option<usize> = None;
+                let mut offset = 0usize;
+                while offset + 8 <= rdata_bytes.len() {
+                    if rdata_bytes[offset..offset + 8] == needle {
+                        if funcval_rel.is_some() {
+                            funcval_rel = None;
+                            break;
+                        }
+                        funcval_rel = Some(offset);
+                    }
+                    offset += 8;
+                }
+                let funcval_va = image_base
+                    .checked_add(rdata.virtual_address as u64)?
+                    .checked_add(funcval_rel? as u64)?;
+                let fn_fo = va_to_text_fo(image_base, text, fn_va, fn_size, data.len())?;
+                Some(ProxyNewLayout {
+                    fn_fo,
+                    fn_size,
+                    fn_va,
+                    funcval_va,
+                })
+            })();
+
+            let safe_dial = (|| {
+                let (fn_va, fn_size) = safe_dial_fn?;
+                let is_blocked_ip_va = is_blocked_ip_va?;
+                let parse_addr_port_va = parse_addr_port_va?;
+                let fn_fo = va_to_text_fo(image_base, text, fn_va, fn_size, data.len())?;
+                let slack_len = text.raw_size.checked_sub(text.virtual_size)? as usize;
+                let cave_fo = (text.raw_ptr as usize).checked_add(text.virtual_size as usize)?;
+                let cave_va = image_base
+                    .checked_add(text.virtual_address as u64)?
+                    .checked_add(text.virtual_size as u64)?;
+                if cave_fo.checked_add(slack_len)? > data.len() {
+                    return None;
+                }
+                Some(SafeDialLayout {
+                    fn_fo,
+                    fn_size,
+                    fn_va,
+                    is_blocked_ip_va,
+                    parse_addr_port_va,
+                    cave_fo,
+                    cave_va,
+                    slack_len,
+                })
+            })();
+
+            if proxy_new.is_some() || safe_dial.is_some() {
+                return Some(TargetLayouts {
+                    proxy_new,
+                    safe_dial,
+                });
+            }
+        }
+        None
+    }
+
+    fn proxy_ret_seq(reg: u8) -> [u8; 9] {
+        [0x48, 0x89, 0xc0 | (reg << 3), 0x31, 0xdb, 0x31, 0xc9, 0xc9, 0xc3]
+    }
+
+    fn build_proxy_stub(reg: u8, lea_disp32: i32) -> [u8; PROXY_STUB_LEN] {
+        let mut stub = [0u8; PROXY_STUB_LEN];
+        stub[0..4].copy_from_slice(&[0x48, 0x8b, 0x50 | reg, 0x20]);
+        stub[4..7].copy_from_slice(&[0x48, 0x8d, 0x05]);
+        stub[7..11].copy_from_slice(&lea_disp32.to_le_bytes());
+        stub[11..15].copy_from_slice(&[0x48, 0x89, 0x42, 0x48]);
+        stub[15..24].copy_from_slice(&proxy_ret_seq(reg));
+        stub
+    }
+
+    fn references_funcval(fn_bytes: &[u8], fn_va: u64, funcval_va: u64) -> bool {
+        if fn_bytes.len() < 7 {
+            return false;
+        }
+        for i in 0..=fn_bytes.len() - 7 {
+            if fn_bytes[i] == 0x48 && fn_bytes[i + 1] == 0x8d && (fn_bytes[i + 2] & 0xc7) == 0x05
+            {
+                let disp = i32::from_le_bytes([
+                    fn_bytes[i + 3],
+                    fn_bytes[i + 4],
+                    fn_bytes[i + 5],
+                    fn_bytes[i + 6],
+                ]);
+                let target = (fn_va as i128) + (i as i128) + 7 + (disp as i128);
+                if target == funcval_va as i128 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn patch_proxy_new(data: &mut [u8], layout: &ProxyNewLayout) -> bool {
+        let fn_bytes = &mut data[layout.fn_fo..layout.fn_fo + layout.fn_size];
+        if references_funcval(fn_bytes, layout.fn_va, layout.funcval_va) {
+            return false;
+        }
+        let mut matched: Option<(u8, usize)> = None;
+        for reg in PROXY_REGS {
+            let mov_tr = [0x48, 0x89, 0x40 | reg, 0x20];
+            if !fn_bytes.windows(4).any(|w| w == mov_tr) {
+                continue;
+            }
+            let ret_seq = proxy_ret_seq(reg);
+            let mut reg_ret: Option<usize> = None;
+            for (i, win) in fn_bytes.windows(ret_seq.len()).enumerate() {
+                if win == ret_seq {
+                    if reg_ret.is_some() {
+                        return false;
+                    }
+                    reg_ret = Some(i);
+                }
+            }
+            if let Some(pos) = reg_ret {
+                if matched.is_some() {
+                    return false;
+                }
+                matched = Some((reg, pos));
+            }
+        }
+        let Some((reg, ret_rel)) = matched else {
+            return false;
+        };
+        let trailing_cc = fn_bytes.iter().rev().take_while(|&&b| b == 0xcc).count();
+        if trailing_cc < PROXY_STUB_LEN {
+            return false;
+        }
+        let cave_rel = fn_bytes.len() - trailing_cc;
+        if ret_rel + 9 > cave_rel {
+            return false;
+        }
+        let cave_va = layout.fn_va + cave_rel as u64;
+        let ret_va = layout.fn_va + ret_rel as u64;
+        let Ok(jmp_rel32) = i32::try_from((cave_va as i128) - (ret_va as i128 + 5)) else {
+            return false;
+        };
+        let Ok(lea_disp32) = i32::try_from((layout.funcval_va as i128) - (cave_va as i128 + 11))
+        else {
+            return false;
+        };
+        let stub = build_proxy_stub(reg, lea_disp32);
+        fn_bytes[cave_rel..cave_rel + PROXY_STUB_LEN].copy_from_slice(&stub);
+        fn_bytes[ret_rel] = 0xe9;
+        fn_bytes[ret_rel + 1..ret_rel + 5].copy_from_slice(&jmp_rel32.to_le_bytes());
+        true
+    }
+
+    fn unpatch_proxy_new(data: &mut [u8], layout: &ProxyNewLayout) -> bool {
+        let fn_bytes = &mut data[layout.fn_fo..layout.fn_fo + layout.fn_size];
+        if fn_bytes.len() < 9 {
+            return false;
+        }
+        for i in 0..=fn_bytes.len() - 9 {
+            if fn_bytes[i] == 0xe9 && fn_bytes[i + 5..i + 9] == [0x31, 0xc9, 0xc9, 0xc3] {
+                let rel32 = i32::from_le_bytes([
+                    fn_bytes[i + 1],
+                    fn_bytes[i + 2],
+                    fn_bytes[i + 3],
+                    fn_bytes[i + 4],
+                ]);
+                let cave_rel_i = (i as isize) + 5 + (rel32 as isize);
+                if cave_rel_i < 0 {
+                    continue;
+                }
+                let cave_rel = cave_rel_i as usize;
+                if cave_rel + PROXY_STUB_LEN > fn_bytes.len() || i + 9 > cave_rel {
+                    continue;
+                }
+                let cave_va = layout.fn_va + cave_rel as u64;
+                let Ok(lea_disp32) =
+                    i32::try_from((layout.funcval_va as i128) - (cave_va as i128 + 11))
+                else {
+                    continue;
+                };
+                for reg in PROXY_REGS {
+                    let expected = build_proxy_stub(reg, lea_disp32);
+                    if fn_bytes[cave_rel..cave_rel + PROXY_STUB_LEN] == expected {
+                        fn_bytes[i..i + 5].copy_from_slice(&[
+                            0x48,
+                            0x89,
+                            0xc0 | (reg << 3),
+                            0x31,
+                            0xdb,
+                        ]);
+                        fn_bytes[cave_rel..cave_rel + PROXY_STUB_LEN].fill(0xcc);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn find_call_in_fn(fn_bytes: &[u8], fn_va: u64, target_va: u64) -> Option<usize> {
+        if fn_bytes.len() < 5 {
+            return None;
+        }
+        let mut found: Option<usize> = None;
+        for i in 0..=fn_bytes.len() - 5 {
+            if fn_bytes[i] == 0xe8 {
+                let disp = i32::from_le_bytes([
+                    fn_bytes[i + 1],
+                    fn_bytes[i + 2],
+                    fn_bytes[i + 3],
+                    fn_bytes[i + 4],
+                ]);
+                if (fn_va as i128) + (i as i128) + 5 + (disp as i128) == target_va as i128 {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(i);
+                }
+            }
+        }
+        found
+    }
+
+    fn push_bytes(buf: &mut [u8], pos: &mut usize, bytes: &[u8]) -> usize {
+        let at = *pos;
+        buf[at..at + bytes.len()].copy_from_slice(bytes);
+        *pos += bytes.len();
+        at
+    }
+
+    /// Allows `127.0.0.1` ONLY on AI Unlocker proxy ports (`53129..=53130` and
+    /// `43129..=48130` pairs); every other loopback/private address still chains
+    /// into `isBlockedIP` untouched.
+    fn build_dial_stub(cave_va: u64, is_blocked_ip_va: u64) -> Option<[u8; DIAL_STUB_LEN]> {
+        const LOOPBACK_V4_MAPPED: u64 = 0x0000_ffff_7f00_0001;
+        let mut code = [0u8; DIAL_STUB_LEN];
+        let mut n = 0usize;
+
+        // 0..3: testq %rax, %rax; 3..5: jne orig
+        push_bytes(&mut code, &mut n, &[0x48, 0x85, 0xc0]);
+        let j1_off = push_bytes(&mut code, &mut n, &[0x75, 0x00]);
+        // 5..15: movabs $0x0000ffff7f000001, %r8
+        push_bytes(&mut code, &mut n, &[0x49, 0xb8]);
+        push_bytes(&mut code, &mut n, &LOOPBACK_V4_MAPPED.to_le_bytes());
+        // 15..18: cmpq %r8, %rbx; 18..20: jne orig
+        push_bytes(&mut code, &mut n, &[0x49, 0x39, 0xd8]);
+        let j2_off = push_bytes(&mut code, &mut n, &[0x75, 0x00]);
+        // 20..27: leal -53129(%rdi), %r8d; 27..31: cmpl $1, %r8d; 31..33: jbe allow
+        push_bytes(&mut code, &mut n, &[0x44, 0x8d, 0x87]);
+        push_bytes(&mut code, &mut n, &(-53129i32).to_le_bytes());
+        push_bytes(&mut code, &mut n, &[0x41, 0x83, 0xf8, 0x01]);
+        let j3_off = push_bytes(&mut code, &mut n, &[0x76, 0x00]);
+        // 33..40: leal -43129(%rdi), %r8d; 40..45: movl $6, %edx
+        push_bytes(&mut code, &mut n, &[0x44, 0x8d, 0x87]);
+        push_bytes(&mut code, &mut n, &(-43129i32).to_le_bytes());
+        push_bytes(&mut code, &mut n, &[0xba]);
+        push_bytes(&mut code, &mut n, &6u32.to_le_bytes());
+        // loop (45..62): cmpl $1, %r8d; jbe allow; subl $1000, %r8d; decl %edx; jne loop
+        let loop_off = push_bytes(&mut code, &mut n, &[0x41, 0x83, 0xf8, 0x01]);
+        let j4_off = push_bytes(&mut code, &mut n, &[0x76, 0x00]);
+        push_bytes(&mut code, &mut n, &[0x41, 0x81, 0xe8]);
+        push_bytes(&mut code, &mut n, &1000i32.to_le_bytes());
+        push_bytes(&mut code, &mut n, &[0xff, 0xca]);
+        let back = (loop_off as isize - (n as isize + 2)) as i8;
+        push_bytes(&mut code, &mut n, &[0x75, back as u8]);
+        // orig (62..67): jmp isBlockedIP
+        let orig_off = n;
+        let jmp_rel = i32::try_from((is_blocked_ip_va as i128) - ((cave_va as i128) + (orig_off as i128) + 5)).ok()?;
+        push_bytes(&mut code, &mut n, &[0xe9]);
+        push_bytes(&mut code, &mut n, &jmp_rel.to_le_bytes());
+        // allow (67..70): xorl %eax, %eax; retq
+        let allow_off = push_bytes(&mut code, &mut n, &[0x31, 0xc0, 0xc3]);
+
+        debug_assert_eq!(n, DIAL_STUB_LEN);
+        code[j1_off + 1] = (orig_off - (j1_off + 2)) as u8;
+        code[j2_off + 1] = (orig_off - (j2_off + 2)) as u8;
+        code[j3_off + 1] = (allow_off - (j3_off + 2)) as u8;
+        code[j4_off + 1] = (allow_off - (j4_off + 2)) as u8;
+        Some(code)
+    }
+
+    fn patch_safe_dial(data: &mut [u8], layout: &SafeDialLayout) -> bool {
+        if layout.slack_len < DIAL_STUB_LEN {
+            return false;
+        }
+        if !data[layout.cave_fo..layout.cave_fo + DIAL_STUB_LEN]
+            .iter()
+            .all(|&b| b == 0xcc)
+        {
+            return false;
+        }
+        let fn_bytes = &mut data[layout.fn_fo..layout.fn_fo + layout.fn_size];
+        let Some(parse_pos) = find_call_in_fn(fn_bytes, layout.fn_va, layout.parse_addr_port_va)
+        else {
+            return false;
+        };
+        let Some(call_pos) = find_call_in_fn(fn_bytes, layout.fn_va, layout.is_blocked_ip_va)
+        else {
+            return false;
+        };
+        if parse_pos >= call_pos || fn_bytes.get(call_pos + 5..call_pos + 7) != Some(&[0x84, 0xc0][..]) {
+            return false;
+        }
+        let Some(stub) = build_dial_stub(layout.cave_va, layout.is_blocked_ip_va) else {
+            return false;
+        };
+        let Ok(call_rel) =
+            i32::try_from((layout.cave_va as i128) - ((layout.fn_va as i128) + (call_pos as i128) + 5))
+        else {
+            return false;
+        };
+        fn_bytes[call_pos + 1..call_pos + 5].copy_from_slice(&call_rel.to_le_bytes());
+        data[layout.cave_fo..layout.cave_fo + DIAL_STUB_LEN].copy_from_slice(&stub);
+        true
+    }
+
+    fn unpatch_safe_dial(data: &mut [u8], layout: &SafeDialLayout) -> bool {
+        if layout.slack_len < DIAL_STUB_LEN {
+            return false;
+        }
+        let Some(expected) = build_dial_stub(layout.cave_va, layout.is_blocked_ip_va) else {
+            return false;
+        };
+        if data[layout.cave_fo..layout.cave_fo + DIAL_STUB_LEN] != expected {
+            return false;
+        }
+        let fn_bytes = &mut data[layout.fn_fo..layout.fn_fo + layout.fn_size];
+        let Some(call_pos) = find_call_in_fn(fn_bytes, layout.fn_va, layout.cave_va) else {
+            return false;
+        };
+        if fn_bytes.get(call_pos + 5..call_pos + 7) != Some(&[0x84, 0xc0][..]) {
+            return false;
+        }
+        let Ok(orig_rel) = i32::try_from(
+            (layout.is_blocked_ip_va as i128) - ((layout.fn_va as i128) + (call_pos as i128) + 5),
+        ) else {
+            return false;
+        };
+        fn_bytes[call_pos + 1..call_pos + 5].copy_from_slice(&orig_rel.to_le_bytes());
+        data[layout.cave_fo..layout.cave_fo + DIAL_STUB_LEN].fill(0xcc);
+        true
+    }
+
+    pub(crate) fn patch_bytes(data: &mut [u8]) -> bool {
+        let Some(layouts) = locate_targets(data) else {
+            return false;
+        };
+        let p1 = layouts
+            .proxy_new
+            .as_ref()
+            .is_some_and(|l| patch_proxy_new(data, l));
+        let p2 = layouts
+            .safe_dial
+            .as_ref()
+            .is_some_and(|l| patch_safe_dial(data, l));
+        p1 || p2
+    }
+
+    pub(crate) fn unpatch_bytes(data: &mut [u8]) -> bool {
+        let Some(layouts) = locate_targets(data) else {
+            return false;
+        };
+        let p1 = layouts
+            .proxy_new
+            .as_ref()
+            .is_some_and(|l| unpatch_proxy_new(data, l));
+        let p2 = layouts
+            .safe_dial
+            .as_ref()
+            .is_some_and(|l| unpatch_safe_dial(data, l));
+        p1 || p2
+    }
+}
+
+pub(crate) fn patch_plugin_proxy_bytes(data: &mut [u8]) -> bool {
+    plugin_proxy_patch::patch_bytes(data)
+}
+
+pub(crate) fn unpatch_plugin_proxy_bytes(data: &mut [u8]) -> bool {
+    plugin_proxy_patch::unpatch_bytes(data)
+}
+
+/// Points the language server's proxy lookup at [`PROXY_VAR_NEW`] and ensures
+/// the embedded plugin credential proxy honors environment proxy variables.
 ///
 /// Additive, so unlike `patch_binary` a miss is not fatal - `Ok(0)` when the
 /// binary is already renamed, `Err` only when neither name is present, which
 /// callers report rather than treat as a failed patch.
 pub fn patch_proxy_var(bin_path: &Path) -> Result<usize, String> {
-    let old_bytes = proxy_var_original();
-    rewrite(bin_path, &old_bytes, PROXY_VAR_NEW.as_bytes())
+    patch_proxy_var_with(bin_path, true)
 }
 
-/// Puts the standard name back.
+#[cfg(windows)]
+pub(crate) fn ensure_proxy_patch(bin_path: &Path, kill_locked: bool) -> Result<bool, String> {
+    let old_bytes = proxy_var_original();
+    let _transaction = PatchLock::acquire(bin_path)?;
+    let mut data = fs::read(bin_path).map_err(|e| e.to_string())?;
+    let replaced = replace_all(&mut data, &old_bytes, PROXY_VAR_NEW.as_bytes());
+    let plugin_changed = patch_plugin_proxy_bytes(&mut data);
+    if replaced == 0 && !plugin_changed {
+        return Ok(false);
+    }
+    if kill_locked {
+        write_binary(bin_path, &data)?;
+    } else {
+        write_atomic(bin_path, &data).map_err(|e| e.to_string())?;
+    }
+    Ok(true)
+}
+
+fn patch_proxy_var_with(bin_path: &Path, kill_locked: bool) -> Result<usize, String> {
+    let old_bytes = proxy_var_original();
+    #[cfg(windows)]
+    let _transaction = PatchLock::acquire(bin_path)?;
+    let mut data = fs::read(bin_path).map_err(|e| e.to_string())?;
+    let replaced = replace_all(&mut data, &old_bytes, PROXY_VAR_NEW.as_bytes());
+    if replaced == 0 && count_occurrences(&data, PROXY_VAR_NEW.as_bytes()) == 0 {
+        return Err("Сигнатура не найдена".to_string());
+    }
+    let plugin_changed = patch_plugin_proxy_bytes(&mut data);
+    if replaced > 0 || plugin_changed {
+        if kill_locked {
+            write_binary(bin_path, &data)?;
+        } else {
+            write_atomic(bin_path, &data).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(replaced)
+}
+
+/// Puts the standard name back and reverts the plugin proxy patch.
 pub fn unpatch_proxy_var(bin_path: &Path) -> Result<usize, String> {
     let old_bytes = proxy_var_original();
-    rewrite(bin_path, PROXY_VAR_NEW.as_bytes(), &old_bytes)
+    #[cfg(windows)]
+    let _transaction = PatchLock::acquire(bin_path)?;
+    let mut data = fs::read(bin_path).map_err(|e| e.to_string())?;
+    let replaced = replace_all(&mut data, PROXY_VAR_NEW.as_bytes(), &old_bytes);
+    let plugin_changed = unpatch_plugin_proxy_bytes(&mut data);
+    if replaced == 0 && !plugin_changed {
+        return if count_occurrences(&data, &old_bytes) > 0 {
+            Ok(0)
+        } else {
+            Err("Сигнатура не найдена".to_string())
+        };
+    }
+    write_binary(bin_path, &data)?;
+    Ok(replaced)
 }
 
 /// What re-patching one binary found. The background watchdog needs to tell
-/// these four apart where menu 1 only needs success/failure:
+/// these outcomes apart where menu 1 only needs success/failure:
 ///
 /// - `SignatureMissing` is deliberately distinct from `Failed`. A signature
 ///   that is simply gone means a new or broken build this patcher does not
@@ -315,6 +1210,8 @@ pub enum RepatchOutcome {
     SignatureMissing,
     /// A transient failure, usually a file locked mid-update. Retry later.
     Failed(String),
+    /// An additive edit is locked; retry without ever killing a working LS.
+    Deferred(String),
 }
 
 /// Re-applies the rename to a binary that may have been reverted by an update.
@@ -326,6 +1223,26 @@ pub enum RepatchOutcome {
 /// the same step - which is what enforces "no unpatched server keeps running"
 /// without ever touching the editor shell.
 pub fn repatch_if_needed(bin_path: &Path) -> RepatchOutcome {
+    repatch_with(bin_path, true)
+}
+
+#[cfg(windows)]
+pub(crate) fn repatch_before_launch(bin_path: &Path) -> RepatchOutcome {
+    repatch_with(bin_path, false)
+}
+
+fn repatch_with(bin_path: &Path, kill_locked: bool) -> RepatchOutcome {
+    #[cfg(windows)]
+    let _transaction = match PatchLock::acquire(bin_path) {
+        Ok(lock) => lock,
+        Err(e) => return RepatchOutcome::Failed(e),
+    };
+    #[cfg(windows)]
+    let updater_dirs = crate::watchdog::updater_dirs();
+    #[cfg(windows)]
+    if let Some(outcome) = defer_for_updater(&updater_dirs) {
+        return outcome;
+    }
     let (from, to) = field_signatures();
     let proxy_from = proxy_var_original();
     let mut data = match fs::read(bin_path) {
@@ -337,6 +1254,13 @@ pub fn repatch_if_needed(bin_path: &Path) -> RepatchOutcome {
     // once, and a machine upgrading from a build that only knew the first one
     // gets the second here without a second pass over 150 MB.
     let proxy = replace_all(&mut data, &proxy_from, PROXY_VAR_NEW.as_bytes());
+    let plugin_proxy = patch_plugin_proxy_bytes(&mut data);
+    #[cfg(windows)]
+    if replaced > 0 || proxy > 0 || plugin_proxy {
+        if let Some(outcome) = defer_for_updater(&updater_dirs) {
+            return outcome;
+        }
+    }
     if replaced == 0 {
         if count_occurrences(&data, &to) == 0 {
             return RepatchOutcome::SignatureMissing;
@@ -350,15 +1274,32 @@ pub fn repatch_if_needed(bin_path: &Path) -> RepatchOutcome {
         // the server is unlocked and working, it just has no local-proxy route
         // yet. Killing a running language server mid-session for that is a worse
         // outcome than waiting; the file settles and the next poll retries.
-        if proxy > 0 {
-            let _ = write_atomic(bin_path, &data);
+        if proxy > 0 || plugin_proxy {
+            if let Err(e) = write_atomic(bin_path, &data) {
+                return RepatchOutcome::Deferred(e.to_string());
+            }
         }
         return RepatchOutcome::AlreadyPatched;
     }
-    match write_binary(bin_path, &data) {
+    let written = if kill_locked {
+        write_binary(bin_path, &data)
+    } else {
+        write_atomic(bin_path, &data).map_err(|e| e.to_string())
+    };
+    match written {
         Ok(()) => RepatchOutcome::Repatched(replaced),
         Err(e) => RepatchOutcome::Failed(e),
     }
+}
+
+#[cfg(windows)]
+fn defer_for_updater(dirs: &[PathBuf]) -> Option<RepatchOutcome> {
+    let reason = match crate::launch_guard::updater_busy(dirs) {
+        Ok(false) => return None,
+        Ok(true) => "Antigravity update is still running".into(),
+        Err(e) => format!("could not check Antigravity updater: {e}"),
+    };
+    Some(RepatchOutcome::Deferred(reason))
 }
 
 /// Native binaries that carry the eligibility check, for a given install root.
@@ -371,9 +1312,13 @@ pub fn repatch_if_needed(bin_path: &Path) -> RepatchOutcome {
 /// `language_server*` file - whatever the exact suffix, the signature scan then
 /// decides whether it is really a target.
 pub fn binary_targets(inst: &Path) -> Vec<PathBuf> {
-    let resources_bin = inst.join("resources").join("bin");
-    let ext_bin = inst
-        .join("resources")
+    // A macOS bundle spells it `Contents/Resources`.
+    #[cfg(target_os = "macos")]
+    let resources = crate::macos::resources_dir(inst);
+    #[cfg(not(target_os = "macos"))]
+    let resources = inst.join("resources");
+    let resources_bin = resources.join("bin");
+    let ext_bin = resources
         .join("app")
         .join("extensions")
         .join("antigravity")
@@ -406,6 +1351,28 @@ pub fn binary_targets(inst: &Path) -> Vec<PathBuf> {
                     .is_some_and(|n| n.starts_with("language_server") && !n.ends_with(TEMP_SUFFIX));
                 if is_ls && path.is_file() && !targets.contains(&path) {
                     targets.push(path);
+                }
+            }
+        }
+    }
+
+    // IDE 2.6.0 carries no language server of its own: its `agy` extension
+    // downloads the backend into the user's `~/.gemini/bin`. That file is the
+    // IDE's, so the IDE's row reads and patches it (G85).
+    if resources
+        .join("app")
+        .join("extensions")
+        .join("agy")
+        .is_dir()
+    {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from);
+        if let Some(bin) = home.map(|h| h.join(".gemini").join("bin")) {
+            for name in ["agy.exe", "agy"] {
+                let p = bin.join(name);
+                if !targets.contains(&p) {
+                    targets.push(p);
                 }
             }
         }
@@ -467,7 +1434,12 @@ fn kill_platform_processes() {
 /// platform suffix is (`language_server_linux_x64`), it is caught. The `agy` CLI
 /// and the two language-server basenames are killed; the editor shell is left
 /// running, same rule as Windows.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn kill_platform_processes() {
+    crate::macos::kill_processes(None, &["language_server", "/agy"]);
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn kill_platform_processes() {
     // -f matches against the whole command line, so a full install path still
     // matches; the patterns are the binary basenames the patcher targets.
@@ -713,6 +1685,57 @@ pub fn inspect_install(install: &std::path::Path) -> InstallState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn competing_writers_wait_then_read_the_committed_patch() {
+        let path =
+            std::env::temp_dir().join(format!("ag_patch_transaction_{}.bin", std::process::id()));
+        fs::write(&path, b"..ineligible..https_proxy..").unwrap();
+        let lock = PatchLock::acquire(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = path.clone();
+        let worker = std::thread::spawn(move || {
+            tx.send(repatch_before_launch(&other)).unwrap();
+        });
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(150)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"..ineligible..https_proxy..");
+        drop(lock);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            RepatchOutcome::Repatched(1)
+        );
+        worker.join().unwrap();
+        assert_eq!(repatch_before_launch(&path), RepatchOutcome::AlreadyPatched);
+        assert_eq!(fs::read(&path).unwrap(), b"..inexigible..AG_LS_PROXY..");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_proxy_only_edit_is_deferred_and_retried() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path =
+            std::env::temp_dir().join(format!("ag_proxy_deferred_{}.bin", std::process::id()));
+        fs::write(&path, b"..inexigible..https_proxy..").unwrap();
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        assert!(matches!(
+            repatch_if_needed(&path),
+            RepatchOutcome::Deferred(_)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"..inexigible..https_proxy..");
+        drop(reader);
+        assert_eq!(repatch_if_needed(&path), RepatchOutcome::AlreadyPatched);
+        assert_eq!(fs::read(&path).unwrap(), b"..inexigible..AG_LS_PROXY..");
+        fs::remove_file(path).unwrap();
+    }
 
     /// What this machine's installs look like right now, read-only.
     ///
@@ -1155,4 +2178,277 @@ pub fn unpatch_all_binaries(inst: &Path) -> Vec<(String, Result<usize, String>)>
         results.push((label, unpatch_binary(&bin)));
     }
     results
+}
+
+#[cfg(test)]
+mod owner_app_tests {
+    use super::*;
+
+    #[test]
+    fn a_server_inside_an_install_has_the_install_s_app_and_a_lone_agy_has_none() {
+        let root = std::env::temp_dir().join(format!("ag_owner_{}", std::process::id()));
+        let bin = root.join("resources").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let ls = bin.join("language_server.exe");
+        fs::write(&ls, b"x").unwrap();
+        assert_eq!(owner_app(&ls), None, "no app beside it yet");
+        let app = root.join("Antigravity.exe");
+        fs::write(&app, b"x").unwrap();
+        assert_eq!(owner_app(&ls), Some(app));
+
+        let lone = std::env::temp_dir().join(format!("ag_lone_{}", std::process::id()));
+        fs::create_dir_all(&lone).unwrap();
+        let agy = lone.join("agy.exe");
+        fs::write(&agy, b"x").unwrap();
+        assert_eq!(owner_app(&agy), None);
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&lone).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn image_lock_probe_detects_held_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("ag_lock_probe_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("language_server.exe");
+        fs::write(&file, b"payload").unwrap();
+
+        assert!(!is_image_locked(&file), "unlocked file must report false");
+        {
+            let _holder = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&file)
+                .unwrap();
+            assert!(is_image_locked(&file), "shared-read holder must lock write");
+        }
+        assert!(
+            !is_image_locked(&file),
+            "file must report unlocked once handle drops"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod plugin_proxy_tests {
+    use super::*;
+
+    fn put_u16(buf: &mut [u8], off: usize, val: u16) {
+        buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn put_u32(buf: &mut [u8], off: usize, val: u32) {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn put_i32(buf: &mut [u8], off: usize, val: i32) {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn put_u64(buf: &mut [u8], off: usize, val: u64) {
+        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn synthetic_pe64(reg: u8, include_safe_dial: bool) -> Vec<u8> {
+        const IMAGE_BASE: u64 = 0x1_4000_0000;
+        let mut pe = vec![0u8; 0x800];
+        pe[0..2].copy_from_slice(b"MZ");
+        put_u32(&mut pe, 0x3c, 0x80);
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        // COFF header at 0x84
+        put_u16(&mut pe, 0x84, 0x8664); // AMD64
+        put_u16(&mut pe, 0x86, 2); // NumberOfSections
+        put_u16(&mut pe, 0x94, 0xf0); // SizeOfOptionalHeader
+        // Optional header at 0x98
+        put_u16(&mut pe, 0x98, 0x020b); // PE32+
+        put_u64(&mut pe, 0x98 + 24, IMAGE_BASE);
+        // Section headers at 0x188
+        pe[0x188..0x18d].copy_from_slice(b".text");
+        put_u32(&mut pe, 0x188 + 8, 0x100); // virtual_size (leaves 0x100 slack before raw_size)
+        put_u32(&mut pe, 0x188 + 12, 0x1000);
+        put_u32(&mut pe, 0x188 + 16, 0x200); // raw_size
+        put_u32(&mut pe, 0x188 + 20, 0x200); // raw_ptr
+
+        pe[0x1b0..0x1b6].copy_from_slice(b".rdata");
+        put_u32(&mut pe, 0x1b0 + 8, 0x400);
+        put_u32(&mut pe, 0x1b0 + 12, 0x2000);
+        put_u32(&mut pe, 0x1b0 + 16, 0x400);
+        put_u32(&mut pe, 0x1b0 + 20, 0x400);
+
+        // .text (0x200..0x400):
+        // 0x00..0x20: net/http.ProxyFromEnvironment
+        // 0x20..0x60: google3/devtools/ai/sandbox/proxy.New
+        // 0x60..0x80: net/netip.ParseAddrPort
+        // 0x80..0xa0: google3/devtools/ai/sandbox/proxy.isBlockedIP
+        // 0xa0..0x100: google3/devtools/ai/sandbox/proxy.safeDialControl
+        // 0x100..0x200: .text trailing 0xcc slack
+        let fn_fo = 0x220;
+        pe[fn_fo..fn_fo + 4].copy_from_slice(&[0x48, 0x89, 0x40 | reg, 0x20]); // mov [reg+0x20], rax
+        pe[fn_fo + 16..fn_fo + 25].copy_from_slice(&[
+            0x48,
+            0x89,
+            0xc0 | (reg << 3),
+            0x31,
+            0xdb,
+            0x31,
+            0xc9,
+            0xc9,
+            0xc3,
+        ]);
+        pe[fn_fo + 40..fn_fo + 64].fill(0xcc);
+
+        if include_safe_dial {
+            let sd_fo = 0x2a0;
+            // call net/netip.ParseAddrPort (0x1060 from 0x10a0 -> rel = 0x1060 - 0x10a5 = -0x45)
+            pe[sd_fo] = 0xe8;
+            put_i32(&mut pe, sd_fo + 1, -0x45);
+            // call google3/devtools/ai/sandbox/proxy.isBlockedIP (0x1080 from 0x10b0 -> rel = 0x1080 - 0x10b5 = -0x35)
+            pe[sd_fo + 16] = 0xe8;
+            put_i32(&mut pe, sd_fo + 17, -0x35);
+            pe[sd_fo + 21..sd_fo + 23].copy_from_slice(&[0x84, 0xc0]); // test %al, %al
+            pe[0x300..0x400].fill(0xcc);
+        }
+
+        // .rdata (0x400..0x800):
+        // funcval at 0x400 -> VA of net/http.ProxyFromEnvironment (IMAGE_BASE + 0x1000)
+        put_u64(&mut pe, 0x400, IMAGE_BASE + 0x1000);
+
+        // gopclntab at 0x420
+        let pcln = 0x420;
+        pe[pcln..pcln + 8].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0x00, 0x00, 0x01, 0x08]);
+        let nfunc = if include_safe_dial { 5u64 } else { 2u64 };
+        put_u64(&mut pe, pcln + 8, nfunc);
+        put_u64(&mut pe, pcln + 24, 0); // textStart = 0 (use image_base + .text VA)
+        put_u64(&mut pe, pcln + 32, 0x48); // funcnameOffset -> 0x468
+        put_u64(&mut pe, pcln + 64, 0x140); // pclnOffset -> 0x560
+
+        let names: [&[u8]; 5] = [
+            b"net/http.ProxyFromEnvironment\0",
+            b"google3/devtools/ai/sandbox/proxy.New\0",
+            b"net/netip.ParseAddrPort\0",
+            b"google3/devtools/ai/sandbox/proxy.isBlockedIP\0",
+            b"google3/devtools/ai/sandbox/proxy.safeDialControl\0",
+        ];
+        let mut name_offs = [0i32; 5];
+        let mut cur = 0usize;
+        for idx in 0..nfunc as usize {
+            name_offs[idx] = cur as i32;
+            pe[0x468 + cur..0x468 + cur + names[idx].len()].copy_from_slice(names[idx]);
+            cur += names[idx].len();
+        }
+
+        // ftab at 0x560
+        let ftab = 0x560usize;
+        let entries: [(u32, u32); 6] = [
+            (0x00, 0x30),
+            (0x20, 0x38),
+            (0x60, 0x40),
+            (0x80, 0x48),
+            (0xa0, 0x50),
+            (0x100, 0),
+        ];
+        for idx in 0..nfunc as usize {
+            let (entry_off, func_rel) = entries[idx];
+            put_u32(&mut pe, ftab + idx * 8, entry_off);
+            put_u32(&mut pe, ftab + idx * 8 + 4, func_rel);
+            put_i32(&mut pe, ftab + func_rel as usize + 4, name_offs[idx]);
+        }
+        let end_entry = if include_safe_dial { 0x100 } else { 0x60 };
+        put_u32(&mut pe, ftab + (nfunc as usize) * 8, end_entry);
+
+        pe
+    }
+
+    #[test]
+    fn patches_and_reverts_synthetic_pe64_idempotently() {
+        for (reg, include_safe_dial) in [(6u8, false), (6u8, true), (7u8, true)] {
+            let original = synthetic_pe64(reg, include_safe_dial);
+            let mut data = original.clone();
+
+            assert!(patch_plugin_proxy_bytes(&mut data), "reg={reg} dial={include_safe_dial}");
+            assert_ne!(data, original);
+            // Second call must be an idempotent no-op.
+            assert!(!patch_plugin_proxy_bytes(&mut data), "reg={reg} dial={include_safe_dial}");
+
+            assert!(unpatch_plugin_proxy_bytes(&mut data), "reg={reg} dial={include_safe_dial}");
+            assert_eq!(data, original, "reg={reg} dial={include_safe_dial}");
+            assert!(!unpatch_plugin_proxy_bytes(&mut data), "reg={reg} dial={include_safe_dial}");
+        }
+    }
+
+    #[test]
+    fn skips_non_pe_and_already_wired_binaries() {
+        let mut garbage = b"not a PE executable".to_vec();
+        assert!(!patch_plugin_proxy_bytes(&mut garbage));
+        assert_eq!(garbage, b"not a PE executable");
+
+        let mut already = synthetic_pe64(6, false);
+        // Simulate upstream already emitting `lea rax, [rip + disp]` targeting funcval (0x140002000)
+        // from 0x140001028 (end = 0x14000102f, disp = 0xfd1).
+        already[0x228..0x22f].copy_from_slice(&[0x48, 0x8d, 0x05, 0xd1, 0x0f, 0x00, 0x00]);
+        let snapshot = already.clone();
+        assert!(!patch_plugin_proxy_bytes(&mut already));
+        assert_eq!(already, snapshot);
+    }
+
+    #[test]
+    fn safe_dial_stub_ports_match_proxy_port_slots() {
+        assert_eq!(crate::proxy::DEFAULT_PORT, 53129);
+        assert_eq!(crate::proxy::DEFAULT_PAID_PORT, 53130);
+        for k in 0..6u16 {
+            let free = 43129 + k * 1000;
+            let paid = 43130 + k * 1000;
+            assert!(crate::proxy::is_paid_port(paid));
+            assert!(!crate::proxy::is_paid_port(free));
+        }
+    }
+
+    #[test]
+    #[ignore = "reads installed 200 MB Antigravity binaries"]
+    fn live_scratch_roundtrip() {
+        let local = std::env::var("LOCALAPPDATA").expect("LOCALAPPDATA");
+        let ls = Path::new(&local)
+            .join("Programs")
+            .join("Antigravity")
+            .join("resources")
+            .join("bin")
+            .join("language_server.exe");
+        let mut targets = vec![ls];
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let agy = Path::new(&profile).join(r".gemini\bin\agy.exe");
+            if agy.is_file() {
+                targets.push(agy);
+            }
+        }
+        for src in targets {
+            let original = fs::read(&src).expect("read installed binary");
+            let mut data = original.clone();
+            assert!(
+                patch_plugin_proxy_bytes(&mut data),
+                "expected patch_plugin_proxy_bytes to patch {}",
+                src.display()
+            );
+            assert!(
+                !patch_plugin_proxy_bytes(&mut data),
+                "expected second patch to be idempotent for {}",
+                src.display()
+            );
+            // Optional: keep a patched copy of the language server for a manual
+            // `plugin-cli` run against the live PAID proxy.
+            if let Some(out) = std::env::var_os("AIU_PLUGIN_PATCH_OUT") {
+                if src.file_name().is_some_and(|n| n == "language_server.exe") {
+                    fs::write(&out, &data).expect("write patched copy");
+                }
+            }
+            assert!(
+                unpatch_plugin_proxy_bytes(&mut data),
+                "expected unpatch_plugin_proxy_bytes to revert {}",
+                src.display()
+            );
+            assert_eq!(data, original, "unpatch must be byte-exact for {}", src.display());
+        }
+    }
 }

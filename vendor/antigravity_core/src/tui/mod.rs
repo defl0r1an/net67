@@ -30,7 +30,6 @@ use ratatui::widgets::{
 };
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::auth;
 use crate::gate;
 use crate::gui::status::{self, Action, Facts, Tone};
 use crate::ops::{self, Cap, Cmd, Event, Level, State, Status, Worker};
@@ -50,7 +49,16 @@ pub fn requested() -> bool {
 }
 
 /// Linux: a terminal and nothing to draw a window into — a server over SSH.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn only_terminal() -> bool {
+    use std::io::IsTerminal;
+    // No DISPLAY on a Mac: the window server is always there, unless this is
+    // a shell reached over SSH.
+    (std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some())
+        && std::io::stdin().is_terminal()
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn only_terminal() -> bool {
     use std::io::IsTerminal;
     std::env::var_os("DISPLAY").is_none()
@@ -71,7 +79,7 @@ pub fn run(note: Option<String>) -> Result<(), String> {
         let _ = std::panic::take_hook();
         std::panic::set_hook(Box::new(|info| {
             crate::utils::message_box(
-                "Antigravity Unlocker",
+                crate::APP_NAME,
                 &format!("Программа аварийно завершилась.\n\n{info}"),
             );
         }));
@@ -102,16 +110,12 @@ pub fn run(note: Option<String>) -> Result<(), String> {
 // State
 // ---------------------------------------------------------------------------
 
-#[derive(PartialEq)]
-enum Screen {
-    License,
-    Main,
-}
-
 /// A line being typed into, drawn as a box over the list.
 enum Input {
     Path { text: String, error: Option<String> },
     OwnProxy { text: String },
+    CustomDns { text: String },
+    GroupKey { text: String },
 }
 
 /// One selectable line of the main list.
@@ -127,6 +131,7 @@ enum Row {
     Advanced,
     Provider(usize),
     OwnProxyText,
+    CustomDnsText,
     GroupProxyText,
     GroupProxyOpenRoom,
     GroupProxyCopy,
@@ -135,13 +140,8 @@ enum Row {
 }
 
 struct App {
-    screen: Screen,
-    key: String,
-    key_error: bool,
-    key_next_attempt: Option<Instant>,
-
     update: Option<ReleaseInfo>,
-    update_rx: Receiver<ReleaseInfo>,
+    update_rx: Receiver<Option<ReleaseInfo>>,
 
     worker: Worker,
     events: Receiver<Event>,
@@ -194,17 +194,9 @@ impl App {
                 ));
             }
         }
-        let screen = first_screen(&crate::settings::Settings::load());
-        if screen == Screen::Main {
-            worker.send(Cmd::Unlocked);
-        }
         let mut list = ListState::default();
         list.select(Some(0));
         Self {
-            screen,
-            key: String::new(),
-            key_error: false,
-            key_next_attempt: None,
             update: None,
             update_rx,
             worker,
@@ -257,7 +249,7 @@ impl App {
     fn drain(&mut self) -> bool {
         let mut any = false;
         while let Ok(rel) = self.update_rx.try_recv() {
-            self.update = Some(rel);
+            self.update = rel;
             any = true;
         }
         while let Ok(signal) = self.gate_rx.try_recv() {
@@ -268,6 +260,7 @@ impl App {
                 }
                 // The worker owns that measurement (I59), as in the window.
                 gate::Signal::MeasureVpn => self.worker.send(Cmd::RemeasureVpn),
+                gate::Signal::ProxyLog(_) => {}
             }
             any = true;
         }
@@ -281,6 +274,13 @@ impl App {
                 }
                 Event::Status(s) => self.status = Some(*s),
                 Event::Busy(what) => self.busy = what,
+                Event::ProxySaved(_, _) => {}
+                Event::PaidRestartNeeded(list) => {
+                    if let Some(status) = &mut self.status {
+                        status.paid_restart_needed = list;
+                    }
+                }
+                Event::Deactivated => self.busy = None,
             }
             any = true;
         }
@@ -307,9 +307,7 @@ impl App {
             self.quit = true;
             return;
         }
-        if self.screen == Screen::License {
-            self.on_license_key(k, ctrl);
-        } else if self.input.is_some() {
+        if self.input.is_some() {
             self.on_input_key(k, ctrl);
         } else {
             self.on_main_key(k);
@@ -318,62 +316,24 @@ impl App {
 
     fn on_paste(&mut self, text: &str) {
         let text = text.trim();
-        if self.screen == Screen::License {
-            self.key = text.to_string();
-            self.key_error = false;
-        } else if let Some(Input::Path { text: t, .. } | Input::OwnProxy { text: t }) =
-            &mut self.input
+        if let Some(
+            Input::Path { text: t, .. }
+            | Input::OwnProxy { text: t }
+            | Input::CustomDns { text: t }
+            | Input::GroupKey { text: t },
+        ) = &mut self.input
         {
             t.push_str(text);
-        }
-    }
-
-    fn on_license_key(&mut self, k: KeyEvent, ctrl: bool) {
-        match k.code {
-            KeyCode::Esc => self.quit = true,
-            KeyCode::Enter => self.try_key(),
-            KeyCode::Backspace => {
-                self.key.pop();
-                self.key_error = false;
-            }
-            KeyCode::Char('u') if ctrl => self.key.clear(),
-            KeyCode::Char(c) if !ctrl && self.key.chars().count() < 64 => {
-                self.key.push(c);
-                self.key_error = false;
-            }
-            _ => {}
-        }
-    }
-
-    fn try_key(&mut self) {
-        let normalized = self
-            .key
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .count();
-        if normalized != 24 {
-            self.key_error = true;
-            return;
-        }
-        let now = Instant::now();
-        if self.key_next_attempt.is_some_and(|t| t > now) {
-            return;
-        }
-        if auth::verify_key(self.key.trim()) {
-            self.worker.send(Cmd::RememberLicense(self.key.trim().to_string()));
-            self.screen = Screen::Main;
-            self.worker.send(Cmd::Unlocked);
-        } else {
-            self.key_error = true;
-            // The same brake the window has on a flood of guesses.
-            self.key_next_attempt = Some(now + Duration::from_millis(500));
         }
     }
 
     fn on_input_key(&mut self, k: KeyEvent, ctrl: bool) {
         let Some(input) = &mut self.input else { return };
         let text = match input {
-            Input::Path { text, .. } | Input::OwnProxy { text } => text,
+            Input::Path { text, .. }
+            | Input::OwnProxy { text }
+            | Input::CustomDns { text }
+            | Input::GroupKey { text } => text,
         };
         match k.code {
             KeyCode::Esc => self.input = None,
@@ -405,7 +365,19 @@ impl App {
                 }
             }
             Some(Input::OwnProxy { text }) => {
-                self.worker.send(Cmd::SetOwnProxy(text.trim().to_string()))
+                self.worker.send(Cmd::SetOwnProxy {
+                    text: text.trim().to_string(),
+                    enable: true,
+                })
+            }
+            Some(Input::CustomDns { text }) => {
+                self.worker.send(Cmd::SetCustomDns(text.trim().to_string()))
+            }
+            Some(Input::GroupKey { text }) => {
+                let key = text.trim().to_string();
+                if !key.is_empty() {
+                    self.worker.send(Cmd::SetGroupKey { text: key, enable: true });
+                }
             }
             None => {}
         }
@@ -473,7 +445,8 @@ impl App {
             KeyCode::Char('a') => self.act_if_offered(Action::EnableAll),
             KeyCode::Char('r') => self.act_if_offered(Action::Repair),
             KeyCode::Char('v') => self.act_if_offered(Action::Verify),
-            KeyCode::Char('o') => self.save_report(),
+            KeyCode::Char('g') => self.act_if_offered(Action::GoogleOne),
+            KeyCode::Char('o') if crate::gui::report::ENABLED => self.save_report(),
             KeyCode::Char('x') | KeyCode::Delete => {
                 if let Some(Row::Install(i)) = row {
                     self.forget_install(i);
@@ -512,10 +485,20 @@ impl App {
                     self.toast(format!("Не включается: {why}"));
                     return;
                 }
-                if cap == Cap::OwnProxy && !state.is_on() && self.own_proxy_text().is_empty() {
+                if cap == Cap::OwnProxy
+                    && !state.is_on()
+                    && !self.status.as_ref().is_some_and(|s| s.own_proxy_configured)
+                {
                     self.input = Some(Input::OwnProxy {
                         text: String::new(),
                     });
+                    return;
+                }
+                if cap == Cap::GroupProxy
+                    && !state.is_on()
+                    && !self.status.as_ref().is_some_and(|s| s.group_proxy_configured)
+                {
+                    self.input = Some(Input::GroupKey { text: String::new() });
                     return;
                 }
                 self.worker.send(Cmd::Set(cap, !state.is_on()));
@@ -525,7 +508,8 @@ impl App {
                     return;
                 }
                 let on = !self.status.as_ref().is_some_and(|s| s.bypass_on());
-                for cap in ops::bypass_order(on) {
+                let group_configured = self.status.as_ref().is_some_and(|s| s.group_proxy_configured);
+                for cap in ops::bypass_order(on, group_configured) {
                     self.worker.send(Cmd::Set(cap, on));
                 }
             }
@@ -539,6 +523,10 @@ impl App {
                     return;
                 }
                 if let Some(p) = self.status.as_ref().and_then(|s| s.providers.get(i)) {
+                    if !p.available {
+                        self.toast("Свой DNS не задан — добавьте сервер в поле ниже.");
+                        return;
+                    }
                     self.worker
                         .send(Cmd::SetProvider(p.name.clone(), !p.enabled));
                 }
@@ -549,20 +537,37 @@ impl App {
             }
             Row::GroupProxyCopy => {
                 let cmd = format!("/ag+{}", crate::hwid::pc_code());
-                crate::utils::set_clipboard_text(&cmd);
-                self.toast(format!("Скопировано: {} — отправьте это сообщение в комнате", cmd));
+                let message = if crate::utils::set_clipboard_text(&cmd) {
+                    "Команда скопирована — вставьте её в Telegram."
+                } else if copy_to_terminal(&cmd).is_ok() {
+                    "Если вставка не сработает, выделите команду в списке."
+                } else {
+                    "Не удалось скопировать — выделите команду в списке."
+                };
+                self.toast(message);
             }
             Row::GroupProxyPaste => {
-                if let Some(text) = crate::utils::clipboard_text() {
-                    self.worker.send(Cmd::SetGroupKey(text));
-                } else {
-                    self.toast("Буфер обмена пуст");
+                // Over SSH (or with no display) there is no clipboard to read:
+                // the key is then typed or pasted into a field, which the
+                // terminal delivers as a bracketed paste.
+                match crate::utils::clipboard_text().filter(|t| !t.trim().is_empty()) {
+                    Some(text) => self.worker.send(Cmd::SetGroupKey { text, enable: true }),
+                    None => {
+                        self.input = Some(Input::GroupKey {
+                            text: String::new(),
+                        })
+                    }
                 }
             }
             Row::GroupProxyText => {}
             Row::OwnProxyText => {
                 self.input = Some(Input::OwnProxy {
-                    text: self.own_proxy_text(),
+                    text: crate::settings::Settings::load().own_proxy,
+                })
+            }
+            Row::CustomDnsText => {
+                self.input = Some(Input::CustomDns {
+                    text: self.custom_dns_text(),
                 })
             }
             Row::Report => self.save_report(),
@@ -598,9 +603,15 @@ impl App {
             Action::Verify => {
                 if let Some((_, url)) = self.facts().and_then(|f| f.verify) {
                     crate::utils::open_url_as_user(&url);
-                    self.toast(format!("Если браузер не открылся, откройте ссылку вручную: {url}"));
+                    self.toast(format!(
+                        "Если браузер не открылся, откройте ссылку вручную: {url}"
+                    ));
                 }
             }
+            Action::GoogleOne => {
+                crate::utils::open_url_as_user(status::GOOGLE_ONE_URL);
+            }
+            Action::FixPaidRestart => self.worker.send(Cmd::FixPaidRestart),
         }
     }
 
@@ -641,6 +652,13 @@ impl App {
         }
         self.selected = Row::Provider(j);
         self.worker.send(Cmd::ReorderProviders(order));
+    }
+
+    fn custom_dns_text(&self) -> String {
+        self.status
+            .as_ref()
+            .map(|s| s.custom_dns_text.clone())
+            .unwrap_or_default()
     }
 
     fn own_proxy_text(&self) -> String {
@@ -706,18 +724,19 @@ impl App {
             if providers > 0 {
                 rows.push(Row::Cap(Cap::DnsRotation));
             }
+            rows.push(Row::CustomDnsText);
             rows.push(Row::Cap(Cap::LocalProxy));
-            rows.push(Row::Cap(Cap::BuiltinExits));
             rows.push(Row::Cap(Cap::GroupProxy));
             rows.push(Row::GroupProxyText);
             rows.push(Row::GroupProxyOpenRoom);
             rows.push(Row::GroupProxyCopy);
             rows.push(Row::GroupProxyPaste);
-            rows.push(Row::Cap(Cap::VerifyTls));
             rows.push(Row::Cap(Cap::OwnProxy));
             rows.push(Row::OwnProxyText);
         }
-        rows.push(Row::Report);
+        if crate::gui::report::ENABLED {
+            rows.push(Row::Report);
+        }
         rows
     }
 
@@ -745,10 +764,11 @@ impl App {
             }
             Row::Advanced => "Детали обхода: DNS-серверы, прокси, выходы.".into(),
             Row::Provider(_) => "Пробел — включить или выключить сервер, +/- — выше или ниже в списке.".into(),
-            Row::GroupProxyText => "Код этого ПК и состояние ключа.".into(),
+            Row::GroupProxyText => "Команда для Telegram и состояние ключа.".into(),
             Row::GroupProxyOpenRoom => "Открыть Telegram-комнату для получения ключа.".into(),
             Row::GroupProxyCopy => "Скопировать команду для получения ключа.".into(),
-            Row::GroupProxyPaste => "Вставить полученный ключ из буфера обмена.".into(),
+            Row::GroupProxyPaste => "Вставить полученный ключ (из буфера обмена или в поле ввода).".into(),
+            Row::CustomDnsText => "Enter — задать свой DNS: IPv4, https://… (DoH) или tls://… (DoT) через пробел.".into(),
             Row::OwnProxyText => {
                 "Enter — изменить адрес: логин:пароль@адрес:порт (или адрес:порт без пароля).".into()
             }
@@ -839,17 +859,43 @@ impl App {
                 let pc = crate::hwid::pc_code();
                 let key_text = if crate::settings::group_key().is_empty() {
                     "ключа нет"
+                } else if crate::group::key_rejected() {
+                    "код перестал работать - получите новый в группе"
                 } else {
-                    "ключ принят"
+                    "ключ есть"
                 };
                 ListItem::new(Line::from(vec![
-                    Span::raw("      Код ПК: "),
-                    Span::styled(format!("{} - {}", pc, key_text), Style::new().fg(Color::Gray)),
+                    Span::raw("      Команда: "),
+                    Span::styled(
+                        format!("/ag+{pc} - {key_text}"),
+                        Style::new().fg(Color::Gray),
+                    ),
                 ]))
             }
-            Row::GroupProxyOpenRoom => ListItem::new(Line::from(vec![Span::styled("      > Открыть комнату группы", Style::new().fg(Color::Cyan))])),
-            Row::GroupProxyCopy => ListItem::new(Line::from(vec![Span::styled("      > Скопировать команду", Style::new().fg(Color::Cyan))])),
-            Row::GroupProxyPaste => ListItem::new(Line::from(vec![Span::styled("      > Вставить ключ из буфера", Style::new().fg(Color::Cyan))])),
+            Row::GroupProxyOpenRoom => ListItem::new(Line::from(vec![Span::styled(
+                "      > Открыть комнату группы",
+                Style::new().fg(Color::Cyan),
+            )])),
+            Row::GroupProxyCopy => ListItem::new(Line::from(vec![Span::styled(
+                "      > Скопировать команду",
+                Style::new().fg(Color::Cyan),
+            )])),
+            Row::GroupProxyPaste => ListItem::new(Line::from(vec![Span::styled(
+                "      > Вставить ключ из буфера",
+                Style::new().fg(Color::Cyan),
+            )])),
+            Row::CustomDnsText => {
+                let text = self.custom_dns_text();
+                let shown = if text.is_empty() {
+                    "не задан".to_string()
+                } else {
+                    text
+                };
+                ListItem::new(Line::from(vec![
+                    Span::raw("      Свой DNS: "),
+                    Span::styled(shown, Style::new().fg(Color::Gray)),
+                ]))
+            }
             Row::OwnProxyText => {
                 let text = self.own_proxy_text();
                 let shown = if text.is_empty() {
@@ -886,15 +932,12 @@ impl App {
             );
             return;
         }
-        match self.screen {
-            Screen::License => self.draw_license(f, area),
-            Screen::Main => self.draw_main(f, area),
-        }
+        self.draw_main(f, area);
     }
 
     fn title_line(&self) -> Line<'static> {
         let mut spans = vec![Span::styled(
-            format!(" Antigravity Unlocker 2 v{} ", update::current_version()),
+            format!(" {} v{} ", crate::APP_NAME, update::current_version()),
             Style::new().add_modifier(Modifier::BOLD),
         )];
         if let Some(rel) = &self.update {
@@ -910,68 +953,6 @@ impl App {
         Line::from(spans)
     }
 
-    fn draw_license(&mut self, f: &mut Frame, area: Rect) {
-        let block = Block::new()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .title(self.title_line());
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-
-        let shown = if self.key.is_empty() {
-            Span::styled(
-                "XXXXXXXXXXXX-XXXXXXXXXXXX",
-                Style::new().fg(Color::DarkGray),
-            )
-        } else {
-            Span::raw(self.key.clone())
-        };
-        let mut lines = vec![
-            Line::raw(""),
-            Line::styled(
-                "Лицензионный ключ",
-                Style::new().add_modifier(Modifier::BOLD),
-            ),
-            Line::raw(""),
-            Line::from(vec![
-                Span::raw("  › "),
-                shown,
-                Span::styled("▏", Style::new().fg(Color::Cyan)),
-            ]),
-            Line::raw(""),
-        ];
-        if self.key_error {
-            let normalized = self
-                .key
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .count();
-            let why = if normalized != 24 {
-                "В ключе 24 буквы и цифры (дефис не считается)."
-            } else {
-                "Ключ не подходит к этой версии анлокера."
-            };
-            lines.push(Line::styled(why, Style::new().fg(Color::Red)));
-            lines.push(Line::raw(""));
-        }
-        lines.push(Line::styled(
-            format!(
-                "Ключ можно взять в группе: {}",
-                crate::gui::TELEGRAM_KEYS_URL
-            ),
-            Style::new().fg(Color::Gray),
-        ));
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(
-            "Enter — продолжить · Ctrl+U — стереть · Esc — выход",
-            Style::new().fg(Color::DarkGray),
-        ));
-        f.render_widget(
-            Paragraph::new(lines).wrap(Wrap { trim: false }),
-            inner.inner(ratatui::layout::Margin::new(2, 1)),
-        );
-    }
-
     fn draw_main(&mut self, f: &mut Frame, area: Rect) {
         let facts = self.facts();
         let headline = facts.as_ref().map(status::headline);
@@ -983,10 +964,17 @@ impl App {
             None => 3,
         }
         .min(area.height / 3);
+        let vpn_h = if facts.as_ref().is_some_and(|f| f.relay_uses_vpn) {
+            wrapped_height(status::VPN_TRAFFIC_NOTICE, area.width)
+        } else {
+            0
+        };
         let log_h = if area.height >= 32 { 9 } else { 6 };
-        let [top, card, list, hint, journal, keys] = Layout::vertical([
+        let log_h = log_h.min(area.height.saturating_sub(8 + card_h + vpn_h));
+        let [top, card, vpn, list, hint, journal, keys] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(card_h),
+            Constraint::Length(vpn_h),
             Constraint::Min(4),
             Constraint::Length(2),
             Constraint::Length(log_h),
@@ -996,6 +984,14 @@ impl App {
 
         f.render_widget(Paragraph::new(self.title_line()), top);
         self.draw_card(f, card, headline.as_ref());
+        if vpn_h != 0 {
+            f.render_widget(
+                Paragraph::new(status::VPN_TRAFFIC_NOTICE)
+                    .style(Style::new().fg(Color::Yellow))
+                    .wrap(Wrap { trim: true }),
+                vpn,
+            );
+        }
 
         let rows = self.rows();
         let (at, _) = self.cursor(&rows);
@@ -1109,9 +1105,15 @@ impl App {
             Some(Action::EnableAll) => " · a — включить всё",
             Some(Action::Repair) => " · r — починить",
             Some(Action::Verify) => " · v — пройти верификацию",
+            Some(Action::GoogleOne) => " · g — открыть one.google.com",
             _ => "",
         };
-        let keys = format!("↑↓ выбор · Пробел/Enter — вкл/выкл{offered} · o — отчёт · q — выход");
+        let report = if crate::gui::report::ENABLED {
+            " · o — отчёт"
+        } else {
+            ""
+        };
+        let keys = format!("↑↓ выбор · Пробел/Enter — вкл/выкл{offered}{report} · q — выход");
         f.render_widget(
             Paragraph::new(keys).style(Style::new().fg(Color::DarkGray)),
             area,
@@ -1126,11 +1128,23 @@ impl App {
                 text,
                 error.as_deref(),
             ),
+            Some(Input::CustomDns { text }) => (
+                " Свой DNS ",
+                "IPv4-адреса DNS-серверов через пробел. Сервер участвует в пуле наравне с остальными, ответ сверяется с эталонным. Пустая строка — убрать.",
+                text,
+                None,
+            ),
             Some(Input::OwnProxy { text }) => (
                 " Свой HTTP-прокси ",
                 "Формат: логин:пароль@адрес:порт — или просто адрес:порт, если пароля нет. \
                  Например ivan:secret@203.0.113.9:3128. Только HTTP-прокси. \
                  Пустая строка — убрать прокси.",
+                text,
+                None,
+            ),
+            Some(Input::GroupKey { text }) => (
+                " Ключ группового прокси ",
+                "Буфер обмена недоступен или пуст. Вставьте ключ сюда (Ctrl+Shift+V или правая кнопка мыши в терминале) или наберите его.",
                 text,
                 None,
             ),
@@ -1145,12 +1159,19 @@ impl App {
             width: w,
             height: h,
         };
+        let shown = match &self.input {
+            Some(Input::OwnProxy { .. }) => match text.rsplit_once('@') {
+                Some((_, address)) => format!("••••@{address}"),
+                None => text.clone(),
+            },
+            _ => text.clone(),
+        };
         let mut lines = vec![
             Line::styled(hint, Style::new().fg(Color::Gray)),
             Line::raw(""),
             Line::from(vec![
                 Span::raw("› "),
-                Span::raw(text.clone()),
+                Span::raw(shown),
                 Span::styled("▏", Style::new().fg(Color::Cyan)),
             ]),
         ];
@@ -1233,20 +1254,6 @@ fn wrapped_height(text: &str, width: u16) -> u16 {
         .min(usize::from(u16::MAX)) as u16
 }
 
-/// The licence screen, always — except in a *debug* build started with
-/// `AG_UNLOCKER_DEV_SKIP_KEY`, as in the window.
-fn first_screen(settings: &crate::settings::Settings) -> Screen {
-    #[cfg(debug_assertions)]
-    if std::env::var_os("AG_UNLOCKER_DEV_SKIP_KEY").is_some() {
-        return Screen::Main;
-    }
-    // A key accepted before and still good for this version: no screen.
-    if auth::verify_key(&settings.license_key) {
-        return Screen::Main;
-    }
-    Screen::License
-}
-
 enum Copied {
     Clipboard,
     Terminal,
@@ -1260,10 +1267,14 @@ fn copy_out(text: &str) -> Copied {
     if crate::utils::set_clipboard_text(text) {
         return Copied::Clipboard;
     }
-    let mut out = std::io::stdout();
-    let _ = write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()));
-    let _ = out.flush();
+    let _ = copy_to_terminal(text);
     Copied::Terminal
+}
+
+fn copy_to_terminal(text: &str) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()))?;
+    out.flush()
 }
 
 fn base64(data: &[u8]) -> String {
@@ -1375,7 +1386,7 @@ mod console {
                     SetStdHandle(which, h);
                 }
             }
-            let title = wide("Antigravity Unlocker");
+            let title = wide(crate::APP_NAME);
             SetConsoleTitleW(title.as_ptr());
         }
         Ok(())
