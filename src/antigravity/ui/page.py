@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import QTimer, Qt, QRect
-from PyQt6.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QApplication, QFileDialog, QBoxLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel, CaptionLabel, CheckBox, ComboBox, FluentIcon, InfoBar, LineEdit,
     PasswordLineEdit, PrimaryPushButton, PushButton, SegmentedWidget, StrongBodyLabel, TransparentPushButton,
@@ -188,9 +188,10 @@ class AntigravityPage(BasePage):
     def _build_ui(self):
         self.refresh_button = self._button("Проверить", self._refresh)
         self.refresh_button.setIcon(FluentIcon.SYNC)
+        set_tooltip(self.refresh_button, "Прочитать состояние приложений, службы и hosts")
         self.state_card = SettingsCard(parent=self.content)
         state_layout = self.state_card.main_layout
-        state_layout.setSpacing(6)
+        state_layout.setSpacing(10)
         state_row = QHBoxLayout()
         state_row.setSpacing(14)
         self.state_icon = QLabel(self.state_card)
@@ -200,24 +201,28 @@ class AntigravityPage(BasePage):
         state_text.setSpacing(4)
         self.state_title = StrongBodyLabel("Проверка ещё не запускалась", self.state_card)
         self.state_title.setWordWrap(True)
-        self.state_detail = CaptionLabel("Состояние функций ещё не прочитано. «Проверить» покажет, что уже включено, и не изменит настройки.", self.state_card)
+        self.state_detail = CaptionLabel("Проверьте состояние приложений, службы и hosts.", self.state_card)
         self.state_detail.setWordWrap(True)
         state_text.addWidget(self.state_title)
         state_text.addWidget(self.state_detail)
         state_row.addLayout(state_text, 1)
-        state_layout.addLayout(state_row)
+        self.summary_layout = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+        self.summary_layout.setSpacing(12)
+        self.summary_layout.addLayout(state_row, 1)
+        state_layout.addLayout(self.summary_layout)
         buttons = QHBoxLayout()
+        buttons.setSpacing(8)
         self.enable_button = self._button("Включить всё", self._toggle_all, primary=True)
         self.enable_button.setIcon(FluentIcon.POWER_BUTTON)
         self.enable_button.setMinimumWidth(self.enable_button.fontMetrics().horizontalAdvance("Выключить всё") + 48)
         self.repair_button = self._button("Восстановить службу", lambda: self._send("repair"))
         self.repair_button.setIcon(FluentIcon.SYNC)
         self.repair_button.hide()
-        for button in (self.enable_button, self.refresh_button, self.repair_button):
+        for button in (self.refresh_button, self.enable_button):
             buttons.addWidget(button)
-        buttons.addStretch()
-        state_layout.addLayout(buttons)
-        self.enable_scope = CaptionLabel("Вход · работа моделей · автопатч · Gemini, Claude и ChatGPT в hosts. Antigravity может закрыться для изменения клиента.", self.state_card)
+        self.summary_layout.addLayout(buttons)
+        self.summary_layout.setAlignment(buttons, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.enable_scope = CaptionLabel("«Включить всё» применит все основные функции и профили ИИ в hosts. Antigravity может закрыться.", self.state_card)
         self.enable_scope.setWordWrap(True)
         state_layout.addWidget(self.enable_scope)
         self.activity = BodyLabel("", self.state_card)
@@ -230,7 +235,12 @@ class AntigravityPage(BasePage):
         state_layout.addWidget(self.check_note)
         self.verify_button = self._button("Пройти верификацию Google", self._verify)
         self.verify_button.hide()
-        state_layout.addWidget(self.verify_button, 0, Qt.AlignmentFlag.AlignLeft)
+        recovery_actions = QHBoxLayout()
+        recovery_actions.setSpacing(8)
+        recovery_actions.addWidget(self.verify_button)
+        recovery_actions.addWidget(self.repair_button)
+        recovery_actions.addStretch()
+        state_layout.addLayout(recovery_actions)
         self.add_widget(self.state_card)
 
         section_row = QWidget(self.content)
@@ -248,11 +258,11 @@ class AntigravityPage(BasePage):
         self.cap_rows = {}
         self._add_cap_rows(main_layout, CAPS[:3], "Основные функции", self.main_card)
 
+        self.overview_layout = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+        self.overview_layout.setSpacing(12)
         models = SettingsCard(parent=self.main_card)
-        models.main_layout.addWidget(StrongBodyLabel("ИИ в hosts", models))
-        hint = CaptionLabel("Для работы без VPN проверьте профили всех трёх сервисов. «Включить всё» добавит выключенные, сохранив ваш выбор.", models)
-        hint.setWordWrap(True)
-        models.main_layout.addWidget(hint)
+        models.main_layout.setSpacing(8)
+        models.main_layout.addWidget(StrongBodyLabel("Профили ИИ в hosts", models))
         self.model_hosts_labels = {}
         for name in MODEL_HOSTS_SERVICES:
             model_row = QHBoxLayout()
@@ -268,10 +278,12 @@ class AntigravityPage(BasePage):
                                       description="Открыть редактор и выделить все три сервиса: Gemini и Antigravity, Claude и ChatGPT.")
             self._controls.remove(self.model_hosts_button)
             models.main_layout.addWidget(self.model_hosts_button, 0, Qt.AlignmentFlag.AlignLeft)
-        main_layout.addWidget(models)
+        models.main_layout.addStretch()
+        self.overview_layout.addWidget(models, 1)
 
         installations = SettingsCard(parent=self.main_card)
         installations_layout = installations.main_layout
+        installations_layout.setSpacing(8)
         install_header = QHBoxLayout()
         install_header.addWidget(StrongBodyLabel("Установленные приложения", installations), 1)
         choose = self._button("Указать папку", self._choose_install, parent=installations)
@@ -300,20 +312,24 @@ class AntigravityPage(BasePage):
             row.addWidget(forget)
             self.install_labels[name] = (label, forget)
             installations_layout.addLayout(row)
-        main_layout.addWidget(installations)
+        self.overview_layout.addWidget(installations, 1)
+        main_layout.addLayout(self.overview_layout)
         self.add_widget(self.main_card)
 
         self.advanced_card = _SectionPanel(self.content)
         advanced_layout = QVBoxLayout(self.advanced_card)
         advanced_layout.setContentsMargins(0, 0, 0, 0)
         advanced_layout.setSpacing(14)
-        self._add_cap_rows(advanced_layout, CAPS[3:8], "Компоненты сетевого обхода", self.advanced_card)
-        self._add_cap_rows(advanced_layout, CAPS[8:], "DNS и сертификат", self.advanced_card)
+        self.network_label = CaptionLabel("Состояние сети ещё не проверено", self.advanced_card)
+        self.network_label.setWordWrap(True)
+        advanced_layout.addWidget(self.network_label)
+        self._add_cap_rows(advanced_layout, CAPS[3:6], "Подключение", self.advanced_card)
         self.add_widget(self.advanced_card)
         self.advanced_card.hide()
+        self._add_cap_rows(advanced_layout, CAPS[6:8], "Свои маршруты", self.advanced_card)
         routes = SettingsCard(parent=self.advanced_card)
         routes_layout = routes.main_layout
-        routes_layout.addWidget(StrongBodyLabel("Свои маршруты", routes))
+        routes_layout.addWidget(StrongBodyLabel("Адрес и код доступа", routes))
         routes_layout.addWidget(CaptionLabel("HTTP-прокси", routes))
         self.own_proxy = LineEdit(routes)
         self.own_proxy.setPlaceholderText("http://адрес:порт или http://логин:пароль@адрес:порт")
@@ -334,10 +350,8 @@ class AntigravityPage(BasePage):
         self.route_request_button = self._button("Скопировать запрос", self._copy_route_request)
         set_tooltip(self.route_request_button, "Скопировать запрос для подключения дополнительного маршрута")
         routes_layout.addWidget(self.route_request_button, 0, Qt.AlignmentFlag.AlignLeft)
-        self.network_label = CaptionLabel("Состояние сети ещё не проверено", routes)
-        self.network_label.setWordWrap(True)
-        routes_layout.addWidget(self.network_label)
         advanced_layout.addWidget(routes)
+        self._add_cap_rows(advanced_layout, CAPS[8:], "DNS и сертификат", self.advanced_card)
         dns = SettingsCard(parent=self.advanced_card)
         dns_layout = dns.main_layout
         self.providers_host = QWidget(dns)
@@ -360,6 +374,7 @@ class AntigravityPage(BasePage):
         log_layout.addWidget(StrongBodyLabel("Журнал Antigravity", self.log_card))
         self.journal = ScrollBlockingPlainTextEdit(self.log_card)
         self.journal.setReadOnly(True)
+        self.journal.setPlaceholderText("Здесь появятся результаты проверки и действий Antigravity.")
         self.journal.setMaximumBlockCount(500)
         self.journal.setFixedHeight(220)
         log_layout.addWidget(self.journal)
@@ -401,6 +416,16 @@ class AntigravityPage(BasePage):
 
     def _settle_section_layout(self):
         if self.isVisible():
+            width = self.viewport().width()
+            self.summary_layout.setDirection(
+                QBoxLayout.Direction.LeftToRight if width >= 820 else QBoxLayout.Direction.TopToBottom
+            )
+            side_by_side = width >= 1000
+            self.overview_layout.setDirection(
+                QBoxLayout.Direction.LeftToRight if side_by_side else QBoxLayout.Direction.TopToBottom
+            )
+            for index in range(self.overview_layout.count()):
+                self.overview_layout.setStretch(index, int(side_by_side))
             self._sync_content_width_to_viewport()
             self.content.layout().activate()
 
@@ -662,8 +687,8 @@ PrimaryPushButton[antigravityStop="true"]:disabled {{color: {tokens.fg_muted}; b
             "Выключить функции и выбрать, сохранить ли адреса в hosts" if stop else
             "Укажите папку установленного Antigravity" if self._install_missing() else "Включить вход, модели и автопатч",
         )
-        self.enable_scope.setText("Все функции включены. При выключении выберите, оставить ли адреса нейросетей в hosts." if stop else
-                                 "Вход · работа моделей · автопатч · Gemini, Claude и ChatGPT в hosts. Antigravity может закрыться для изменения клиента.")
+        self.enable_scope.setText("При выключении можно оставить адреса ИИ в hosts." if stop else
+                                 "«Включить всё» применит все основные функции и профили ИИ в hosts. Antigravity может закрыться.")
         if not busy:
             if self._requested_action is None:
                 self._pending_cap = ""
