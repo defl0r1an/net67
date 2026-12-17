@@ -217,6 +217,7 @@ pub struct Status {
     pub providers: Vec<ProviderRow>,
     pub paid_apps: Vec<crate::paid::PaidAppStatus>,
     pub paid_restart_needed: Vec<String>,
+    pub desktop_wsl_distro: Option<String>,
     /// Where **our own** service's connections leave. `None` when there was
     /// nothing to read, or no tunnel to read it against.
     ///
@@ -287,6 +288,7 @@ pub enum Event {
     /// dims the switches in between so a second click cannot queue a race.
     Busy(Option<String>),
     ProxySaved(Cap, Result<(), String>),
+    CustomDnsSaved(Result<String, String>),
     PaidRestartNeeded(Vec<String>),
     Deactivated,
 }
@@ -328,6 +330,12 @@ pub enum Cmd {
     RefreshPaidRestart,
     /// Repair Antigravity PAID configuration and restart stale Antigravity windows.
     FixPaidRestart,
+    /// Switch Antigravity 2.0 Desktop from WSL backend back to Windows and relaunch it.
+    SwitchDesktopFromWsl,
+    #[cfg(target_os = "linux")]
+    SetLinuxPaidRoute(crate::paid::PaidApp, bool, Option<PathBuf>),
+    #[cfg(windows)]
+    ScanWsl,
     Set(Cap, bool),
     AddPath(PathBuf),
     #[allow(dead_code)]
@@ -617,10 +625,21 @@ fn run_worker(
                             );
                         }
                         if !remaining.is_empty() {
+                            let has_cli = remaining.iter().any(|name| {
+                                matches!(
+                                    name.as_str(),
+                                    "Antigravity CLI" | "Claude Code" | "Codex CLI"
+                                )
+                            });
+                            let suffix = if has_cli {
+                                " (для CLI полностью закройте все окна терминала и откройте заново)"
+                            } else {
+                                ""
+                            };
                             ctx.log(
                                 Level::Warn,
                                 format!(
-                                    "Перезапустите вручную для PAID: {}",
+                                    "Перезапустите вручную для PAID: {}{suffix}",
                                     remaining.join(", ")
                                 ),
                             );
@@ -630,6 +649,28 @@ fn run_worker(
                     Err(error) => ctx.log(Level::Err, format!("Не удалось починить PAID: {error}")),
                 }
                 push_status(&mut ctx, Scan::System);
+                ctx.busy(None);
+            }
+            Cmd::SwitchDesktopFromWsl => {
+                ctx.busy(Some("Переключаю Antigravity на Windows"));
+                #[cfg(windows)]
+                match crate::paid_windows::switch_antigravity_desktop_to_windows() {
+                    Ok(Some(distro)) => ctx.log(
+                        Level::Ok,
+                        format!(
+                            "Antigravity переключён с WSL ({distro}) на Windows и перезапущен."
+                        ),
+                    ),
+                    Ok(None) => ctx.log(
+                        Level::Ok,
+                        "WSL-режим Antigravity отключён, приложение перезапущено на Windows.",
+                    ),
+                    Err(error) => ctx.log(
+                        Level::Err,
+                        format!("Не удалось переключить Antigravity на Windows: {error}"),
+                    ),
+                }
+                push_status(&mut ctx, Scan::Settings);
                 ctx.busy(None);
             }
             Cmd::Set(cap, on) => {
@@ -696,9 +737,13 @@ fn run_worker(
                 ctx.busy(None);
             }
             Cmd::SetCustomDns(text) => {
-                set_custom_dns(&mut ctx, &text);
-                ctx.settings.save();
-                push_status(&mut ctx, Scan::Settings);
+                let result = set_custom_dns(&mut ctx, &text);
+                if result.is_ok() {
+                    ctx.settings.save();
+                    push_status(&mut ctx, Scan::Settings);
+                }
+                let _ = ctx.events.send(Event::CustomDnsSaved(result));
+                (ctx.wake)();
             }
             Cmd::SetGroupKey { text, enable } => {
                 ctx.busy(Some("Проверка ключа"));
@@ -713,6 +758,37 @@ fn run_worker(
                 ctx.busy(Some("Включаю"));
                 enable_all(&mut ctx);
                 ctx.settings.save();
+                push_status(&mut ctx, Scan::Deep);
+                ctx.busy(None);
+            }
+            #[cfg(target_os = "linux")]
+            Cmd::SetLinuxPaidRoute(app, paid, install) => {
+                ctx.busy(Some("Меняю маршрут приложения"));
+                match crate::paid_linux_entries::set(app, install.as_deref(), paid) {
+                    Ok(()) => ctx.log(Level::Ok, format!("{}: {} со следующего запуска.", app.label(), if paid { "PAID" } else { "FREE" })),
+                    Err(error) => {
+                        let message = format!("{}: {error}", app.label());
+                        ctx.log(Level::Err, &message);
+                        crate::utils::message_box(crate::APP_NAME, &message);
+                    }
+                }
+                push_status(&mut ctx, Scan::System);
+                ctx.busy(None);
+            }
+            #[cfg(windows)]
+            Cmd::ScanWsl => {
+                ctx.busy(Some("Поиск agy в WSL"));
+                let found = crate::paid_wsl::scan_all_distros();
+                if found.is_empty() {
+                    ctx.log(Level::Warn, "Antigravity CLI (agy) не найден в дистрибутивах WSL.");
+                } else {
+                    for inst in &found {
+                        ctx.log(
+                            Level::Ok,
+                            format!("WSL {}: найден agy в {}", inst.distro, inst.linux_dir),
+                        );
+                    }
+                }
                 push_status(&mut ctx, Scan::Deep);
                 ctx.busy(None);
             }
@@ -1067,10 +1143,13 @@ impl Status {
         self.own_proxy_configured = self.own_proxy.is_on() || upstream::parse(&s.own_proxy).is_ok();
         self.group_proxy_configured = s.group_proxy_configured();
         let active_paid = crate::paid::active_apps();
+        #[cfg(windows)]
         for row in &mut self.paid_apps {
             row.active = active_paid.contains(&row.app);
         }
-        let ag_paid = active_paid.iter().any(|app| app.is_antigravity());
+        // Linux selects the route at launch, so FREE remains available for the
+        // other clients while a per-user PAID entry is enabled.
+        let ag_paid = cfg!(windows) && active_paid.iter().any(|app| app.is_antigravity());
         if ag_paid {
             self.dns = State::Blocked("Активен Antigravity PAID".into());
             self.local_proxy = State::Blocked("Активен Antigravity PAID".into());
@@ -1144,6 +1223,7 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
             )
         });
     ctx.dns_probe = dns_probe;
+    let watchdog = watchdog_status(watchdog, ctx.settings.auto_patch_wanted(), relay_outdated);
 
     let patched: Vec<bool> = installs.iter().filter_map(|i| i.patched).collect();
     let client_patch = if patched.is_empty() {
@@ -1164,7 +1244,9 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
 
     #[cfg(windows)]
     let paid_apps = crate::paid_windows::discover_apps(&installs);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    let paid_apps = crate::paid_linux_entries::statuses(&installs);
+    #[cfg(not(any(windows, target_os = "linux")))]
     let paid_apps = Vec::new();
     #[cfg(windows)]
     let paid_restart_needed = crate::paid_windows::paid_apps_needing_restart()
@@ -1173,6 +1255,10 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         .collect();
     #[cfg(not(windows))]
     let paid_restart_needed = Vec::new();
+    #[cfg(windows)]
+    let desktop_wsl_distro = crate::paid_windows::antigravity_desktop_wsl_distro();
+    #[cfg(not(windows))]
+    let desktop_wsl_distro = None;
 
     Status {
         admin,
@@ -1203,6 +1289,7 @@ fn read_status(ctx: &mut Ctx, deep: bool) -> Status {
         paid_apps,
         paid_restart_needed,
         installs,
+        desktop_wsl_distro,
     }
     .with_settings_switches(&ctx.settings)
 }
@@ -1271,6 +1358,23 @@ fn vpn_change_line(now: VpnSeen) -> Option<&'static str> {
 /// row stayed off for good.
 fn watchdog_allowed(admin: bool) -> bool {
     admin || !cfg!(target_os = "windows")
+}
+
+// Задание от старой установки может остаться даже при отключённой обработке обновлений.
+fn watchdog_status(task: State, wanted: bool, outdated: bool) -> State {
+    match task {
+        State::On if !wanted => State::Off,
+        State::On if outdated => State::Partial("Обновите службу кнопкой «Включить всё»".into()),
+        state => state,
+    }
+}
+
+#[test]
+fn watchdog_requires_consent_and_current_service() {
+    assert_eq!(watchdog_status(State::On, false, false), State::Off);
+    assert_eq!(watchdog_status(State::Off, true, false), State::Off);
+    assert!(matches!(watchdog_status(State::On, true, true), State::Partial(_)));
+    assert_eq!(watchdog_status(State::On, true, false), State::On);
 }
 
 fn read_watchdog(admin: bool) -> State {
@@ -1459,6 +1563,18 @@ fn collect_installs(
                 path: None,
             },
         });
+    }
+    #[cfg(windows)]
+    if crate::paid_wsl::wsl_available() {
+        let wsl_installs = crate::paid_wsl::discover_installs_fast();
+        if !rows.iter().any(|r| r.label == "Antigravity CLI (WSL)") {
+            rows.push(InstallRow {
+                label: "Antigravity CLI (WSL)",
+                patched: None,
+                manual: false,
+                path: wsl_installs.first().map(|i| i.unc_dir.clone()),
+            });
+        }
     }
     // Anything the user pointed at that does not answer to one of the three
     // names still gets a row - it is theirs, and dropping it silently would look
@@ -1659,7 +1775,7 @@ fn enable_all(ctx: &mut Ctx) {
         apply(ctx, Cap::ClientPatch, true);
     }
     if crate::paid::antigravity_enabled() {
-        if watchdog_allowed(admin) && !background::is_watchdog_enabled() {
+        if watchdog_allowed(admin) && (!ctx.settings.auto_patch_wanted() || !background::is_watchdog_enabled() || background::relay_is_outdated()) {
             apply(ctx, Cap::Watchdog, true);
         }
         ctx.log(
@@ -1689,7 +1805,7 @@ fn enable_all(ctx: &mut Ctx) {
     }
     // Whether or not the patch found anything to patch: auto-patch is what
     // patches the Antigravity installed after this click (D27).
-    if watchdog_allowed(admin) && !background::is_watchdog_enabled() {
+    if watchdog_allowed(admin) && (!ctx.settings.auto_patch_wanted() || !background::is_watchdog_enabled() || background::relay_is_outdated()) {
         apply(ctx, Cap::Watchdog, true);
     }
     ctx.log(
@@ -2172,9 +2288,10 @@ fn set_watchdog(ctx: &mut Ctx, on: bool) {
     // user who asked for auto-patch alone.
     if let Err(e) = background::ensure_installed() {
         ctx.log(
-            Level::Warn,
+            Level::Err,
             format!("Не удалось установить копию для автопатча: {}", e),
         );
+        return;
     }
     match background::enable_watchdog() {
         Ok(()) => ctx.log(Level::Ok, "Автовосстановление патча включено."),
@@ -2605,26 +2722,29 @@ fn disable_local_proxy(ctx: &mut Ctx) {
 /// Saves the user's own DNS server(s): IPv4 addresses, `https://` (DoH) and
 /// `tls://` (DoT) servers. Anything else is refused with the reason, and the
 /// slot stays as it was.
-fn set_custom_dns(ctx: &mut Ctx, text: &str) {
+fn set_custom_dns(ctx: &mut Ctx, text: &str) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() {
         ctx.settings.custom_dns.clear();
         ctx.settings.set_provider_enabled("dns-ai.ru", true);
-        ctx.log(Level::Ok, "Свой DNS убран.");
-        return;
+        let msg = "Свой DNS убран.".to_string();
+        ctx.log(Level::Ok, &msg);
+        return Ok(msg);
     }
     let found = match crate::resolvers::parse_custom_dns(text) {
         Ok(found) if !found.is_empty() => found,
-        Ok(_) => return,
+        Ok(_) => return Ok(String::new()),
         Err(e) => {
-            ctx.log(
-                Level::Err,
+            let msg = if e.contains("не поддерживается") {
+                e
+            } else {
                 format!(
-                    "{} Принимаются IPv4-адрес (77.88.8.8), DoH (https://dns.example.com/dns-query)                      и DoT (tls://dns.example.com), через пробел.",
+                    "{} Принимаются IPv4-адрес (77.88.8.8), DoH (https://dns.example.com/dns-query) и DoT (tls://dns.example.com), через пробел.",
                     e
-                ),
-            );
-            return;
+                )
+            };
+            ctx.log(Level::Err, &msg);
+            return Err(msg);
         }
     };
     ctx.settings.custom_dns = found.iter().map(|s| s.text()).collect::<Vec<_>>().join(" ");
@@ -2637,6 +2757,7 @@ fn set_custom_dns(ctx: &mut Ctx, text: &str) {
             ctx.settings.custom_dns
         ),
     );
+    Ok(format!("Сохранено: {}", ctx.settings.custom_dns))
 }
 
 fn proxy_saved(ctx: &Ctx, cap: Cap, result: Result<(), String>) {
@@ -2971,6 +3092,22 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settings_refresh_keeps_linux_paid_route_and_free_proxy() {
+        let mut status = blank_status();
+        status.local_proxy = State::On;
+        status.paid_apps.push(crate::paid::PaidAppStatus {
+            app: crate::paid::PaidApp::AntigravityDesktop,
+            found: true,
+            path_hint: None,
+            active: true,
+        });
+        let status = status.with_settings_switches(&Settings::default());
+        assert!(status.paid_apps[0].active);
+        assert_eq!(status.local_proxy, State::On);
+    }
+
     fn blank_status() -> Status {
         Status {
             admin: true,
@@ -2993,6 +3130,7 @@ mod tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         }
     }
@@ -3028,5 +3166,49 @@ mod tests {
             dns_state(true, true, true, Some(VpnSeen::CarryingClient), true, true),
             State::On
         );
+    }
+
+    #[test]
+    fn set_custom_dns_saves_valid_servers_and_keeps_prior_on_error() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut settings = Settings::default();
+        settings.disabled_providers.push(crate::resolvers::CUSTOM_NAME.into());
+        let mut ctx = Ctx {
+            settings,
+            events: tx,
+            wake: Box::new(|| {}),
+            proxy_var_carried: None,
+            proxy_var_retryable: false,
+            patched_seen: HashMap::new(),
+            vpn: None,
+            relay_egress: None,
+            last: None,
+            dns_probe: (false, false),
+            carrier_set_proxy: false,
+        };
+
+        let ok = set_custom_dns(&mut ctx, "1.1.1.1 https://dns.google/dns-query tls://dns.quad9.net")
+            .expect("valid servers should save");
+        assert!(ok.contains("1.1.1.1"));
+        assert_eq!(
+            ctx.settings.custom_dns,
+            "1.1.1.1 https://dns.google/dns-query tls://dns.quad9.net"
+        );
+        assert!(!ctx
+            .settings
+            .disabled_providers
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(crate::resolvers::CUSTOM_NAME)));
+
+        let err = set_custom_dns(&mut ctx, "not-a-server").expect_err("invalid input should fail");
+        assert!(!err.is_empty());
+        assert_eq!(
+            ctx.settings.custom_dns,
+            "1.1.1.1 https://dns.google/dns-query tls://dns.quad9.net"
+        );
+
+        let cleared = set_custom_dns(&mut ctx, "   ").expect("empty input should clear");
+        assert!(cleared.contains("убран"));
+        assert!(ctx.settings.custom_dns.is_empty());
     }
 }

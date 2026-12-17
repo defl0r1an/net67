@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::paid::{connection_note, DeviceError, PaidApp};
+use crate::paid::{connection_note, DeviceError};
+#[cfg(windows)]
+use crate::paid::PaidApp;
 
 const STOREFRONT_BASE_URL: &str = "https://nova.gratis/store/";
 const STOREFRONT_EXTEND_URL: &str = "https://nova.gratis/store/#extend=1";
@@ -18,6 +20,15 @@ const FOCUS_RECHECK_COOLDOWN: Duration = Duration::from_secs(5);
 
 fn storefront_url_with_code(code: &str) -> String {
     format!("{STOREFRONT_BASE_URL}#code={code}")
+}
+
+fn should_rotate_device(
+    reason: Option<crate::paid::LicenseReason>,
+    has_device: bool,
+    file_exists: bool,
+) -> bool {
+    reason == Some(crate::paid::LicenseReason::AuthorizationRequired)
+        || (!has_device && file_exists)
 }
 
 fn registration_note(open_store: bool) -> &'static str {
@@ -40,15 +51,19 @@ enum Action {
     ConnectPin,
     IssuePin,
     Check,
+    #[cfg(windows)]
     Inspect,
+    #[cfg(windows)]
     Apply,
 }
 
+#[cfg(windows)]
 #[derive(Clone)]
 struct Transition {
     desired: Vec<PaidApp>,
     inspect_apps: Vec<PaidApp>,
     enable_mode: bool,
+    disable_web: bool,
 }
 
 enum ResultValue {
@@ -56,7 +71,9 @@ enum ResultValue {
     Connected(crate::paid::Device, crate::paid::License),
     ConnectCode(crate::paid::ConnectCode),
     License(crate::paid::License),
+    #[cfg(windows)]
     Inspected(Vec<&'static str>),
+    #[cfg(windows)]
     Applied,
 }
 
@@ -65,8 +82,10 @@ pub(super) struct PaidActivation {
     device: Option<crate::paid::Device>,
     license: crate::paid::License,
     pending: Option<(Action, Receiver<Result<ResultValue, DeviceError>>)>,
+    #[cfg(windows)]
     pending_transition: Option<Transition>,
-    confirm: Option<(Vec<PaidApp>, bool, Vec<&'static str>)>,
+    #[cfg(windows)]
+    confirm: Option<(Transition, Vec<&'static str>)>,
     next_check: Option<Instant>,
     last_check: Option<Instant>,
     was_focused: bool,
@@ -81,6 +100,7 @@ pub(super) struct PaidActivation {
     note: Option<String>,
     gateway_note: Option<String>,
     pending_logs: Vec<String>,
+    #[cfg(windows)]
     applied: bool,
 }
 
@@ -164,7 +184,7 @@ impl PaidActivation {
         self.license.reason
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(super) fn set_test_license(&mut self, license: crate::paid::License) {
         self.license = license;
     }
@@ -177,8 +197,21 @@ impl PaidActivation {
         if self.busy() {
             return;
         }
-        match crate::paid::Device::load_or_create() {
+        let rotate = should_rotate_device(
+            self.license.reason,
+            self.device.is_some(),
+            crate::paid::Device::exists(),
+        );
+        let res = if rotate {
+            crate::paid::Device::rotate()
+        } else {
+            crate::paid::Device::load_or_create()
+        };
+        match res {
             Ok(device) => {
+                if rotate {
+                    self.license = crate::paid::License::default();
+                }
                 self.device = Some(device);
                 self.note = None;
                 self.awaiting_issue_until = Some(Instant::now() + AWAITING_ISSUE_WINDOW);
@@ -198,7 +231,9 @@ impl PaidActivation {
                 Action::Register => return Some("Открываем Витрину…"),
                 Action::ConnectPin => return Some("Подключаем устройство к лицензии…"),
                 Action::IssuePin => return Some("Получаем код подключения…"),
+                #[cfg(windows)]
                 Action::Inspect => return Some("Проверяем открытые IDE…"),
+                #[cfg(windows)]
                 Action::Apply => {
                     let enabling = self
                         .pending_transition
@@ -220,11 +255,18 @@ impl PaidActivation {
         self.gateway_note.as_deref().or(self.note.as_deref())
     }
 
+    #[cfg(windows)]
     pub(super) fn take_applied(&mut self) -> bool {
         std::mem::take(&mut self.applied)
     }
 
+    #[cfg(windows)]
     pub(super) fn request_apps(&mut self, desired: Vec<PaidApp>, ctx: &egui::Context) {
+        self.request_routes(desired, false, ctx);
+    }
+
+    #[cfg(windows)]
+    fn request_routes(&mut self, desired: Vec<PaidApp>, disable_web: bool, ctx: &egui::Context) {
         if self.busy() {
             return;
         }
@@ -242,13 +284,16 @@ impl PaidActivation {
             .collect();
         let (inspect_apps, enable_mode) = if !added.is_empty() {
             (added, true)
-        } else {
+        } else if !removed.is_empty() {
             (removed, false)
+        } else {
+            (Vec::new(), !desired.is_empty())
         };
         self.pending_transition = Some(Transition {
             desired,
             inspect_apps,
             enable_mode,
+            disable_web,
         });
         self.launch(Action::Inspect, ctx);
     }
@@ -265,8 +310,21 @@ impl PaidActivation {
                 return;
             }
         };
-        match crate::paid::Device::load_or_create() {
+        let rotate = should_rotate_device(
+            self.license.reason,
+            self.device.is_some(),
+            crate::paid::Device::exists(),
+        );
+        let res = if rotate {
+            crate::paid::Device::rotate()
+        } else {
+            crate::paid::Device::load_or_create()
+        };
+        match res {
             Ok(device) => {
+                if rotate {
+                    self.license = crate::paid::License::default();
+                }
                 self.device = Some(device);
                 self.pending_pin = Some(pin);
                 self.launch(Action::ConnectPin, ctx);
@@ -281,26 +339,33 @@ impl PaidActivation {
     fn launch(&mut self, action: Action, ctx: &egui::Context) {
         let device = self.device.clone();
         let pin = self.pending_pin.take();
+        #[cfg(windows)]
         let inspect_apps = self
             .pending_transition
             .as_ref()
             .map(|t| t.inspect_apps.clone())
             .unwrap_or_default();
+        #[cfg(windows)]
         let apply_apps = self
             .pending_transition
             .as_ref()
             .map(|t| t.desired.clone())
             .unwrap_or_default();
+        #[cfg(windows)]
+        let disable_web = self.pending_transition.as_ref().is_some_and(|t| t.disable_web);
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let thread = std::thread::Builder::new()
             .name("paid-activation".into())
             .spawn(move || {
                 let result = match action {
+                    #[cfg(windows)]
                     Action::Inspect => crate::paid_windows::running_for(&inspect_apps)
                         .map(ResultValue::Inspected)
                         .map_err(DeviceError::from),
+                    #[cfg(windows)]
                     Action::Apply => crate::paid_windows::transition_apps(&apply_apps)
+                        .and_then(|()| if disable_web { crate::browser_web::disable_paid() } else { Ok(()) })
                         .map(|()| ResultValue::Applied)
                         .map_err(DeviceError::from),
                     Action::Register => device
@@ -325,7 +390,10 @@ impl PaidActivation {
         match thread {
             Ok(_) => self.pending = Some((action, rx)),
             Err(error) => {
-                self.pending_transition = None;
+                #[cfg(windows)]
+                {
+                    self.pending_transition = None;
+                }
                 if matches!(action, Action::IssuePin) {
                     self.issued_pin = Some(Err("Не удалось запросить код подключения".into()));
                     self.pending_logs.push(error.to_string());
@@ -412,16 +480,17 @@ impl PaidActivation {
                     self.pin_note = Some((false, "Устройство подключено к лицензии PAID.".into()));
                     self.note = None;
                 }
+                #[cfg(windows)]
                 Ok(ResultValue::Inspected(running)) => {
                     if running.is_empty() {
                         self.launch(Action::Apply, ctx);
                         return;
                     }
                     if let Some(transition) = self.pending_transition.take() {
-                        self.confirm =
-                            Some((transition.desired, transition.enable_mode, running));
+                        self.confirm = Some((transition, running));
                     }
                 }
+                #[cfg(windows)]
                 Ok(ResultValue::Applied) => {
                     self.pending_transition = None;
                     self.note = None;
@@ -445,6 +514,7 @@ impl PaidActivation {
                         self.issued_pin = Some(Err(connection_note()));
                         self.next_check = Some(now);
                     }
+                    #[cfg(windows)]
                     Action::Inspect | Action::Apply => unreachable!(),
                 },
                 Err(DeviceError::Other(error)) if matches!(action, Action::Check) => {
@@ -469,11 +539,14 @@ impl PaidActivation {
                     if matches!(action, Action::Register) {
                         self.open_store_after_register = false;
                     }
-                    if matches!(action, Action::Inspect | Action::Apply) {
-                        self.pending_transition = None;
-                    }
-                    if matches!(action, Action::Apply) {
-                        self.next_check = Some(now);
+                    #[cfg(windows)]
+                    {
+                        if matches!(action, Action::Inspect | Action::Apply) {
+                            self.pending_transition = None;
+                        }
+                        if matches!(action, Action::Apply) {
+                            self.next_check = Some(now);
+                        }
                     }
                     crate::portable_log::write("paid-ui", &error);
                     self.pending_logs.push(error.clone());
@@ -491,9 +564,12 @@ impl PaidActivation {
         self.was_focused = focused;
         let now = Instant::now();
         let awaiting = self.awaiting_issue_until.is_some_and(|until| until > now);
+        #[cfg(windows)]
+        if self.confirm.is_some() {
+            return;
+        }
         if self.device.is_some()
             && self.pending.is_none()
-            && self.confirm.is_none()
             && (focused || awaiting || self.waiting_for_expiry()
                 || (self.license.eligible && self.license.device_usage.is_some()))
         {
@@ -517,7 +593,6 @@ impl PaidActivation {
         self.device_popup_open = false;
     }
 
-    #[cfg(windows)]
     pub(super) fn view_device_usage(&mut self, ui: &mut egui::Ui) {
         let Some(usage) = self.license.device_usage.filter(|_| self.license.eligible) else {
             return;
@@ -584,8 +659,8 @@ impl PaidActivation {
                 ui.set_max_width(300.0);
                 if !may_issue {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Получить код подключения можно на основном или единственном подключённом устройстве либо в");
-                        if ui.link("Витрины").clicked() {
+                        ui.label("Получить код подключения можно на основном или единственном подключённом устройстве, либо в");
+                        if ui.link("Витрине").clicked() {
                             crate::utils::open_url_as_user(STOREFRONT_BASE_URL);
                         }
                     });
@@ -614,45 +689,59 @@ impl PaidActivation {
             });
     }
 
+    #[cfg(windows)]
     pub(super) fn view_compact(
         &mut self,
         ui: &mut egui::Ui,
         found_paid_apps: &[PaidApp],
+        web: &mut super::web_extension::Panel,
     ) {
         let selected = crate::paid::enabled();
-        let idle = !self.busy();
+        let web_paid = web.selected() == crate::browser_web::Mode::Paid;
+        let idle = !self.busy() && !web.busy();
         ui.horizontal_wrapped(|ui| {
             if selected {
                 if ui
                     .add_enabled(idle, egui::Button::new("Отключить PAID"))
                     .clicked()
                 {
-                    self.request_apps(Vec::new(), ui.ctx());
+                    self.request_routes(Vec::new(), true, ui.ctx());
                 }
             } else if self.license.eligible
                 && ui
                     .add_enabled(
                         idle,
                         egui::Button::new(
-                            egui::RichText::new("Включить PAID").color(egui::Color32::WHITE),
+                            egui::RichText::new(if web_paid { "Включить PAID для приложений" } else { "Включить PAID" })
+                                .color(egui::Color32::WHITE),
                         )
                         .fill(egui::Color32::from_rgb(28, 106, 63)),
                     )
                     .clicked()
             {
                 if found_paid_apps.is_empty() {
-                    self.note = Some("Поддерживаемые IDE для PAID не найдены.".into());
+                    self.note = Some("Приложения для общей активации не найдены. Расширение для браузеров доступно на вкладке «Интеграция».".into());
                 } else {
                     self.request_apps(found_paid_apps.to_vec(), ui.ctx());
                 }
             }
-            if ui
-                .add_enabled(idle, egui::Button::new("Открыть Витрину"))
-                .clicked()
+            if !selected && web_paid
+                && ui.add_enabled(idle, egui::Button::new("Отключить PAID в браузерах")).clicked()
             {
-                self.open_storefront(ui.ctx());
+                self.note = crate::browser_web::disable_paid().err();
+                web.invalidate();
             }
+            self.view_storefront(ui);
         });
+    }
+
+    pub(super) fn view_storefront(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .add_enabled(!self.busy(), egui::Button::new("Открыть Витрину"))
+            .clicked()
+        {
+            self.open_storefront(ui.ctx());
+        }
     }
 
     pub(super) fn view_connect_pin(&mut self, ui: &mut egui::Ui) {
@@ -696,46 +785,72 @@ impl PaidActivation {
         }
     }
 
+    #[cfg(windows)]
     pub(super) fn dialog(&mut self, ctx: &egui::Context) {
-        let Some((desired, enable_mode, names)) = &self.confirm else {
+        let Some((transition, names)) = &self.confirm else {
             return;
         };
-        let desired = desired.clone();
-        let enable_mode = *enable_mode;
+        let transition = transition.clone();
+        let enable_mode = transition.enable_mode;
         let dialog = egui::Modal::new(egui::Id::new("paid-routing-confirmation")).show(ctx, |ui| {
             ui.set_max_width(430.0);
-            ui.heading(if enable_mode {
+            let browser_running = crate::paid_windows::browsers::LEGACY
+                .iter().any(|app| names.contains(&app.label()));
+            let only_browsers = names.iter().all(|name| crate::paid_windows::browsers::LEGACY
+                .iter().any(|app| app.label() == *name));
+            ui.heading(if only_browsers {
+                "Маршрут браузеров"
+            } else if enable_mode {
                 "Активировать лицензию PAID"
             } else {
                 "Отключить маршрутизацию PAID"
             });
             let chatgpt_running = names.contains(&PaidApp::ChatGptDesktop.label());
-            ui.label(if chatgpt_running {
+            let cli_running = names.iter().any(|name| {
+                matches!(*name, "Antigravity CLI" | "Claude Code" | "Codex CLI")
+            });
+            let only_cli = !names.is_empty()
+                && names.iter().all(|name| {
+                    matches!(*name, "Antigravity CLI" | "Claude Code" | "Codex CLI")
+                });
+            ui.label(if only_browsers {
+                "AI Unlocker снимет прежние настройки для всех сайтов. Затем можно подключить расширение для нейросетей."
+            } else if chatgpt_running {
                 "Для переключения маршрута полностью закройте ChatGPT Desktop и Codex Desktop, включая значок в трее."
             } else if enable_mode {
                 "Рекомендуется вручную закрыть следующие программы перед активацией:"
             } else if names.contains(&PaidApp::ClaudeDesktop.label()) {
                 "Перед отключением PAID выйдите из Claude Desktop через значок в трее."
             } else {
-                "Следующие IDE перестанут использовать серверы PAID. Закрывать их не нужно."
+                "Следующие приложения перестанут использовать серверы PAID."
             });
             for name in names {
                 ui.label(*name);
+            }
+            if browser_running {
+                ui.label("Вкладки останутся открыты. После снятия старых настроек перезапустите затронутые браузеры.");
             }
             if chatgpt_running && enable_mode {
                 ui.label("После включения откройте «ChatGPT (PAID)» из меню «Пуск».");
             } else if chatgpt_running && names.contains(&PaidApp::ClaudeDesktop.label()) {
                 ui.label("Перед отключением PAID также выйдите из Claude Desktop через значок в трее.");
-            } else if enable_mode {
-                ui.label(if names.contains(&PaidApp::ClaudeDesktop.label()) {
-                    "Выйдите из Claude через трей и снова откройте его из меню «Пуск»."
-                } else {
-                    "Если IDE останется открытой, запустите её заново, чтобы применить настройки."
-                });
+            } else if enable_mode && !only_browsers {
+                if cli_running {
+                    ui.label("Для CLI после активации полностью закройте все окна терминала (Windows Terminal / PowerShell / cmd) и откройте заново — перезапуск в том же окне не подхватит настройки PAID.");
+                }
+                if !only_cli {
+                    ui.label(if names.contains(&PaidApp::ClaudeDesktop.label()) {
+                        "Выйдите из Claude через трей и снова откройте его из меню «Пуск»."
+                    } else {
+                        "Если IDE останется открытой, запустите её заново, чтобы применить настройки."
+                    });
+                }
             }
             ui.horizontal(|ui| {
                 (
-                    ui.button(if enable_mode {
+                    ui.button(if only_browsers {
+                        "Снять прежние настройки"
+                    } else if enable_mode {
                         "Продолжить активацию"
                     } else {
                         "Отключить PAID"
@@ -748,11 +863,7 @@ impl PaidActivation {
         });
         if dialog.inner.0 {
             self.confirm = None;
-            self.pending_transition = Some(Transition {
-                desired,
-                inspect_apps: Vec::new(),
-                enable_mode,
-            });
+            self.pending_transition = Some(transition);
             self.launch(Action::Apply, ctx);
         } else if dialog.inner.1 || dialog.should_close() {
             self.confirm = None;
@@ -809,5 +920,16 @@ mod tests {
         assert_eq!(note, "Устройство зарегистрировано.");
         assert_eq!(registration_note(true), "Витрина открыта в браузере.");
         assert!(!registration_note(true).contains(code));
+    }
+
+    #[test]
+    fn should_rotate_device_only_on_auth_required_or_unreadable_file() {
+        use crate::paid::LicenseReason;
+        assert!(should_rotate_device(Some(LicenseReason::AuthorizationRequired), true, true));
+        assert!(should_rotate_device(None, false, true));
+        assert!(!should_rotate_device(None, false, false));
+        assert!(!should_rotate_device(None, true, true));
+        assert!(!should_rotate_device(Some(LicenseReason::DeviceLimit), true, true));
+        assert!(!should_rotate_device(Some(LicenseReason::Expired), true, true));
     }
 }

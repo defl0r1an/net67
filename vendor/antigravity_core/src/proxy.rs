@@ -16,8 +16,8 @@ use crate::utils::no_window;
 //
 // The DNS layer can only help with a name some provider still substitutes, and
 // it cannot help with how slow that provider's proxy is. `cloudcode-pa` is
-// substituted by nobody (S9), and `daily-cloudcode-pa` only by geohide, which
-// has been measured taking 1.4-14.8 s over a TLS handshake xbox does in 249 ms
+// substituted by nobody (S9), and `daily-cloudcode-pa` only by slow proxies,
+// which can take 1.4-14.8 s over a TLS handshake vs ~250 ms via a fast relay.
 // (P6). So this is a second route, working at the traffic level rather than at
 // the name.
 //
@@ -129,6 +129,7 @@ fn adopt(port: u16) {
     adopt_port_slot(&PORT, &port_file(), DEFAULT_PORT, port);
 }
 
+#[cfg(not(target_os = "linux"))]
 fn adopt_paid(port: u16) {
     adopt_port_slot(&PAID_PORT, &paid_port_file(), DEFAULT_PAID_PORT, port);
 }
@@ -538,20 +539,33 @@ pub fn is_gemini_web_host(host: &str) -> bool {
     ) || (h.starts_with("alkali") && h.ends_with(".clients6.google.com"))
 }
 
+fn is_google_country_accounts_host(host: &str) -> bool {
+    let Some(rest) = host.strip_prefix("accounts.google.") else {
+        return false;
+    };
+    let tail = rest
+        .strip_prefix("co.")
+        .or_else(|| rest.strip_prefix("com."))
+        .unwrap_or(rest);
+    let b = tail.as_bytes();
+    b.len() == 2 && b.iter().all(|c| c.is_ascii_lowercase())
+}
+
 /// Auxiliary Google auth/account hosts needed by Gemini Desktop so session
 /// checks leave through the same non-RU exit as `gemini.google.com` instead of
 /// leaking RU location via direct tunnel (causing region error 1060).
 pub fn is_gemini_auth_host(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(
-        h.as_str(),
-        "accounts.google.com"
-            | "ogs.google.com"
-            | "play.google.com"
-            | "apis.google.com"
-            | "people-pa.clients6.google.com"
-            | "peoplestack-pa.clients6.google.com"
-    )
+    is_google_country_accounts_host(&h)
+        || matches!(
+            h.as_str(),
+            "accounts.google.com"
+                | "ogs.google.com"
+                | "play.google.com"
+                | "apis.google.com"
+                | "people-pa.clients6.google.com"
+                | "peoplestack-pa.clients6.google.com"
+        )
 }
 
 /// All hosts that should be routed through the FREE gate-route table instead of
@@ -560,7 +574,7 @@ pub fn is_free_routed_host(host: &str) -> bool {
     is_gate_host(host) || is_gemini_web_host(host)
 }
 
-fn is_antigravity_support_host(host: &str) -> bool {
+pub(crate) fn is_antigravity_support_host(host: &str) -> bool {
     [
         "accounts.google.com",
         "oauth2.googleapis.com",
@@ -582,18 +596,20 @@ fn free_gemini_active() -> bool {
 
 fn is_google_domain(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(
-        h.as_str(),
-        "google.com"
-            | "googleapis.com"
-            | "gstatic.com"
-            | "googleusercontent.com"
-            | "withgoogle.com"
-            | "ai.studio"
-            | "ai.google.dev"
-            | "generativeai.google"
-            | "deepmind.com"
-    ) || h.ends_with(".google.com")
+    is_google_country_accounts_host(&h)
+        || matches!(
+            h.as_str(),
+            "google.com"
+                | "googleapis.com"
+                | "gstatic.com"
+                | "googleusercontent.com"
+                | "withgoogle.com"
+                | "ai.studio"
+                | "ai.google.dev"
+                | "generativeai.google"
+                | "deepmind.com"
+        )
+        || h.ends_with(".google.com")
         || h.ends_with(".googleapis.com")
         || h.ends_with(".gstatic.com")
         || h.ends_with(".googleusercontent.com")
@@ -656,15 +672,20 @@ fn is_antigravity_group_client(_client: &TcpStream) -> bool {
 /// cutting them at the handshake, which is exactly how the relay failed - is left
 /// to the probe, because "bytes moved" is not the same question as "it worked"
 /// and reading it that way once already let an outage run.
-fn try_own_proxy(mut client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> {
+fn try_own_proxy(client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> {
     if port != 443
         || (!is_free_routed_host(host)
+            && !is_antigravity_support_host(host)
             && !is_gemini_proxy_host(host)
             && !(free_gemini_active() && is_google_domain(host) && is_gemini_desktop_client(&client)))
         || !upstream::available()
     {
         return Err(client);
     }
+    open_own_proxy(client, host, port)
+}
+
+fn open_own_proxy(mut client: TcpStream, host: &str, port: u16) -> Result<(), TcpStream> {
     let Some(up) = upstream::configured() else {
         return Err(client);
     };
@@ -948,11 +969,12 @@ pub(crate) fn probe_dns_endpoint(host: &str, ip: Ipv4Addr, pin: u32) -> crate::d
                 let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
                 let mut tls = ClientConnection::new(probe_config(), name).map_err(|e| e.to_string())?;
                 let mut stream = rustls::Stream::new(&mut tls, &mut sock);
-                if is_gemini_web_host(host) {
-                    write!(stream, "HEAD / HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+                if is_gemini_web_host(host) || host == "www.gstatic.com" {
+                    let path = if host == "www.gstatic.com" { "/generate_204" } else { "/" };
+                    write!(stream, "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
                         .map_err(dns_probe_io_error)?;
                     let response = read_head_probe(&mut stream)?;
-                    classify_head_probe(&response, started.elapsed())
+                    classify_head_probe(host, &response, started.elapsed())
                 } else {
                     write!(stream, "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n{{}}")
                         .map_err(dns_probe_io_error)?;
@@ -1048,14 +1070,17 @@ fn read_head_probe(reader: &mut impl Read) -> Result<Vec<u8>, String> {
     }
 }
 
-fn classify_head_probe(response: &[u8], latency: Duration) -> Result<crate::dns_route::Probe, String> {
+fn classify_head_probe(host: &str, response: &[u8], latency: Duration) -> Result<crate::dns_route::Probe, String> {
     let text = String::from_utf8_lossy(response).to_ascii_lowercase();
     let status = text.lines().next().and_then(|line| {
         let mut parts = line.split_whitespace();
         parts.next().filter(|v| v.starts_with("http/"))?;
         parts.next()?.parse::<u16>().ok()
     }).ok_or("ответ не похож на HTTP")?;
-    if status < 500 {
+    // The CDN has an exact, public health response. A redirect or a captive
+    // portal page cannot establish that the edge can serve static resources.
+    let reachable = if host == "www.gstatic.com" { status == 204 } else { status < 500 };
+    if reachable {
         Ok(crate::dns_route::Probe::Reachable(latency))
     } else {
         Err(format!("Google HTTP {status}"))
@@ -1081,6 +1106,19 @@ fn classify_dns_probe(response: &[u8], latency: Duration) -> Result<crate::dns_r
 #[cfg(test)]
 mod dns_probe_tests {
     use super::*;
+
+    #[test]
+    fn static_cdn_needs_a_real_no_content_response() {
+        let probe = |host, status| classify_head_probe(
+            host, format!("HTTP/1.1 {status} test\r\n\r\n").as_bytes(), Duration::ZERO,
+        );
+        assert!(probe("www.gstatic.com", 204).is_ok());
+        for status in [200, 302, 403, 503] {
+            assert!(probe("www.gstatic.com", status).is_err());
+        }
+        assert!(probe("gemini.google.com", 302).is_ok());
+        assert!(probe("gemini.google.com", 503).is_err());
+    }
 
     #[test]
     fn reads_a_complete_reply_without_waiting_for_tls_shutdown() {
@@ -1171,11 +1209,12 @@ fn read_connect(sock: &mut TcpStream) -> Request {
     read_request(sock, false)
 }
 
-fn read_request(sock: &mut TcpStream, paid: bool) -> Request {
+fn read_request(sock: &mut impl Read, paid: bool) -> Request {
+    let limit = 8 * 1024;
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
-        if head.len() > 8 * 1024 {
+        if head.len() >= limit {
             return Request::Malformed;
         }
         match sock.read(&mut byte) {
@@ -1222,7 +1261,13 @@ fn parse_connect(head: &str) -> Option<(String, u16)> {
     let target = parts.next()?;
     let (host, port) = target.rsplit_once(':')?;
     // An IPv6 literal is bracketed; strip them so the name is usable as an SNI.
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = if host.starts_with('[') || host.ends_with(']') {
+        let literal = host.strip_prefix('[')?.strip_suffix(']')?;
+        literal.parse::<std::net::Ipv6Addr>().ok()?;
+        literal
+    } else {
+        host
+    };
     if host.is_empty() {
         return None;
     }
@@ -1323,6 +1368,8 @@ pub(crate) fn splice(mut client: TcpStream, mut upstream: TcpStream) {
     // closing only the client side left the other direction in a blocking read
     // on an idle Google connection until Google closed it, minutes later (G52).
     routes::attach_upstream(&upstream);
+    #[cfg(windows)]
+    let _forwarded = crate::relay_traffic::track(&upstream);
     // What the tunnel is carrying, and when it last carried anything. The route
     // table reads it to tell an answer still streaming from a pooled connection
     // the client keeps feeding refused requests (D32). `None` for every tunnel
@@ -1472,28 +1519,164 @@ fn try_builtin_exit(client: TcpStream, _host: &str, _port: u16) -> Result<(), Tc
 }
 
 #[cfg(windows)]
+fn normalize_windows_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or_else(|| raw.into_owned());
+    stripped.replace('/', "\\").to_ascii_lowercase()
+}
+
+#[cfg(windows)]
+fn is_gemini_desktop_image(image: &std::path::Path) -> bool {
+    let Some(name) = image.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case("Gemini.exe") {
+        return true;
+    }
+    if !name.to_ascii_lowercase().ends_with(".exe") {
+        return false;
+    }
+    std::env::var_os("LOCALAPPDATA").is_some_and(|local| {
+        let root = PathBuf::from(local).join(r"Google\Gemini");
+        let prefix = format!("{}\\", normalize_windows_path(&root).trim_end_matches('\\'));
+        normalize_windows_path(image).starts_with(&prefix)
+    })
+}
+
+#[cfg(windows)]
+fn is_antigravity_ide_image(image: &std::path::Path) -> bool {
+    let Some(name) = image.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower == "antigravity ide.exe"
+        || (lower == "antigravity.exe" && !is_desktop_proxy_client(image))
+        || (!is_desktop_proxy_client(image)
+            && lower.starts_with("language_server")
+            && lower.ends_with(".exe")
+            && image.components().any(|part| {
+                part.as_os_str()
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("antigravity"))
+            }))
+}
+
+#[cfg(windows)]
+fn is_vscode_ide_image(image: &std::path::Path) -> bool {
+    let Some(name) = image.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower == "code.exe" || lower == "code - insiders.exe" {
+        return true;
+    }
+    if lower.starts_with("language_server") && lower.ends_with(".exe") {
+        let norm = normalize_windows_path(image);
+        return norm.contains("\\.vscode\\") || norm.contains("\\google.antigravity");
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_shared_gemini_agy_image(image: &std::path::Path) -> bool {
+    image
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("agy.exe"))
+        && normalize_windows_path(image).contains("\\.gemini\\bin\\")
+}
+
+#[cfg(windows)]
+fn is_wsl_bridge_image(image: &std::path::Path) -> bool {
+    let norm = normalize_windows_path(image);
+    if std::env::current_exe()
+        .ok()
+        .is_some_and(|exe| normalize_windows_path(&exe) == norm)
+    {
+        return true;
+    }
+    std::env::var_os("ProgramData").is_some_and(|pd| {
+        let expected = PathBuf::from(pd).join(r"AntigravityUnlocker\ag_unlocker.exe");
+        normalize_windows_path(&expected) == norm
+    })
+}
+
+#[cfg(windows)]
+fn is_cockpit_tools_image(image: &std::path::Path) -> bool {
+    image
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("cockpit-tools.exe"))
+}
+
+#[cfg(windows)]
+fn classify_paid_image(
+    image: &std::path::Path,
+    active: &[crate::paid::PaidApp],
+) -> Option<crate::paid::PaidApp> {
+    use crate::paid::PaidApp::{
+        AntigravityCli, AntigravityCliWsl, AntigravityDesktop, AntigravityIde, AntigravityVscode,
+        ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli, GeminiDesktop,
+    };
+    if let Some(browser) = crate::paid_windows::browsers::by_name(image) {
+        Some(browser)
+    } else if is_desktop_proxy_client(image) {
+        Some(AntigravityDesktop)
+    } else if is_antigravity_cli_client(image) {
+        Some(AntigravityCli)
+    } else if is_shared_gemini_agy_image(image) {
+        if active.contains(&AntigravityVscode) {
+            Some(AntigravityVscode)
+        } else if active.contains(&AntigravityIde) {
+            Some(AntigravityIde)
+        } else {
+            Some(AntigravityVscode)
+        }
+    } else if is_antigravity_ide_image(image) {
+        Some(AntigravityIde)
+    } else if active.contains(&AntigravityVscode) && is_vscode_ide_image(image) {
+        Some(AntigravityVscode)
+    } else if active.contains(&AntigravityCliWsl) && is_wsl_bridge_image(image) {
+        Some(AntigravityCliWsl)
+    } else if crate::paid_windows::is_chatgpt_desktop_image(image)
+        || (active.contains(&ChatGptDesktop)
+            && !active.contains(&CodexCli)
+            && crate::paid_windows::is_chatgpt_shared_daemon_image(image))
+    {
+        Some(ChatGptDesktop)
+    } else if crate::paid_windows::is_codex_cli_image(image) {
+        Some(CodexCli)
+    } else if crate::paid_windows::is_claude_desktop_image(image) {
+        Some(ClaudeDesktop)
+    } else if crate::paid_windows::is_claude_code_image(image)
+        || (active.contains(&ClaudeCode)
+            && image
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("node.exe")))
+    {
+        Some(ClaudeCode)
+    } else if is_gemini_desktop_image(image) {
+        Some(GeminiDesktop)
+    } else if is_cockpit_tools_image(image) {
+        [ChatGptDesktop, CodexCli, AntigravityDesktop, AntigravityIde]
+            .into_iter()
+            .find(|app| active.contains(app))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
 fn detect_paid_app(
     client: &TcpStream,
     active: &[crate::paid::PaidApp],
 ) -> Option<crate::paid::PaidApp> {
-    use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, ChatGptDesktop, CodexCli};
-    crate::portcheck::client_image(client).and_then(|image| {
-        if is_desktop_proxy_client(&image) {
-            Some(AntigravityDesktop)
-        } else if is_antigravity_cli_client(&image) {
-            Some(AntigravityCli)
-        } else if crate::paid_windows::is_chatgpt_desktop_image(&image)
-            || (active.contains(&ChatGptDesktop)
-                && !active.contains(&CodexCli)
-                && crate::paid_windows::is_chatgpt_shared_daemon_image(&image))
-        {
-            Some(ChatGptDesktop)
-        } else if crate::paid_windows::is_codex_cli_image(&image) {
-            Some(CodexCli)
-        } else {
-            None
-        }
-    })
+    crate::portcheck::client_image(client).and_then(|image| classify_paid_image(&image, active))
 }
 
 #[cfg(not(windows))]
@@ -1508,7 +1691,40 @@ fn should_route_free_port_to_paid(
     app: Option<crate::paid::PaidApp>,
     active: &[crate::paid::PaidApp],
 ) -> Option<crate::paid::PaidApp> {
-    app.filter(|a| active.contains(a))
+    app.filter(|a| !a.is_browser() && active.contains(a))
+}
+
+fn parse_private_ipv4_host(host: &str) -> Option<std::net::Ipv4Addr> {
+    host.parse::<std::net::Ipv4Addr>()
+        .ok()
+        .filter(|ip| ip.is_private())
+}
+
+fn serve_paid_private_direct(
+    mut client: TcpStream,
+    ip: std::net::Ipv4Addr,
+    port: u16,
+    http: Option<&[u8]>,
+) {
+    let addr = std::net::SocketAddr::from((ip, port));
+    let mut upstream = match TcpStream::connect_timeout(&addr, DIRECT_OPEN_BUDGET) {
+        Ok(stream) => stream,
+        Err(error) => {
+            crate::dns_forwarder::log_proxy(&format!("PAID private direct {addr}: {error}"));
+            client.write_all(RESP_BAD_GATEWAY).ok();
+            return;
+        }
+    };
+    let write_res = match http {
+        None => client.write_all(RESP_ESTABLISHED),
+        Some(head) => upstream.write_all(head),
+    };
+    if let Err(error) = write_res {
+        crate::dns_forwarder::log_proxy(&format!("PAID private direct {addr}: {error}"));
+        client.write_all(RESP_BAD_GATEWAY).ok();
+        return;
+    }
+    splice(client, upstream);
 }
 
 fn forward_paid(
@@ -1527,8 +1743,14 @@ fn forward_paid(
     #[cfg(not(windows))]
     let _ = active;
     client.set_read_timeout(None).ok();
+    if let Some(ip) = parse_private_ipv4_host(host) {
+        serve_paid_private_direct(client, ip, port, http);
+        return;
+    }
     if let Ok(peer) = client.try_clone() {
-        if let Err(error) = crate::paid::serve(peer, host, port, http, app) {
+        if let Err(error) = crate::paid::serve(peer, host, port, http, || {
+            cfg!(test) || app.map_or_else(crate::paid::enabled, crate::paid::is_app_active)
+        }) {
             if !error.starts_with("PAID отказ") && !error.starts_with("Телеметрия заблокирована") {
                 crate::dns_forwarder::log_proxy(&error);
             }
@@ -1550,13 +1772,140 @@ fn serve(mut client: TcpStream, _if_index: u32) {
         Request::Gone => return,
     };
     let active = crate::paid::active_apps();
-    if let Some(paid_app) =
-        should_route_free_port_to_paid(detect_paid_app(&client, &active), &active)
-    {
+    let app = detect_paid_app(&client, &active);
+    if app.is_some_and(|app| app.is_browser() && active.contains(&app)) {
+        client.write_all(RESP_BAD_GATEWAY).ok();
+        return;
+    }
+    if let Some(paid_app) = should_route_free_port_to_paid(app, &active) {
         forward_paid(client, &host, port, None, Some(paid_app), &active);
         return;
     }
     serve_free_connect(client, &host, port);
+}
+
+/// The Linux web app owns this short-lived listener. Do not classify all Chrome
+/// processes as Gemini or change routing for clients of the normal FREE port.
+#[cfg(target_os = "linux")]
+pub(crate) fn serve_gemini_free(mut client: TcpStream, session: &crate::gemini_linux::FreeSession) {
+    client.set_read_timeout(Some(REQUEST_IDLE)).ok();
+    let host = match read_request(&mut client, false) {
+        Request::Connect(host, 443) if gemini_origin(&host) => host.trim_end_matches('.').to_ascii_lowercase(),
+        Request::Gone => return,
+        _ => {
+            client.write_all(RESP_NOT_ALLOWED).ok();
+            return;
+        }
+    };
+    serve_gemini_free_host(client, host, session);
+}
+
+/// A regular Chrome profile shares its network stack with unrelated tabs.
+/// Enforce the PAC's narrower host list independently at the loopback listener.
+#[cfg(target_os = "linux")]
+pub(crate) fn serve_gemini_tab(
+    mut client: TcpStream,
+    free: Option<&crate::gemini_linux::FreeSession>,
+) -> io::Result<()> {
+    client.set_read_timeout(Some(REQUEST_IDLE))?;
+    client.set_write_timeout(Some(REQUEST_IDLE))?;
+    let host = match read_request(&mut client, false) {
+        Request::Connect(host, 443) => crate::gemini_linux::tab::destination(&host),
+        Request::Gone => return Ok(()),
+        _ => None,
+    };
+    let Some(host) = host else {
+        return client.write_all(RESP_NOT_ALLOWED);
+    };
+    client.set_read_timeout(None)?;
+    client.set_write_timeout(None)?;
+    match free {
+        Some(session) => serve_gemini_free_host(client, host.to_string(), session),
+        None => {
+            if crate::paid::serve(client.try_clone()?, host, 443, None, || true).is_err() {
+                client.write_all(RESP_BAD_GATEWAY)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn serve_gemini_free_host(
+    mut client: TcpStream,
+    host: String,
+    session: &crate::gemini_linux::FreeSession,
+) {
+    client.set_read_timeout(None).ok();
+    if let Some(bridge) = session.windows() {
+        // This is an explicit FREE route. Never silently use a different
+        // network when the user's Windows proxy or WSL interop is unavailable.
+        if bridge.forward(&client, &host).is_err() {
+            client.write_all(RESP_BAD_GATEWAY).ok();
+        }
+        return;
+    }
+    if upstream::available() {
+        client = match open_own_proxy(client, &host, 443) {
+            Ok(()) => return,
+            Err(client) => client,
+        };
+    }
+    if crate::settings::group_proxy_enabled() {
+        // A configured group must carry the session and its sign-in together.
+        if let Err(mut client) = crate::group::tunnel(client, &host, true) {
+            client.write_all(RESP_BAD_GATEWAY).ok();
+        }
+        return;
+    }
+    if is_gate_host(&host) {
+        // These three names may resolve to our own loopback listeners.
+        serve_free_connect(client, &host, 443);
+        return;
+    }
+    if host == crate::gemini_linux::STATIC_HOST {
+        while session.asset().is_none() && session.warming() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(ip) = session.asset() {
+            if let Ok(stream) = crate::net::connect((ip, 443).into(), DIRECT_OPEN_BUDGET, 0) {
+                if client.write_all(RESP_ESTABLISHED).is_ok() {
+                    splice(client, stream);
+                }
+                return;
+            }
+            session.asset_failed(ip);
+        }
+    } else if is_gemini_web_host(&host) {
+        while !direct_usable(&host) && session.warming() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if direct_usable(&host) {
+            client = match try_direct(client, &host, 443) {
+                Ok(()) => return,
+                Err(client) => client,
+            };
+        }
+    }
+    // A normal web origin can be reached over the user's network even if no
+    // DNS provider substitutes it. This is FREE only, never a PAID fallback.
+    tunnel(client, &host, 443);
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn gemini_origin(host: &str) -> bool {
+    let h = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    if h.len() > 253 || !h.split('.').all(|label| {
+        (1..=63).contains(&label.len()) && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    }) {
+        return false;
+    }
+    is_google_domain(&h)
+        || is_gemini_web_host(&h)
+        || ["recaptcha.net", "ytimg.com", "googlevideo.com", "youtube.com", "ggpht.com"]
+            .iter()
+            .any(|suffix| h == *suffix || h.ends_with(&format!(".{suffix}")))
 }
 
 fn serve_free_connect(mut client: TcpStream, host: &str, port: u16) {
@@ -1576,12 +1925,35 @@ fn serve_free_connect(mut client: TcpStream, host: &str, port: u16) {
         return;
     }
 
-    if port == 443 && is_antigravity_support_host(host) && crate::settings::group_proxy_enabled() {
-        if let Err(mut client) = crate::group::tunnel(client, host, false) {
-            crate::dns_forwarder::log_proxy(&format!(
-                "Antigravity FREE: маршрут группы недоступен для {host}"
-            ));
-            client.write_all(RESP_BAD_GATEWAY).ok();
+    if port == 443 && is_antigravity_support_host(host) {
+        let mut c = match try_own_proxy(client, host, port) {
+            Ok(()) => return,
+            Err(returned) => returned,
+        };
+        if crate::settings::group_proxy_enabled() {
+            c = match crate::group::tunnel(c, host, false) {
+                Ok(()) => return,
+                Err(returned) => {
+                    crate::dns_forwarder::log_proxy(&format!(
+                        "Antigravity FREE: маршрут группы недоступен для {host} — пробуем напрямую"
+                    ));
+                    returned
+                }
+            };
+        }
+        c.set_read_timeout(None).ok();
+        match connect_bounded(host, port, TUNNEL_OPEN_BUDGET) {
+            Ok(upstream) => {
+                if c.write_all(RESP_ESTABLISHED).is_ok() {
+                    splice(c, upstream);
+                }
+            }
+            Err(err) => {
+                crate::dns_forwarder::log_proxy(&format!(
+                    "Antigravity FREE: прямой туннель к {host}:{port} не открылся: {err}"
+                ));
+                c.write_all(RESP_BAD_GATEWAY).ok();
+            }
         }
         return;
     }
@@ -1836,6 +2208,46 @@ fn bind_from_slot(
 /// bypass back within a minute, without a restart (P53).
 pub const REBIND_EVERY: Duration = Duration::from_secs(60);
 
+fn reclassify_wfp_blocker(blocker: &mut crate::gate::Blocker) {
+    #[cfg(windows)]
+    {
+        if blocker.cause != "denied" {
+            return;
+        }
+        let Some(port) = blocker
+            .addr
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+        else {
+            return;
+        };
+        match crate::paid_windows::diagnose_wfp_listener_block(port) {
+            crate::paid_windows::WfpBlockDiagnosis::StaleAppId => {
+                blocker.cause = "wfp_stale".to_string();
+            }
+            crate::paid_windows::WfpBlockDiagnosis::LegacyPolicyOnPort => {
+                blocker.cause = "wfp_or_denied".to_string();
+            }
+            crate::paid_windows::WfpBlockDiagnosis::None => {}
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = blocker;
+}
+
+fn blocker_cause_text(cause: &str, by: &str) -> String {
+    match cause {
+        "held" if !by.is_empty() => format!("порт занят программой {by}"),
+        "held" => "порт занят другой программой".to_string(),
+        "reserved" => "порт зарезервирован Windows".to_string(),
+        "denied" => "доступ запрещён — антивирус или файрвол".to_string(),
+        "wfp_stale" => "устарели правила PAID (сменился том Windows) — нажмите «Починить»".to_string(),
+        "wfp_or_denied" => "доступ запрещён правилами PAID (WFP) или антивирусом — нажмите «Починить»".to_string(),
+        _ => "причина не определена".to_string(),
+    }
+}
+
 /// Runs the proxy until the process ends. Never returns while the socket holds;
 /// while it cannot be had, says why (`gate::set_blocker`) and keeps trying.
 pub fn run(if_index: u32) -> Result<(), String> {
@@ -1852,21 +2264,15 @@ pub fn run(if_index: u32) -> Result<(), String> {
                 }
                 break listener;
             }
-            Err(blocker) => {
+            Err(mut blocker) => {
+                reclassify_wfp_blocker(&mut blocker);
                 // Logged when the reason changes, not every minute.
                 if said.as_ref() != Some(&blocker) {
                     crate::dns_forwarder::log_proxy(&format!(
                         "not started: не занять {} — {} ({})",
                         blocker.addr,
                         blocker.error,
-                        match blocker.cause.as_str() {
-                            "held" if !blocker.by.is_empty() =>
-                                format!("порт занят программой {}", blocker.by),
-                            "held" => "порт занят другой программой".to_string(),
-                            "reserved" => "порт зарезервирован Windows".to_string(),
-                            "denied" => "доступ запрещён — антивирус или файрвол".to_string(),
-                            _ => "причина не определена".to_string(),
-                        }
+                        blocker_cause_text(&blocker.cause, &blocker.by)
                     ));
                     said = Some(blocker.clone());
                 }
@@ -1891,7 +2297,109 @@ pub fn run(if_index: u32) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub fn run_paid() -> Result<(), String> {
+    use std::fs::{File, OpenOptions};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    fn listen() -> io::Result<(UnixListener, File)> {
+        let uid = unsafe { libc::geteuid() };
+        let dir = crate::paid_linux::runtime_dir()?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.join("agunlocker-paid.lock"))?;
+        if !lock.metadata()?.is_file() {
+            return Err(io::Error::new(ErrorKind::InvalidData, "invalid PAID socket lock"));
+        }
+        lock.try_lock().map_err(io::Error::from)?;
+        let path = dir.join("agunlocker-paid.sock");
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_socket() && metadata.uid() == uid => {
+                match UnixStream::connect(&path) {
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            ErrorKind::AddrInUse,
+                            "PAID socket is already listening",
+                        ))
+                    }
+                    Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+                        std::fs::remove_file(&path)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    "PAID socket path is occupied",
+                ))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok((UnixListener::bind(path)?, lock))
+    }
+
+    fn serve(mut client: UnixStream) -> io::Result<()> {
+        serve_paid_linux(
+            &mut client,
+            UnixStream::try_clone,
+            UnixStream::set_read_timeout,
+            UnixStream::set_write_timeout,
+        )
+    }
+
+    let (listener, _lock) = listen().map_err(|error| error.to_string())?;
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                thread::spawn(move || {
+                    if let Err(error) = serve(stream) {
+                        if !matches!(error.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) {
+                            crate::dns_forwarder::log_proxy(&format!("PAID Unix socket: {error}"));
+                        }
+                    }
+                });
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn serve_paid_linux<T: crate::group::TunnelClient>(
+    client: &mut T,
+    clone: fn(&T) -> io::Result<T>,
+    read_timeout: fn(&T, Option<Duration>) -> io::Result<()>,
+    write_timeout: fn(&T, Option<Duration>) -> io::Result<()>,
+) -> io::Result<()> {
+    read_timeout(client, Some(REQUEST_IDLE))?;
+    write_timeout(client, Some(REQUEST_IDLE))?;
+    let (host, port, http) = match read_request(client, true) {
+        Request::Connect(host, port) => (host, port, None),
+        Request::Http(host, port, head) => (host, port, Some(head)),
+        Request::Malformed => return client.write_all(RESP_NOT_ALLOWED),
+        Request::Gone => return Ok(()),
+    };
+    read_timeout(client, None)?;
+    if let Err(error) = crate::paid::serve(clone(client)?, &host, port, http.as_deref(), || true) {
+        if !error.starts_with("PAID отказ") && !error.starts_with("Телеметрия заблокирована") {
+            crate::dns_forwarder::log_proxy(&error);
+        }
+        client.write_all(RESP_BAD_GATEWAY)?;
+    }
+    Ok(())
+}
+
 /// Runs the dedicated PAID loopback proxy on `paid_port()` (default 53130).
+#[cfg(not(target_os = "linux"))]
 pub fn run_paid() -> Result<(), String> {
     let mut said: Option<crate::gate::Blocker> = None;
     let listener = loop {
@@ -1918,10 +2426,12 @@ pub fn run_paid() -> Result<(), String> {
                         "локальный прокси PAID поднялся на порту {}",
                         paid_port()
                     ));
+                    crate::gate::set_blocker("paid_proxy", None);
                 }
                 break listener;
             }
-            Err(blocker) => {
+            Err(mut blocker) => {
+                reclassify_wfp_blocker(&mut blocker);
                 let wait = if reserved_port.is_some() && blocker.cause == "held" {
                     Duration::from_secs(3)
                 } else {
@@ -1929,11 +2439,14 @@ pub fn run_paid() -> Result<(), String> {
                 };
                 if said.as_ref() != Some(&blocker) {
                     crate::dns_forwarder::log_proxy(&format!(
-                        "paid proxy not started: не занять {} — {}",
-                        blocker.addr, blocker.error
+                        "paid proxy not started: не занять {} — {} ({})",
+                        blocker.addr,
+                        blocker.error,
+                        blocker_cause_text(&blocker.cause, &blocker.by)
                     ));
-                    said = Some(blocker);
+                    said = Some(blocker.clone());
                 }
+                crate::gate::set_blocker("paid_proxy", Some(blocker));
                 thread::sleep(wait);
             }
         }
@@ -1980,6 +2493,164 @@ pub(crate) fn is_desktop_proxy_client(image: &std::path::Path) -> bool {
             .is_some_and(|name| name.eq_ignore_ascii_case("resources"))
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaidClientDecision {
+    Allow(crate::paid::PaidApp),
+    FreeFallback,
+    Deny,
+}
+
+#[cfg(windows)]
+fn authorize_paid_pid_with<F>(
+    pid: u32,
+    active: &[crate::paid::PaidApp],
+    mut lookup: F,
+) -> PaidClientDecision
+where
+    F: FnMut(u32) -> Option<(PathBuf, Option<u32>, Option<u64>)>,
+{
+    use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop};
+    if active.iter().all(|a| a.is_browser()) {
+        return PaidClientDecision::Deny;
+    }
+    let Some((image, parent_pid, created)) = lookup(pid) else {
+        return PaidClientDecision::Deny;
+    };
+    match classify_paid_image(&image, active) {
+        Some(app) if app.is_browser() => return PaidClientDecision::Deny,
+        Some(app) if active.contains(&app) => return PaidClientDecision::Allow(app),
+        Some(AntigravityDesktop | AntigravityCli) => return PaidClientDecision::FreeFallback,
+        Some(_) => return PaidClientDecision::Deny,
+        None => {}
+    }
+
+    const MAX_ANCESTOR_DEPTH: usize = 12;
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(pid);
+    let mut next_pid = parent_pid;
+    let mut child_created = created;
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        let Some(ppid) = next_pid.filter(|&p| p != 0) else {
+            break;
+        };
+        if !visited.insert(ppid) {
+            break;
+        }
+        let Some((p_image, p_parent, p_created)) = lookup(ppid) else {
+            break;
+        };
+        if let (Some(pc), Some(cc)) = (p_created, child_created) {
+            if pc > cc {
+                break;
+            }
+        }
+        match classify_paid_image(&p_image, active) {
+            Some(app) if app.is_browser() => return PaidClientDecision::Deny,
+            Some(app) if active.contains(&app) => return PaidClientDecision::Allow(app),
+            Some(_) => return PaidClientDecision::Deny,
+            None => {
+                next_pid = p_parent;
+                child_created = p_created;
+            }
+        }
+    }
+    PaidClientDecision::Deny
+}
+
+#[cfg(windows)]
+fn authorize_paid_client(
+    client: &TcpStream,
+    active: &[crate::paid::PaidApp],
+) -> (PaidClientDecision, Option<(u32, Option<PathBuf>)>) {
+    use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop};
+    let Some(pid) = crate::portcheck::client_pid(client) else {
+        return (PaidClientDecision::Deny, None);
+    };
+    let image = crate::portcheck::process_image(pid);
+    if active.iter().all(|a| a.is_browser()) {
+        return (PaidClientDecision::Deny, Some((pid, image)));
+    }
+    let Some(ref img) = image else {
+        return (PaidClientDecision::Deny, Some((pid, None)));
+    };
+    match classify_paid_image(img, active) {
+        Some(app) if app.is_browser() => return (PaidClientDecision::Deny, Some((pid, image))),
+        Some(app) if active.contains(&app) => {
+            return (PaidClientDecision::Allow(app), Some((pid, image)));
+        }
+        Some(AntigravityDesktop | AntigravityCli) => {
+            return (PaidClientDecision::FreeFallback, Some((pid, image)));
+        }
+        Some(_) => return (PaidClientDecision::Deny, Some((pid, image))),
+        None => {}
+    }
+
+    let parents = crate::portcheck::parent_pid_map();
+    let decision = authorize_paid_pid_with(pid, active, |id| {
+        let img = if id == pid {
+            image.clone()
+        } else {
+            crate::portcheck::process_image(id)
+        }?;
+        let ppid = parents.get(&id).copied();
+        let created = crate::portcheck::process_creation_time(id);
+        Some((img, ppid, created))
+    });
+    (decision, Some((pid, image)))
+}
+
+#[cfg(windows)]
+fn log_blocked_paid_client(info: Option<(u32, Option<PathBuf>)>, host: &str, port: u16) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    const BLOCKED_LOG_COOLDOWN: Duration = Duration::from_secs(60);
+    const MAX_LOG_KEYS: usize = 128;
+    static SEEN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+    let (pid_text, name, key) = match info {
+        Some((pid, Some(path))) => {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            (pid.to_string(), name, normalize_windows_path(&path))
+        }
+        Some((pid, None)) => (pid.to_string(), "unknown".to_string(), "unknown".to_string()),
+        None => ("?".to_string(), "unknown".to_string(), "unknown".to_string()),
+    };
+
+    let now = Instant::now();
+    let map = SEEN.get_or_init(|| Mutex::new(HashMap::new()));
+    let should_log = if let Ok(mut guard) = map.lock() {
+        if let Some(prev) = guard.get(&key) {
+            if now.duration_since(*prev) < BLOCKED_LOG_COOLDOWN {
+                false
+            } else {
+                guard.insert(key, now);
+                true
+            }
+        } else {
+            if guard.len() >= MAX_LOG_KEYS {
+                guard.retain(|_, ts| now.duration_since(*ts) < BLOCKED_LOG_COOLDOWN);
+            }
+            if guard.len() < MAX_LOG_KEYS {
+                guard.insert(key, now);
+            }
+            true
+        }
+    } else {
+        true
+    };
+
+    if should_log {
+        crate::dns_forwarder::log_proxy(&format!(
+            "PAID отказ: процесс не в списке разрешённых ({name}, pid={pid_text}) -> {host}:{port}"
+        ));
+    }
+}
+
+#[cfg(windows)]
 fn serve_paid(mut client: TcpStream) {
     client.set_read_timeout(Some(REQUEST_IDLE)).ok();
     let (host, port, http) = match read_request(&mut client, true) {
@@ -1991,16 +2662,50 @@ fn serve_paid(mut client: TcpStream) {
         }
         Request::Gone => return,
     };
-    use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, ChatGptDesktop, CodexCli};
+    let active = crate::paid::active_apps();
+    let (decision, info) = authorize_paid_client(&client, &active);
+    match decision {
+        PaidClientDecision::Allow(app) => {
+            forward_paid(client, &host, port, http.as_deref(), Some(app), &active);
+        }
+        PaidClientDecision::FreeFallback if http.is_none() => {
+            serve_free_connect(client, &host, port);
+        }
+        PaidClientDecision::FreeFallback => {
+            client.write_all(RESP_BAD_GATEWAY).ok();
+        }
+        PaidClientDecision::Deny => {
+            log_blocked_paid_client(info, &host, port);
+            client.write_all(RESP_BAD_GATEWAY).ok();
+        }
+    }
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+fn serve_paid(mut client: TcpStream) {
+    client.set_read_timeout(Some(REQUEST_IDLE)).ok();
+    let (host, port, http) = match read_request(&mut client, true) {
+        Request::Connect(host, port) => (host, port, None),
+        Request::Http(host, port, head) => (host, port, Some(head)),
+        Request::Malformed => {
+            client.write_all(RESP_NOT_ALLOWED).ok();
+            return;
+        }
+        Request::Gone => return,
+    };
+    use crate::paid::PaidApp::{
+        AntigravityCli, AntigravityDesktop, ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli,
+    };
     // CLI and VS Code can keep the shared environment on this port after
     // Desktop opts out. The connecting process is what identifies Desktop/CLI.
     let active = crate::paid::active_apps();
     let app = detect_paid_app(&client, &active);
-    let disabled_openai_client = matches!(
+    let disabled_non_ag_client = matches!(
         app,
-        Some(client @ (CodexCli | ChatGptDesktop)) if !active.contains(&client)
+        Some(client @ (ClaudeCode | ClaudeDesktop | CodexCli | ChatGptDesktop))
+            if !active.contains(&client)
     );
-    if active.is_empty() || disabled_openai_client {
+    if active.iter().all(|a| a.is_browser()) || app.is_some_and(|a| a.is_browser()) || disabled_non_ag_client {
         client.write_all(RESP_BAD_GATEWAY).ok();
         return;
     }
@@ -2020,6 +2725,22 @@ fn serve_paid(mut client: TcpStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_private_ipv4_host_matches_only_rfc1918() {
+        for valid in ["10.1.2.3", "172.16.0.1", "172.31.255.254", "192.168.1.1"] {
+            assert!(parse_private_ipv4_host(valid).is_some(), "{valid}");
+        }
+        for rejected in [
+            "127.0.0.1",
+            "172.15.0.1",
+            "172.32.0.1",
+            "8.8.8.8",
+            "sheets.googleapis.com",
+        ] {
+            assert!(parse_private_ipv4_host(rejected).is_none(), "{rejected}");
+        }
+    }
 
     #[cfg(windows)]
     #[test]
@@ -2069,7 +2790,9 @@ mod tests {
 
     #[test]
     fn free_port_routes_active_paid_app_to_paid() {
-        use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop, ChatGptDesktop, CodexCli};
+        use crate::paid::PaidApp::{
+            AntigravityCli, AntigravityDesktop, ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli,
+        };
         assert_eq!(
             should_route_free_port_to_paid(Some(AntigravityDesktop), &[AntigravityDesktop]),
             Some(AntigravityDesktop)
@@ -2081,6 +2804,18 @@ mod tests {
         assert_eq!(
             should_route_free_port_to_paid(Some(ChatGptDesktop), &[ChatGptDesktop]),
             Some(ChatGptDesktop)
+        );
+        assert_eq!(
+            should_route_free_port_to_paid(Some(ClaudeDesktop), &[ClaudeDesktop]),
+            Some(ClaudeDesktop)
+        );
+        assert_eq!(
+            should_route_free_port_to_paid(Some(ClaudeCode), &[ClaudeCode]),
+            Some(ClaudeCode)
+        );
+        assert_eq!(
+            should_route_free_port_to_paid(Some(ClaudeDesktop), &[ClaudeCode]),
+            None
         );
         assert_eq!(
             should_route_free_port_to_paid(Some(AntigravityDesktop), &[CodexCli]),
@@ -2111,6 +2846,384 @@ mod tests {
         assert!(!is_antigravity_cli_client(Path::new(
             r"C:\Users\User\.gemini\bin\agy.exe"
         )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paid_client_authorization_covers_all_apps_children_and_blocks() {
+        use crate::paid::PaidApp::{
+            AntigravityCli, AntigravityCliWsl, AntigravityDesktop, AntigravityIde,
+            AntigravityVscode, ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli, GeminiDesktop,
+        };
+        use std::collections::HashMap;
+
+        let all_non_browser = [
+            AntigravityDesktop,
+            AntigravityIde,
+            AntigravityCli,
+            AntigravityCliWsl,
+            AntigravityVscode,
+            ClaudeCode,
+            ClaudeDesktop,
+            CodexCli,
+            ChatGptDesktop,
+            GeminiDesktop,
+        ];
+        let wsl_bridge = std::env::current_exe().unwrap_or_else(|_| {
+            PathBuf::from(r"C:\ProgramData\AntigravityUnlocker\ag_unlocker.exe")
+        });
+        let codex_path = std::env::var_os("USERPROFILE")
+            .map(|h| PathBuf::from(h).join(r".codex\packages\standalone\codex.exe"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Users\User\.codex\packages\standalone\codex.exe"));
+
+        // 1. All 10 non-browser PaidApp variants allowed when active.
+        let app_paths = [
+            (
+                AntigravityDesktop,
+                PathBuf::from(r"C:\Apps\Antigravity\Resources\bin\language_server.exe"),
+            ),
+            (
+                AntigravityIde,
+                PathBuf::from(
+                    r"C:\Apps\Antigravity IDE\resources\app\extensions\antigravity\bin\language_server.exe",
+                ),
+            ),
+            (
+                AntigravityCli,
+                PathBuf::from(r"C:\Users\User\AppData\Local\agy\bin\agy.exe"),
+            ),
+            (AntigravityCliWsl, wsl_bridge),
+            (
+                AntigravityVscode,
+                PathBuf::from(
+                    r"C:\Users\User\.vscode\extensions\google.antigravity-1.0.0\bin\language_server.exe",
+                ),
+            ),
+            (
+                ClaudeCode,
+                PathBuf::from(r"C:\Users\User\.local\bin\claude.exe"),
+            ),
+            (
+                ClaudeDesktop,
+                PathBuf::from(
+                    r"C:\Program Files\WindowsApps\AnthropicPBC.Claude_1.0.0.0_x64__pzs8sxrjxfjjc\app\Claude.exe",
+                ),
+            ),
+            (CodexCli, codex_path.clone()),
+            (
+                ChatGptDesktop,
+                PathBuf::from(
+                    r"C:\Program Files\WindowsApps\OpenAI.ChatGPT-Desktop_1.0.0.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
+                ),
+            ),
+            (
+                GeminiDesktop,
+                PathBuf::from(r"C:\Users\User\AppData\Local\Google\Gemini\Gemini.exe"),
+            ),
+        ];
+        for (app, path) in &app_paths {
+            let procs = HashMap::from([(100u32, (path.clone(), Some(10u32), Some(500u64)))]);
+            assert_eq!(
+                authorize_paid_pid_with(100, &all_non_browser, |pid| procs.get(&pid).cloned()),
+                PaidClientDecision::Allow(*app),
+                "expected Allow for {app:?} ({})",
+                path.display()
+            );
+        }
+        // npm Claude Code via node.exe when ClaudeCode is active.
+        let node_proc = HashMap::from([(
+            101u32,
+            (
+                PathBuf::from(r"C:\Program Files\nodejs\node.exe"),
+                Some(10u32),
+                Some(500u64),
+            ),
+        )]);
+        assert_eq!(
+            authorize_paid_pid_with(101, &[ClaudeCode], |pid| node_proc.get(&pid).cloned()),
+            PaidClientDecision::Allow(ClaudeCode)
+        );
+        // Shared .gemini\bin\agy.exe picks AntigravityIde when only IDE is active.
+        let shared_agy = HashMap::from([(
+            102u32,
+            (
+                PathBuf::from(r"C:\Users\User\.gemini\bin\agy.exe"),
+                Some(10u32),
+                Some(500u64),
+            ),
+        )]);
+        assert_eq!(
+            authorize_paid_pid_with(102, &[AntigravityIde], |pid| shared_agy.get(&pid).cloned()),
+            PaidClientDecision::Allow(AntigravityIde)
+        );
+        // Cockpit Tools helper maps to an active ChatGPT/Codex/Antigravity PAID app.
+        let cockpit_proc = HashMap::from([(
+            103u32,
+            (
+                PathBuf::from(r"C:\Users\User\AppData\Local\Cockpit Tools\cockpit-tools.exe"),
+                Some(10u32),
+                Some(500u64),
+            ),
+        )]);
+        assert_eq!(
+            authorize_paid_pid_with(103, &[ChatGptDesktop], |pid| cockpit_proc.get(&pid).cloned()),
+            PaidClientDecision::Allow(ChatGptDesktop)
+        );
+        assert_eq!(
+            authorize_paid_pid_with(103, &[CodexCli], |pid| cockpit_proc.get(&pid).cloned()),
+            PaidClientDecision::Allow(CodexCli)
+        );
+        assert_eq!(
+            authorize_paid_pid_with(103, &[ClaudeDesktop], |pid| cockpit_proc.get(&pid).cloned()),
+            PaidClientDecision::Deny
+        );
+
+        // 2. Child & grandchild processes allowed when ancestor is an active PaidApp.
+        let children = HashMap::from([
+            (
+                10u32,
+                (
+                    PathBuf::from(r"C:\Users\User\.local\bin\claude.exe"),
+                    Some(1u32),
+                    Some(100u64),
+                ),
+            ),
+            (
+                20u32,
+                (
+                    PathBuf::from(r"C:\Windows\System32\cmd.exe"),
+                    Some(10u32),
+                    Some(200u64),
+                ),
+            ),
+            (
+                30u32,
+                (
+                    PathBuf::from(r"C:\Python312\python.exe"),
+                    Some(20u32),
+                    Some(300u64),
+                ),
+            ),
+            (
+                40u32,
+                (
+                    PathBuf::from(r"C:\Apps\Antigravity IDE\Antigravity IDE.exe"),
+                    Some(1u32),
+                    Some(100u64),
+                ),
+            ),
+            (
+                41u32,
+                (
+                    PathBuf::from(r"C:\Program Files\Git\cmd\git.exe"),
+                    Some(40u32),
+                    Some(200u64),
+                ),
+            ),
+        ]);
+        assert_eq!(
+            authorize_paid_pid_with(30, &[ClaudeCode], |pid| children.get(&pid).cloned()),
+            PaidClientDecision::Allow(ClaudeCode)
+        );
+        assert_eq!(
+            authorize_paid_pid_with(41, &[AntigravityIde], |pid| children.get(&pid).cloned()),
+            PaidClientDecision::Allow(AntigravityIde)
+        );
+
+        // 3. PID-reuse guard: parent_created > child_created is denied.
+        let reused_pid = HashMap::from([
+            (
+                10u32,
+                (
+                    PathBuf::from(r"C:\Users\User\.local\bin\claude.exe"),
+                    Some(1u32),
+                    Some(999u64),
+                ),
+            ),
+            (
+                30u32,
+                (
+                    PathBuf::from(r"C:\Python312\python.exe"),
+                    Some(10u32),
+                    Some(300u64),
+                ),
+            ),
+        ]);
+        assert_eq!(
+            authorize_paid_pid_with(30, &[ClaudeCode], |pid| reused_pid.get(&pid).cloned()),
+            PaidClientDecision::Deny
+        );
+
+        // 4. Browsers denied directly and when spawned as children of an active PaidApp.
+        // 5. Child of a browser spawned by an active PaidApp is also denied.
+        let browser_tree = HashMap::from([
+            (
+                10u32,
+                (
+                    PathBuf::from(r"C:\Apps\Antigravity IDE\Antigravity IDE.exe"),
+                    Some(1u32),
+                    Some(100u64),
+                ),
+            ),
+            (
+                50u32,
+                (
+                    PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                    Some(10u32),
+                    Some(200u64),
+                ),
+            ),
+            (
+                51u32,
+                (
+                    PathBuf::from(r"C:\Program Files\Mozilla Firefox\firefox.exe"),
+                    Some(10u32),
+                    Some(200u64),
+                ),
+            ),
+            (
+                52u32,
+                (
+                    PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+                    Some(10u32),
+                    Some(200u64),
+                ),
+            ),
+            (
+                53u32,
+                (
+                    PathBuf::from(r"C:\Tools\helper.exe"),
+                    Some(50u32),
+                    Some(300u64),
+                ),
+            ),
+        ]);
+        for browser_pid in [50u32, 51u32, 52u32, 53u32] {
+            assert_eq!(
+                authorize_paid_pid_with(browser_pid, &[AntigravityIde], |pid| {
+                    browser_tree.get(&pid).cloned()
+                }),
+                PaidClientDecision::Deny
+            );
+        }
+
+        // 6. Disabled known PaidApp and its children are denied.
+        let disabled_tree = HashMap::from([
+            (
+                60u32,
+                (
+                    PathBuf::from(
+                        r"C:\Program Files\WindowsApps\AnthropicPBC.Claude_1.0.0.0_x64__pzs8sxrjxfjjc\app\Claude.exe",
+                    ),
+                    Some(1u32),
+                    Some(100u64),
+                ),
+            ),
+            (
+                61u32,
+                (
+                    PathBuf::from(r"C:\Python312\python.exe"),
+                    Some(60u32),
+                    Some(200u64),
+                ),
+            ),
+        ]);
+        assert_eq!(
+            authorize_paid_pid_with(60, &[CodexCli], |pid| disabled_tree.get(&pid).cloned()),
+            PaidClientDecision::Deny
+        );
+        assert_eq!(
+            authorize_paid_pid_with(61, &[CodexCli], |pid| disabled_tree.get(&pid).cloned()),
+            PaidClientDecision::Deny
+        );
+
+        // 7. Disabled AntigravityDesktop / AntigravityCli returns FreeFallback.
+        let disabled_ag = HashMap::from([
+            (
+                70u32,
+                (
+                    PathBuf::from(r"C:\Apps\Antigravity\Resources\bin\language_server.exe"),
+                    Some(1u32),
+                    Some(100u64),
+                ),
+            ),
+            (
+                71u32,
+                (
+                    PathBuf::from(r"C:\Users\User\AppData\Local\agy\bin\agy.exe"),
+                    Some(1u32),
+                    Some(100u64),
+                ),
+            ),
+        ]);
+        assert_eq!(
+            authorize_paid_pid_with(70, &[CodexCli], |pid| disabled_ag.get(&pid).cloned()),
+            PaidClientDecision::FreeFallback
+        );
+        assert_eq!(
+            authorize_paid_pid_with(71, &[CodexCli], |pid| disabled_ag.get(&pid).cloned()),
+            PaidClientDecision::FreeFallback
+        );
+
+        // 8. Unrelated third-party apps under explorer.exe are denied.
+        let third_party = HashMap::from([
+            (
+                1u32,
+                (
+                    PathBuf::from(r"C:\Windows\explorer.exe"),
+                    Some(0u32),
+                    Some(50u64),
+                ),
+            ),
+            (
+                80u32,
+                (
+                    PathBuf::from(r"C:\Users\User\AppData\Roaming\Telegram Desktop\Telegram.exe"),
+                    Some(1u32),
+                    Some(100u64),
+                ),
+            ),
+            (
+                81u32,
+                (
+                    PathBuf::from(r"C:\Windows\System32\curl.exe"),
+                    Some(1u32),
+                    Some(100u64),
+                ),
+            ),
+        ]);
+        assert_eq!(
+            authorize_paid_pid_with(80, &all_non_browser, |pid| third_party.get(&pid).cloned()),
+            PaidClientDecision::Deny
+        );
+        assert_eq!(
+            authorize_paid_pid_with(81, &all_non_browser, |pid| third_party.get(&pid).cloned()),
+            PaidClientDecision::Deny
+        );
+
+        // 9. Parent-PID cycle terminates safely and returns Deny.
+        let cyclic = HashMap::from([
+            (
+                90u32,
+                (
+                    PathBuf::from(r"C:\Tools\a.exe"),
+                    Some(91u32),
+                    Some(100u64),
+                ),
+            ),
+            (
+                91u32,
+                (
+                    PathBuf::from(r"C:\Tools\b.exe"),
+                    Some(90u32),
+                    Some(100u64),
+                ),
+            ),
+        ]);
+        assert_eq!(
+            authorize_paid_pid_with(90, &all_non_browser, |pid| cyclic.get(&pid).cloned()),
+            PaidClientDecision::Deny
+        );
     }
 
     /// Live: what the direct route would dial for each gate host - on Linux the
@@ -2393,5 +3506,39 @@ mod tests {
             assert_eq!(b.cause, "held");
         }
         assert!(b.addr.ends_with(&format!(":{held}")));
+    }
+
+    #[test]
+    fn antigravity_support_host_matches_oauth_and_rejects_unrelated() {
+        assert!(is_antigravity_support_host("oauth2.googleapis.com"));
+        assert!(is_antigravity_support_host("WWW.GOOGLEAPIS.COM"));
+        assert!(is_antigravity_support_host("Accounts.Google.Com"));
+        assert!(!is_antigravity_support_host("example.com"));
+        assert!(!is_antigravity_support_host("cloudcode-pa.googleapis.com"));
+    }
+
+    #[test]
+    fn country_google_accounts_hosts_match_gemini_auth_and_google_domain() {
+        for host in [
+            "accounts.google.ru",
+            "accounts.google.de",
+            "accounts.google.nl",
+            "accounts.google.co.uk",
+            "accounts.google.com.tr",
+            "Accounts.Google.Ru.",
+        ] {
+            assert!(is_gemini_auth_host(host), "{host} should be auth host");
+            assert!(is_google_domain(host), "{host} should be google domain");
+        }
+        for bad in [
+            "accounts.google.evil.com",
+            "accounts.google.12",
+            "evil.accounts.google.ru",
+            "accounts.google.com.evil",
+            "www.google.ru",
+        ] {
+            assert!(!is_gemini_auth_host(bad), "{bad} must not be auth host");
+            assert!(!is_google_domain(bad), "{bad} must not be google domain");
+        }
     }
 }

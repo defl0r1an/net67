@@ -4,8 +4,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustls::{ClientConfig, ClientConnection};
@@ -41,7 +43,7 @@ const ROUTE_RESOLVERS: [crate::doh::Endpoint; 2] = [
     },
 ];
 const PORTS: [u16; 2] = [443, 8443];
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
 // The gateway can retry Store calls (2 * 4 s + 250 ms) plus semaphore wait.
 const API_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -117,6 +119,153 @@ pub fn next_conn_id() -> String {
 pub struct Device {
     pub code: String,
     proof: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredDevice {
+    code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof_dpapi: Option<String>,
+}
+
+#[cfg(windows)]
+mod dpapi {
+    use std::ptr;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            data_descr: *const u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut core::ffi::c_void,
+            prompt_struct: *mut core::ffi::c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            data_descr: *mut *mut u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut core::ffi::c_void,
+            prompt_struct: *mut core::ffi::c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    const CRYPTPROTECT_LOCAL_MACHINE: u32 = 0x4;
+
+    fn entropy_bytes() -> Vec<u8> {
+        obfstr::obfstr! { let salt = "AIU-PAID-DPAPI-v1"; }
+        format!("{salt}\n{}", crate::hwid::pc_code()).into_bytes()
+    }
+
+    pub(super) fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let mut entropy = entropy_bytes();
+        let in_blob = DataBlob {
+            cb_data: u32::try_from(plain.len()).map_err(|_| "DPAPI input too large")?,
+            pb_data: plain.as_ptr() as *mut u8,
+        };
+        let ent_blob = DataBlob {
+            cb_data: u32::try_from(entropy.len()).map_err(|_| "DPAPI entropy too large")?,
+            pb_data: entropy.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                ptr::null(),
+                &ent_blob,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "DPAPI protect failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let out = if out_blob.cb_data > 0 && !out_blob.pb_data.is_null() {
+            unsafe {
+                std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+            }
+        } else {
+            Vec::new()
+        };
+        if !out_blob.pb_data.is_null() {
+            unsafe {
+                LocalFree(out_blob.pb_data.cast());
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let mut entropy = entropy_bytes();
+        let in_blob = DataBlob {
+            cb_data: u32::try_from(cipher.len()).map_err(|_| "DPAPI input too large")?,
+            pb_data: cipher.as_ptr() as *mut u8,
+        };
+        let ent_blob = DataBlob {
+            cb_data: u32::try_from(entropy.len()).map_err(|_| "DPAPI entropy too large")?,
+            pb_data: entropy.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                ptr::null_mut(),
+                &ent_blob,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "DPAPI unprotect failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let out = if out_blob.cb_data > 0 && !out_blob.pb_data.is_null() {
+            unsafe {
+                std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+            }
+        } else {
+            Vec::new()
+        };
+        if !out_blob.pb_data.is_null() {
+            unsafe {
+                LocalFree(out_blob.pb_data.cast());
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,22 +440,157 @@ impl Device {
         Self::load_from(&Self::path())
     }
 
-    fn load_from(path: &Path) -> Result<Self, String> {
-        let data = fs::read(path).map_err(|err| format!("Не найден код устройства: {err}"))?;
-        let device: Self = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
-        if device.code.len() != 12
-            || !device
-                .code
-                .bytes()
-                .all(|byte| CODE_ALPHABET.contains(&byte))
-            || device.proof.len() != 64
-            || !device
-                .proof
+    fn is_valid_code(code: &str) -> bool {
+        code.len() == 12 && code.bytes().all(|byte| CODE_ALPHABET.contains(&byte))
+    }
+
+    fn is_valid_proof(proof: &str) -> bool {
+        proof.len() == 64
+            && proof
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
+    }
+
+    fn encode_for_disk(&self) -> Result<Vec<u8>, String> {
+        #[cfg(windows)]
+        let stored = {
+            let blob = dpapi::protect(self.proof.as_bytes())?;
+            StoredDevice {
+                code: self.code.clone(),
+                proof: None,
+                proof_dpapi: Some(hex::encode(blob)),
+            }
+        };
+        #[cfg(not(windows))]
+        let stored = StoredDevice {
+            code: self.code.clone(),
+            proof: Some(self.proof.clone()),
+            proof_dpapi: None,
+        };
+        serde_json::to_vec(&stored).map_err(|err| err.to_string())
+    }
+
+    fn write_atomic_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+        let data = self.encode_for_disk()?;
+        let tmp = path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            &self.code[..self.code.len().min(4)]
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(target_os = "linux")]
+        options.mode(0o600);
+        let mut file = options.open(&tmp).map_err(|err| err.to_string())?;
+        let written = file.write_all(&data);
+        drop(file);
+        if let Err(error) = written {
+            fs::remove_file(&tmp).ok();
+            return Err(error.to_string());
+        }
+        if let Err(error) = fs::rename(&tmp, path) {
+            fs::remove_file(&tmp).ok();
+            return Err(error.to_string());
+        }
+        Ok(())
+    }
+
+    fn load_from(path: &Path) -> Result<Self, String> {
+        let data = Self::read_identity(path)
+            .map_err(|err| format!("Не удалось прочитать код устройства: {err}"))?;
+        let stored: StoredDevice = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
+        if !Self::is_valid_code(&stored.code) {
             return Err("Сохранённый код устройства повреждён".into());
         }
+
+        #[cfg(windows)]
+        {
+            if let Some(enc) = stored.proof_dpapi {
+                let cipher = hex::decode(&enc)
+                    .map_err(|_| "Сохранённый код устройства повреждён".to_string())?;
+                let plain = dpapi::unprotect(&cipher).map_err(|_| {
+                    "Сохранённый код устройства привязан к другому ПК или повреждён".to_string()
+                })?;
+                let proof = String::from_utf8(plain).map_err(|_| {
+                    "Сохранённый код устройства привязан к другому ПК или повреждён".to_string()
+                })?;
+                if !Self::is_valid_proof(&proof) {
+                    return Err("Сохранённый код устройства повреждён".into());
+                }
+                return Ok(Self {
+                    code: stored.code,
+                    proof,
+                });
+            }
+            if let Some(proof) = stored.proof {
+                if !Self::is_valid_proof(&proof) {
+                    return Err("Сохранённый код устройства повреждён".into());
+                }
+                let device = Self {
+                    code: stored.code,
+                    proof,
+                };
+                // Best-effort silent migration of legacy plaintext paid-device.json to DPAPI.
+                let _ = device.write_atomic_to(path);
+                return Ok(device);
+            }
+            Err("Сохранённый код устройства повреждён".into())
+        }
+
+        #[cfg(not(windows))]
+        {
+            if let Some(proof) = stored.proof {
+                if !Self::is_valid_proof(&proof) {
+                    return Err("Сохранённый код устройства повреждён".into());
+                }
+                return Ok(Self {
+                    code: stored.code,
+                    proof,
+                });
+            }
+            if stored.proof_dpapi.is_some() {
+                return Err("Сохранённый код устройства привязан к другому ПК".into());
+            }
+            Err("Сохранённый код устройства повреждён".into())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_identity(path: &Path) -> io::Result<Vec<u8>> {
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid device file owner or type",
+            ));
+        }
+        if metadata.mode() & 0o077 != 0 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
+        Ok(data)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn read_identity(path: &Path) -> io::Result<Vec<u8>> {
+        fs::read(path)
+    }
+
+    pub fn rotate() -> Result<Self, String> {
+        Self::rotate_at(&Self::path())
+    }
+
+    fn rotate_at(path: &Path) -> Result<Self, String> {
+        let device = Self::generate()?;
+        device.write_atomic_to(path)?;
         Ok(device)
     }
 
@@ -322,9 +606,19 @@ impl Device {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|err| err.to_string())?;
         }
-        let scratch = path.with_extension(format!("{}.tmp", std::process::id()));
-        let data = serde_json::to_vec(&device).map_err(|err| err.to_string())?;
-        fs::write(&scratch, data).map_err(|err| err.to_string())?;
+        let scratch = path.with_extension(format!("{}.{}.tmp", std::process::id(), device.code));
+        let data = device.encode_for_disk()?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(target_os = "linux")]
+        options.mode(0o600);
+        let mut file = options.open(&scratch).map_err(|err| err.to_string())?;
+        let written = file.write_all(&data);
+        drop(file);
+        if let Err(error) = written {
+            fs::remove_file(scratch).map_err(|cleanup| format!("{error}; {cleanup}"))?;
+            return Err(error.to_string());
+        }
         if let Err(error) = fs::hard_link(&scratch, path) {
             fs::remove_file(scratch).map_err(|cleanup| format!("{error}; {cleanup}"))?;
             if error.kind() == io::ErrorKind::AlreadyExists {
@@ -559,6 +853,7 @@ pub enum PaidGroup {
     Claude,
     Codex,
     Gemini,
+    Browsers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -566,25 +861,33 @@ pub enum PaidApp {
     AntigravityDesktop,
     AntigravityIde,
     AntigravityCli,
+    AntigravityCliWsl,
     AntigravityVscode,
     ClaudeCode,
     ClaudeDesktop,
     CodexCli,
     ChatGptDesktop,
     GeminiDesktop,
+    Chrome,
+    Firefox,
+    Edge,
 }
 
 impl PaidApp {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 13] = [
         Self::AntigravityDesktop,
         Self::AntigravityIde,
         Self::AntigravityCli,
+        Self::AntigravityCliWsl,
         Self::AntigravityVscode,
         Self::ClaudeCode,
         Self::ClaudeDesktop,
         Self::CodexCli,
         Self::ChatGptDesktop,
         Self::GeminiDesktop,
+        Self::Chrome,
+        Self::Firefox,
+        Self::Edge,
     ];
 
     pub fn id(self) -> &'static str {
@@ -592,12 +895,16 @@ impl PaidApp {
             Self::AntigravityDesktop => "antigravity-desktop",
             Self::AntigravityIde => "antigravity-ide",
             Self::AntigravityCli => "antigravity-cli",
+            Self::AntigravityCliWsl => "antigravity-cli-wsl",
             Self::AntigravityVscode => "antigravity-vscode",
             Self::ClaudeCode => "claude-code",
             Self::ClaudeDesktop => "claude-desktop",
             Self::CodexCli => "codex-cli",
             Self::ChatGptDesktop => "chatgpt-desktop",
             Self::GeminiDesktop => "gemini-desktop",
+            Self::Chrome => "google-chrome",
+            Self::Firefox => "mozilla-firefox",
+            Self::Edge => "microsoft-edge",
         }
     }
 
@@ -606,12 +913,16 @@ impl PaidApp {
             "antigravity-desktop" => Some(Self::AntigravityDesktop),
             "antigravity-ide" => Some(Self::AntigravityIde),
             "antigravity-cli" => Some(Self::AntigravityCli),
+            "antigravity-cli-wsl" => Some(Self::AntigravityCliWsl),
             "antigravity-vscode" => Some(Self::AntigravityVscode),
             "claude-code" => Some(Self::ClaudeCode),
             "claude-desktop" => Some(Self::ClaudeDesktop),
             "codex-cli" => Some(Self::CodexCli),
             "chatgpt-desktop" => Some(Self::ChatGptDesktop),
             "gemini-desktop" => Some(Self::GeminiDesktop),
+            "google-chrome" => Some(Self::Chrome),
+            "mozilla-firefox" => Some(Self::Firefox),
+            "microsoft-edge" => Some(Self::Edge),
             _ => None,
         }
     }
@@ -621,12 +932,16 @@ impl PaidApp {
             Self::AntigravityDesktop => "Antigravity 2.0",
             Self::AntigravityIde => "Antigravity IDE",
             Self::AntigravityCli => "Antigravity CLI",
+            Self::AntigravityCliWsl => "Antigravity CLI (WSL)",
             Self::AntigravityVscode => "Antigravity для VS Code",
             Self::ClaudeCode => "Claude Code",
             Self::ClaudeDesktop => "Claude Desktop",
             Self::CodexCli => "Codex CLI",
             Self::ChatGptDesktop => "ChatGPT Desktop",
             Self::GeminiDesktop => "Gemini",
+            Self::Chrome => "Google Chrome",
+            Self::Firefox => "Mozilla Firefox",
+            Self::Edge => "Microsoft Edge",
         }
     }
 
@@ -635,10 +950,12 @@ impl PaidApp {
             Self::AntigravityDesktop
             | Self::AntigravityIde
             | Self::AntigravityCli
+            | Self::AntigravityCliWsl
             | Self::AntigravityVscode => PaidGroup::Antigravity,
             Self::ClaudeCode | Self::ClaudeDesktop => PaidGroup::Claude,
             Self::CodexCli | Self::ChatGptDesktop => PaidGroup::Codex,
             Self::GeminiDesktop => PaidGroup::Gemini,
+            Self::Chrome | Self::Firefox | Self::Edge => PaidGroup::Browsers,
         }
     }
 
@@ -646,23 +963,32 @@ impl PaidApp {
         self.group() == PaidGroup::Antigravity
     }
 
+    pub fn is_browser(self) -> bool {
+        self.group() == PaidGroup::Browsers
+    }
+
+    // The global PAID shortcut must never reroute ordinary browsing implicitly.
+    pub fn include_in_bulk(self) -> bool {
+        self.paid_implemented() && !self.is_browser()
+    }
+
     pub fn supports_free(self) -> bool {
         self.is_antigravity() || self == Self::GeminiDesktop
     }
 
     pub fn paid_implemented(self) -> bool {
-        matches!(
-            self,
+        match self {
+            Self::AntigravityCliWsl | Self::Chrome | Self::Firefox | Self::Edge => cfg!(windows),
             Self::AntigravityDesktop
-                | Self::AntigravityIde
-                | Self::AntigravityCli
-                | Self::AntigravityVscode
-                | Self::ClaudeCode
-                | Self::ClaudeDesktop
-                | Self::CodexCli
-                | Self::ChatGptDesktop
-                | Self::GeminiDesktop
-        )
+            | Self::AntigravityIde
+            | Self::AntigravityCli
+            | Self::AntigravityVscode
+            | Self::ClaudeCode
+            | Self::ClaudeDesktop
+            | Self::CodexCli
+            | Self::ChatGptDesktop
+            | Self::GeminiDesktop => true,
+        }
     }
 }
 
@@ -1086,13 +1412,10 @@ fn parse_dns_relays(query: &[u8], reply: &[u8]) -> Option<Vec<String>> {
     (!relays.is_empty()).then_some(relays)
 }
 
-fn query_dns_txt<T: Send + 'static>(
-    name: &str,
+fn query_dns_over_doh<T: Send + 'static>(
+    query: Vec<u8>,
     parser: impl Fn(&[u8], &[u8]) -> Option<T> + Send + Sync + 'static,
 ) -> Option<T> {
-    let mut query = crate::dns_client::build_query_for_type(name, 0, 16);
-    query[11] = 1; // EDNS OPT record for a directory larger than 512 bytes.
-    query.extend_from_slice(&[0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0]);
     let parser = Arc::new(parser);
     let (send, receive) = mpsc::channel();
     for endpoint in &ROUTE_RESOLVERS {
@@ -1106,6 +1429,217 @@ fn query_dns_txt<T: Send + 'static>(
     }
     drop(send);
     receive.into_iter().flatten().next()
+}
+
+fn query_dns_txt<T: Send + 'static>(
+    name: &str,
+    parser: impl Fn(&[u8], &[u8]) -> Option<T> + Send + Sync + 'static,
+) -> Option<T> {
+    let mut query = crate::dns_client::build_query_for_type(name, 0, 16);
+    query[11] = 1; // EDNS OPT record for a directory larger than 512 bytes.
+    query.extend_from_slice(&[0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0]);
+    query_dns_over_doh(query, parser)
+}
+
+fn query_dns_a_addrs(host: &str) -> Option<(Vec<IpAddr>, Duration)> {
+    query_dns_over_doh(crate::dns_client::build_query(host, 0), |_query, reply| {
+        let ips = order_resolved_ips(
+            crate::dns_client::answer_addrs(reply)
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, 0)),
+        );
+        if ips.is_empty() {
+            return None;
+        }
+        let ttl = crate::dns_client::answer_ttl(reply)
+            .unwrap_or(300)
+            .clamp(60, 300);
+        Some((ips, Duration::from_secs(u64::from(ttl))))
+    })
+}
+
+enum HostCacheEntry {
+    InFlight,
+    Ready {
+        ips: Vec<IpAddr>,
+        expires_at: Instant,
+    },
+}
+
+struct GatewayHostCache {
+    map: Mutex<HashMap<String, HostCacheEntry>>,
+    cvar: Condvar,
+}
+
+impl GatewayHostCache {
+    fn new() -> Self {
+        Self {
+            map: Mutex::new(HashMap::new()),
+            cvar: Condvar::new(),
+        }
+    }
+}
+
+fn gateway_host_cache() -> &'static GatewayHostCache {
+    static CACHE: OnceLock<GatewayHostCache> = OnceLock::new();
+    CACHE.get_or_init(GatewayHostCache::new)
+}
+
+const HOST_RESOLVE_WAIT: Duration = Duration::from_secs(12);
+const SYSTEM_HOST_CACHE_TTL: Duration = Duration::from_secs(120);
+
+fn race_host_lookup<F1, F2>(system_fn: F1, doh_fn: Option<F2>) -> io::Result<(Vec<IpAddr>, Duration)>
+where
+    F1: FnOnce() -> io::Result<(Vec<IpAddr>, Duration)> + Send + 'static,
+    F2: FnOnce() -> Option<(Vec<IpAddr>, Duration)> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    let expected = if doh_fn.is_some() { 2 } else { 1 };
+    let tx_sys = tx.clone();
+    std::thread::spawn(move || {
+        let _ = tx_sys.send(system_fn());
+    });
+    if let Some(doh_fn) = doh_fn {
+        std::thread::spawn(move || {
+            let res = doh_fn().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::AddrNotAvailable, "DoH host lookup failed")
+            });
+            let _ = tx.send(res);
+        });
+    } else {
+        drop(tx);
+    }
+    let mut last_err = io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS");
+    for _ in 0..expected {
+        match rx.recv() {
+            Ok(Ok((ips, ttl))) if !ips.is_empty() => return Ok((ips, ttl)),
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => last_err = err,
+            Err(_) => break,
+        }
+    }
+    Err(last_err)
+}
+
+fn resolve_host_cached_with<F>(
+    cache: &GatewayHostCache,
+    host: &str,
+    resolve_fn: F,
+) -> io::Result<Vec<IpAddr>>
+where
+    F: FnOnce() -> io::Result<(Vec<IpAddr>, Duration)>,
+{
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return Ok(vec![ip]);
+    }
+    let mut guard = cache
+        .map
+        .lock()
+        .map_err(|_| io::Error::other("gateway host cache poisoned"))?;
+    let deadline = Instant::now() + HOST_RESOLVE_WAIT;
+    loop {
+        let now = Instant::now();
+        match guard.get(host) {
+            Some(HostCacheEntry::Ready { ips, expires_at }) if now < *expires_at => {
+                return Ok(ips.clone());
+            }
+            Some(HostCacheEntry::InFlight) => {
+                let Some(rem) = deadline.checked_duration_since(now) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "gateway DNS resolve timeout",
+                    ));
+                };
+                let (next_guard, _) = cache
+                    .cvar
+                    .wait_timeout(guard, rem)
+                    .map_err(|_| io::Error::other("gateway host cache poisoned"))?;
+                guard = next_guard;
+            }
+            _ => break,
+        }
+    }
+    guard.insert(host.to_string(), HostCacheEntry::InFlight);
+    drop(guard);
+
+    struct InFlightGuard<'a> {
+        cache: &'a GatewayHostCache,
+        host: &'a str,
+        armed: bool,
+    }
+    impl Drop for InFlightGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                if let Ok(mut guard) = self.cache.map.lock() {
+                    if matches!(guard.get(self.host), Some(HostCacheEntry::InFlight)) {
+                        guard.remove(self.host);
+                    }
+                    self.cache.cvar.notify_all();
+                }
+            }
+        }
+    }
+
+    let mut inflight = InFlightGuard {
+        cache,
+        host,
+        armed: true,
+    };
+    let result = resolve_fn();
+    inflight.armed = false;
+
+    if let Ok(mut guard) = cache.map.lock() {
+        match &result {
+            Ok((ips, ttl)) if !ips.is_empty() => {
+                guard.insert(
+                    host.to_string(),
+                    HostCacheEntry::Ready {
+                        ips: ips.clone(),
+                        expires_at: Instant::now() + *ttl,
+                    },
+                );
+            }
+            _ => {
+                if matches!(guard.get(host), Some(HostCacheEntry::InFlight)) {
+                    guard.remove(host);
+                }
+            }
+        }
+        cache.cvar.notify_all();
+    }
+    result.map(|(ips, _)| ips)
+}
+
+fn resolve_gateway_host(host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
+    let host_sys = host.to_string();
+    let host_doh = host.to_string();
+    let use_doh = !cfg!(test);
+    resolve_host_cached_with(gateway_host_cache(), host, move || {
+        let doh = use_doh.then(move || move || query_dns_a_addrs(&host_doh));
+        race_host_lookup(
+            move || {
+                let ips = order_resolved_ips((host_sys.as_str(), port).to_socket_addrs()?);
+                if ips.is_empty() {
+                    Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS"))
+                } else {
+                    Ok((ips, SYSTEM_HOST_CACHE_TTL))
+                }
+            },
+            doh,
+        )
+    })
+}
+
+fn invalidate_gateway_host_in(cache: &GatewayHostCache, host: &str) {
+    if let Ok(mut guard) = cache.map.lock() {
+        if matches!(guard.get(host), Some(HostCacheEntry::Ready { .. })) {
+            guard.remove(host);
+        }
+    }
+}
+
+fn invalidate_gateway_host(host: &str) {
+    invalidate_gateway_host_in(gateway_host_cache(), host);
 }
 
 fn fetch_routes_from_dns() -> Option<RouteDirectory> {
@@ -1150,6 +1684,43 @@ fn discover_routes(
     }
 }
 
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let out = outer.finalize();
+    let mut res = [0u8; 32];
+    res.copy_from_slice(&out);
+    res
+}
+
+fn route_auth_header(device: &Device, now_secs: u64) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let proof_bytes = hex::decode(&device.proof).ok()?;
+    let proof_hash = Sha256::digest(&proof_bytes);
+    let msg = format!("routes\n{}\n{}", device.code, now_secs);
+    let mac = hmac_sha256(&proof_hash, msg.as_bytes());
+    Some(format!("{}.{}.{}", device.code, now_secs, &hex::encode(mac)[..32]))
+}
+
 fn fetch_routes_from_router() -> Option<(Vec<String>, Vec<String>, Duration)> {
     let relays = route_state()
         .lock()
@@ -1157,13 +1728,20 @@ fn fetch_routes_from_router() -> Option<(Vec<String>, Vec<String>, Duration)> {
         .map(|s| s.cached_relays.clone())
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| DEFAULT_RELAYS.iter().map(|s| (*s).to_string()).collect());
+    let auth_line = Device::load()
+        .ok()
+        .and_then(|d| route_auth_header(&d, crate::gate::now_unix()))
+        .map(|tok| format!("X-AIU-Route-Token: {tok}\r\n"))
+        .unwrap_or_default();
     for relay in relays {
-        let req = format!("GET /v1/routes HTTP/1.1\r\nHost: {relay}\r\nConnection: close\r\n\r\n");
+        let req = format!(
+            "GET /v1/routes HTTP/1.1\r\nHost: {relay}\r\n{auth_line}Connection: close\r\n\r\n"
+        );
         for port in PORTS {
-            let Ok(addrs) = (relay.as_str(), port).to_socket_addrs() else {
+            let Ok(addrs) = resolve_gateway_host(&relay, port) else {
                 continue;
             };
-            for ip in order_resolved_ips(addrs) {
+            for ip in addrs {
                 let Ok(mut reply) = request_at(
                     SocketAddr::new(ip, port),
                     &format!("{relay}:{port}"),
@@ -1260,9 +1838,7 @@ fn build_route_plan_with_relays(
             }
             for port in PORTS {
                 hops.push(RouteHop::direct(p, port));
-            }
-            for other in &others {
-                for port in PORTS {
+                for other in &others {
                     hops.push(RouteHop::direct(other, port));
                 }
             }
@@ -1275,12 +1851,12 @@ fn build_route_plan_with_relays(
             }
             return hops;
         }
-        for port in PORTS {
+    }
+    for port in PORTS {
+        if let Some(p) = pinned_host {
             hops.push(RouteHop::direct(p, port));
         }
-    }
-    for other in &others {
-        for port in PORTS {
+        for other in &others {
             hops.push(RouteHop::direct(other, port));
         }
     }
@@ -1458,15 +2034,31 @@ fn first_reachable_hops(
 fn execute_gateway_hops<T>(
     hops: &[RouteHop],
     reply_timeout: Duration,
-    mut attempt: impl FnMut(&RouteHop, Duration) -> io::Result<T>,
+    attempt: impl FnMut(&RouteHop, Duration) -> io::Result<T>,
     status_of: impl Fn(&T) -> u16,
 ) -> Result<(usize, T), String> {
+    let (idx, reply, _) = execute_gateway_hops_tracked(hops, reply_timeout, attempt, status_of)?;
+    Ok((idx, reply))
+}
+
+fn execute_gateway_hops_tracked<T>(
+    hops: &[RouteHop],
+    reply_timeout: Duration,
+    mut attempt: impl FnMut(&RouteHop, Duration) -> io::Result<T>,
+    status_of: impl Fn(&T) -> u16,
+) -> Result<(usize, T, Vec<String>), String> {
     let mut failover_started: Option<Instant> = None;
     let mut errors = Vec::new();
+    let mut degraded_hosts: Vec<String> = Vec::new();
     let mut last_429: Option<(usize, T)> = None;
     let mut last_502: Option<(usize, T)> = None;
     let mut skipped_nodes: Vec<String> = Vec::new();
     let mut bad_upstream_count: usize = 0;
+    let mut record_degraded = |host: &str| {
+        if !degraded_hosts.iter().any(|h| h == host) {
+            degraded_hosts.push(host.to_string());
+        }
+    };
     for (idx, hop) in hops.iter().enumerate() {
         // A 502 or 429 came from the exit node itself; retrying another port or
         // the relay leg to that exact same exit node hits the same degraded node.
@@ -1493,11 +2085,13 @@ fn execute_gateway_hops<T>(
             Ok(reply) => match status_of(&reply) {
                 429 => {
                     skipped_nodes.push(hop.tls_sni.clone());
+                    record_degraded(&hop.tls_sni);
                     last_429 = Some((idx, reply));
                     errors.push(format!("{} — 429", hop.label()));
                 }
                 502 => {
                     skipped_nodes.push(hop.tls_sni.clone());
+                    record_degraded(&hop.tls_sni);
                     bad_upstream_count += 1;
                     if failover_started.is_none() {
                         failover_started = Some(Instant::now());
@@ -1507,33 +2101,43 @@ fn execute_gateway_hops<T>(
                     }
                     errors.push(format!("{} — 502", hop.label()));
                 }
-                _ => return Ok((idx, reply)),
+                _ => return Ok((idx, reply, degraded_hosts)),
             },
-            Err(error) => errors.push(format!("{} — {error}", hop.label())),
+            Err(error) => {
+                if !hop.via_relay {
+                    record_degraded(&hop.tls_sni);
+                }
+                errors.push(format!("{} — {error}", hop.label()));
+            }
         }
     }
-    if let Some(hit) = last_502.or(last_429) {
-        return Ok(hit);
+    if let Some((idx, hit)) = last_502.or(last_429) {
+        return Ok((idx, hit, degraded_hosts));
     }
     Err(format!("Нет связи с сервером PAID: {}", errors.join(", ")))
 }
 
+fn apply_gateway_outcome(plan: &[RouteHop], idx: usize, status: u16, degraded_hosts: &[String]) {
+    let winner = &plan[idx];
+    for host in degraded_hosts {
+        if host != &winner.tls_sni {
+            note_route_cooldown(host);
+        }
+    }
+    if status == 200 {
+        record_route_success(winner);
+    } else if matches!(status, 429 | 502) {
+        note_route_cooldown(&winner.tls_sni);
+    }
+}
+
 fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, String> {
     let plan = current_route_plan();
-    let mut dns_cache: HashMap<String, Vec<IpAddr>> = HashMap::new();
-    let (idx, reply) = execute_gateway_hops(
+    let (idx, reply, degraded_hosts) = execute_gateway_hops_tracked(
         &plan,
         reply_timeout,
         |hop, hop_timeout| {
-            let addresses = match dns_cache.get(&hop.connect_host) {
-                Some(addrs) => addrs.clone(),
-                None => {
-                    let resolved =
-                        order_resolved_ips((hop.connect_host.as_str(), hop.port).to_socket_addrs()?);
-                    dns_cache.insert(hop.connect_host.clone(), resolved.clone());
-                    resolved
-                }
-            };
+            let addresses = resolve_gateway_host(&hop.connect_host, hop.port)?;
             let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS");
             let mut last_v4_err: Option<io::Error> = None;
             for &ip in &addresses {
@@ -1553,15 +2157,12 @@ fn request_gateway(request: &[u8], reply_timeout: Duration) -> Result<Reply, Str
                     }
                 }
             }
+            invalidate_gateway_host(&hop.connect_host);
             Err(last_v4_err.unwrap_or(last))
         },
         |reply| reply.status,
     )?;
-    if reply.status == 200 {
-        record_route_success(&plan[idx]);
-    } else if matches!(reply.status, 429 | 502) {
-        note_route_cooldown(&plan[idx].tls_sni);
-    }
+    apply_gateway_outcome(&plan, idx, reply.status, &degraded_hosts);
     Ok(reply)
 }
 
@@ -1754,12 +2355,48 @@ fn log_and_record_paid_error(log_line: &str, failure: crate::gate::PaidFailure, 
     }
 }
 
+fn tunnel_request(
+    device: &Device, host: &str, port: u16, conn_id: &str,
+) -> Result<Reply, String> {
+    let request = format!(
+        "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\
+        X-AIU-Conn-Id: {conn_id}\r\n\
+        Proxy-Authorization: Device {}.{}\r\n\r\n",
+        device.code, device.proof
+    );
+    let reply = request_gateway(request.as_bytes(), TUNNEL_REPLY_TIMEOUT)?;
+    crate::net::note_reached();
+    Ok(reply)
+}
+
+/// Browser destinations belong only in the gateway request. Keep them out of
+/// the on-disk diagnostics, model-route state and error strings.
+#[cfg(windows)]
+pub(crate) fn serve_browser(
+    client: impl crate::group::TunnelClient,
+    host: &str,
+    mut keep_open: impl FnMut() -> bool,
+) -> Result<(), &'static str> {
+    if !crate::browser_web::paid_host(host) || is_blocked_telemetry_host(host) || !keep_open() {
+        return Err("denied");
+    }
+    let conn_id = next_conn_id();
+    let device = Device::load().map_err(|_| "device")?;
+    let reply = tunnel_request(&device, host, 443, &conn_id).map_err(|_| "gateway")?;
+    if !keep_open() {
+        return Err("disabled");
+    }
+    serve_with_reply_impl(
+        client, "browser", 443, None, keep_open, &conn_id, reply, |_| {}, |_, _, _| {},
+    ).map_err(|_| "tunnel")
+}
+
 pub fn serve(
-    client: TcpStream,
+    client: impl crate::group::TunnelClient,
     host: &str,
     port: u16,
     http: Option<&[u8]>,
-    app: Option<PaidApp>,
+    keep_open: impl FnMut() -> bool,
 ) -> Result<(), String> {
     if is_blocked_telemetry_host(host) {
         let line = format!("Телеметрия заблокирована: {host}:{port}");
@@ -1768,17 +2405,8 @@ pub fn serve(
     }
     let conn_id = next_conn_id();
     let device = Device::load()?;
-    let request = format!(
-        "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\
-        X-AIU-Conn-Id: {conn_id}\r\n\
-        Proxy-Authorization: Device {}.{}\r\n\r\n",
-        device.code, device.proof
-    );
-    let reply = match request_gateway(request.as_bytes(), TUNNEL_REPLY_TIMEOUT) {
-        Ok(reply) => {
-            crate::net::note_reached();
-            reply
-        }
+    let reply = match tunnel_request(&device, host, port, &conn_id) {
+        Ok(reply) => reply,
         Err(msg) => {
             let log_line = format!(
                 "PAID отказ [conn={conn_id}] host={host}:{port} stage=connect status=0 reason=gateway_unreachable — {msg}"
@@ -1796,15 +2424,15 @@ pub fn serve(
             return Err(log_line);
         }
     };
-    serve_with_reply(client, host, port, http, app, &conn_id, reply)
+    serve_with_reply(client, host, port, http, keep_open, &conn_id, reply)
 }
 
 fn serve_with_reply(
-    client: TcpStream,
+    client: impl crate::group::TunnelClient,
     host: &str,
     port: u16,
     http: Option<&[u8]>,
-    app: Option<PaidApp>,
+    keep_open: impl FnMut() -> bool,
     requested_conn_id: &str,
     reply: Reply,
 ) -> Result<(), String> {
@@ -1813,7 +2441,7 @@ fn serve_with_reply(
         host,
         port,
         http,
-        app,
+        keep_open,
         requested_conn_id,
         reply,
         |line| crate::dns_forwarder::log_proxy(line),
@@ -1849,11 +2477,16 @@ pub(crate) fn is_blocked_telemetry_host(host: &str) -> bool {
         || h.split('.').any(|label| label == "otel" || label == "otlp")
 }
 
-fn is_logged_paid_ai_host(host: &str) -> bool {    let host = host.trim().trim_end_matches('.');
+fn is_logged_paid_ai_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.');
     [
         "gemini.google.com",
         "api.anthropic.com",
         "claude.ai",
+        "downloads.claude.ai",
+        "bridge.claudeusercontent.com",
+        "mcp-proxy.anthropic.com",
+        "platform.claude.com",
         "api.openai.com",
         "chatgpt.com",
     ]
@@ -1862,11 +2495,11 @@ fn is_logged_paid_ai_host(host: &str) -> bool {    let host = host.trim().trim_e
 }
 
 fn serve_with_reply_impl(
-    mut client: TcpStream,
+    mut client: impl crate::group::TunnelClient,
     host: &str,
     port: u16,
     http: Option<&[u8]>,
-    app: Option<PaidApp>,
+    mut keep_open: impl FnMut() -> bool,
     requested_conn_id: &str,
     mut reply: Reply,
     mut on_info: impl FnMut(&str),
@@ -1909,10 +2542,19 @@ fn serve_with_reply_impl(
             .write_all(head)
             .and_then(|()| stream.flush())
             .map_err(|err| err.to_string())?;
-    } else {
-        client
-            .write_all(crate::proxy::RESP_ESTABLISHED)
-            .map_err(|err| err.to_string())?;
+    } else if let Err(err) = client.write_all(crate::proxy::RESP_ESTABLISHED) {
+        if matches!(
+            err.kind(),
+            io::ErrorKind::ConnectionReset
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionAborted
+        ) {
+            on_info(&format!(
+                "PAID клиент закрыл сокет до ответа [conn={conn_id}] host={host}:{port}"
+            ));
+            return Ok(());
+        }
+        return Err(err.to_string());
     }
     if is_gate {
         crate::routes::note_paid_used();
@@ -1926,11 +2568,7 @@ fn serve_with_reply_impl(
             return true;
         }
         verify_at = now + Duration::from_millis(250);
-        if cfg!(test) {
-            true
-        } else {
-            app.map_or_else(enabled, is_app_active)
-        }
+        keep_open()
     });
     let why_code = match outcome.why {
         crate::group::PumpEnd::Client => "client_eof",
@@ -2154,6 +2792,42 @@ mod tests {
     }
 
     #[test]
+    fn degraded_nodes_get_cooled_even_when_failover_succeeds() {
+        let ordered = vec![
+            "eu6-aiu.nova-app.eu".to_string(),
+            "eu7-aiu.nova-app.eu".to_string(),
+            "eu2-aiu.nova-app.eu".to_string(),
+        ];
+        let plan = build_route_plan(Some("eu6-aiu.nova-app.eu"), false, false, &ordered);
+        let (idx, status, degraded) = execute_gateway_hops_tracked(
+            &plan,
+            TUNNEL_REPLY_TIMEOUT,
+            |hop, _| match hop.tls_sni.as_str() {
+                "eu6-aiu.nova-app.eu" => Err(io::Error::new(io::ErrorKind::TimedOut, "timeout")),
+                "eu7-aiu.nova-app.eu" => Ok(429u16),
+                _ => Ok(200u16),
+            },
+            |&s| s,
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(plan[idx].tls_sni, "eu2-aiu.nova-app.eu");
+        assert_eq!(
+            degraded,
+            vec![
+                "eu6-aiu.nova-app.eu".to_string(),
+                "eu7-aiu.nova-app.eu".to_string(),
+            ]
+        );
+        apply_gateway_outcome(&plan, idx, status, &degraded);
+        let state = route_state().lock().unwrap();
+        assert!(state.cooldowns.contains_key("eu6-aiu.nova-app.eu"));
+        assert!(state.cooldowns.contains_key("eu7-aiu.nova-app.eu"));
+        assert!(!state.cooldowns.contains_key("eu2-aiu.nova-app.eu"));
+        assert_eq!(state.pinned.as_deref(), Some("eu2-aiu.nova-app.eu"));
+    }
+
+    #[test]
     fn deprioritize_nodes_moves_cooled_nodes_to_end_until_expired() {
         let now = Instant::now();
         let nodes = vec![
@@ -2184,22 +2858,23 @@ mod tests {
             "eu1-aiu.nova-app.eu".to_string(),
         ];
 
-        // Pinned directly to eu3: stays on eu3 even though eu2 is ranked first by RU1.
+        // Pinned directly to eu3: stays on eu3:443 first, then other direct nodes on :443,
+        // then direct :8443 across nodes, before ever falling back to RU1 relay.
         let plan_direct = build_route_plan(Some("eu3-aiu.nova-app.eu"), false, false, &ordered);
         assert_eq!(
-            plan_direct[0..2]
+            plan_direct[0..6]
                 .iter()
                 .map(|h| (h.connect_host.as_str(), h.tls_sni.as_str(), h.port, h.via_relay))
                 .collect::<Vec<_>>(),
             vec![
                 ("eu3-aiu.nova-app.eu", "eu3-aiu.nova-app.eu", 443, false),
+                ("eu2-aiu.nova-app.eu", "eu2-aiu.nova-app.eu", 443, false),
+                ("eu1-aiu.nova-app.eu", "eu1-aiu.nova-app.eu", 443, false),
                 ("eu3-aiu.nova-app.eu", "eu3-aiu.nova-app.eu", 8443, false),
+                ("eu2-aiu.nova-app.eu", "eu2-aiu.nova-app.eu", 8443, false),
+                ("eu1-aiu.nova-app.eu", "eu1-aiu.nova-app.eu", 8443, false),
             ]
         );
-        // Next tries other direct EU nodes before ever falling back to RU1 relay.
-        assert!(!plan_direct[2].via_relay);
-        assert_eq!(plan_direct[2].connect_host, "eu2-aiu.nova-app.eu");
-        assert!(!plan_direct[5].via_relay);
         assert!(plan_direct[6].via_relay);
         assert_eq!(plan_direct[6].connect_host, RELAY);
         assert_eq!(plan_direct[6].tls_sni, "eu3-aiu.nova-app.eu");
@@ -2403,6 +3078,14 @@ mod tests {
         assert!(PaidApp::ChatGptDesktop.paid_implemented());
         assert!(!PaidApp::ChatGptDesktop.supports_free());
         assert!(PaidApp::CodexCli.paid_implemented());
+        for app in [PaidApp::Chrome, PaidApp::Firefox, PaidApp::Edge] {
+            assert!(app.is_browser());
+            assert_eq!(app.paid_implemented(), cfg!(windows));
+            assert!(!app.supports_free());
+            assert!(!app.include_in_bulk());
+            assert_eq!(parse_marker(&format_marker(&[app]).unwrap()), [app]);
+        }
+        assert!(PaidApp::GeminiDesktop.include_in_bulk());
     }
 
     #[test]
@@ -2424,9 +3107,32 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
 
         let device = Device::load_or_create_at(&path).unwrap();
-        assert_eq!(serde_json::to_value(device).unwrap(), old);
+        assert_eq!(serde_json::to_value(&device).unwrap(), old);
+        #[cfg(windows)]
+        {
+            let on_disk = fs::read_to_string(&path).unwrap();
+            assert!(on_disk.contains("\"proof_dpapi\""), "expected DPAPI migration: {on_disk}");
+            assert!(!on_disk.contains(&"1".repeat(64)));
+        }
+        #[cfg(not(windows))]
         assert_eq!(fs::read(&path).unwrap(), bytes);
+        #[cfg(target_os = "linux")]
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o077, 0);
 
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_device_is_private_and_retains_its_identity() {
+        let dir = std::env::temp_dir().join(format!("ag-paid-device-{}", next_conn_id()));
+        let path = dir.join("paid-device.json");
+        let device = Device::load_or_create_at(&path).unwrap();
+        let saved = Device::load_from(&path).unwrap();
+        assert_eq!(saved.code, device.code);
+        assert!(saved.proof == device.proof);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o077, 0);
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }
@@ -2681,7 +3387,7 @@ mod tests {
             "daily-cloudcode-pa.googleapis.com",
             443,
             None,
-            Some(PaidApp::AntigravityDesktop),
+            || true,
             "clireq01",
             reply_503,
             |_| {},
@@ -2765,7 +3471,7 @@ mod tests {
             "daily-cloudcode-pa.googleapis.com",
             443,
             None,
-            Some(PaidApp::AntigravityDesktop),
+            || true,
             "clireq02",
             reply_200,
             |info| infos2.push(info.to_string()),
@@ -2851,7 +3557,7 @@ mod tests {
             "daily-cloudcode-pa.googleapis.com",
             443,
             None,
-            Some(PaidApp::AntigravityDesktop),
+            || true,
             "clireq03",
             reply_ok,
             |_| {},
@@ -2895,10 +3601,15 @@ mod tests {
             let _ = stream.read(&mut tmp);
         });
 
-        let client_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind cli");
-        let mut cli_far = TcpStream::connect(client_listener.local_addr().unwrap()).unwrap();
+        #[cfg(target_os = "linux")]
+        let (mut cli_far, cli_srv) = std::os::unix::net::UnixStream::pair().unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let (mut cli_far, cli_srv) = {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind cli");
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            (client, listener.accept().unwrap().0)
+        };
         cli_far.set_read_timeout(Some(Duration::from_secs(3))).ok();
-        let (cli_srv, _) = client_listener.accept().unwrap();
 
         let connect_req = "CONNECT aicode.googleapis.com:443 HTTP/1.1\r\nHost: aicode.googleapis.com:443\r\nX-AIU-Conn-Id: clireq04\r\nProxy-Authorization: Device ABCD1234EFGH.0000000000000000000000000000000000000000000000000000000000000000\r\n\r\n";
         let reply = request_with_config(
@@ -2915,7 +3626,8 @@ mod tests {
             cli_far.write_all(b"POST /voice").expect("write req");
             cli_far.flush().ok();
             let mut body = vec![0u8; 1024];
-            let _ = cli_far.read_exact(&mut body);
+            cli_far.read_exact(&mut body).expect("read tunneled bytes");
+            assert!(body.iter().all(|&byte| byte == b'Y'));
             // Simulate client-side abrupt close/reset (SO_LINGER=0 or shutdown+drop).
             let _ = cli_far.shutdown(Shutdown::Both);
             drop(cli_far);
@@ -2927,7 +3639,7 @@ mod tests {
             "aicode.googleapis.com",
             443,
             None,
-            Some(PaidApp::AntigravityDesktop),
+            || true,
             "clireq04",
             reply,
             |_| {},
@@ -2937,6 +3649,77 @@ mod tests {
         gw_thread.join().expect("gw join");
         cli_driver.join().expect("cli join");
         assert!(errors.is_empty(), "client reset after data must not emit error: {errors:?}");
+    }
+
+    #[test]
+    fn serve_with_reply_handles_early_client_close_cleanly() {
+        use rustls::ServerConnection;
+        use std::net::TcpListener;
+
+        let (client_cfg, server_cfg) = loopback_tls_configs();
+        let gw = TcpListener::bind(("127.0.0.1", 0)).expect("bind gw");
+        let gw_addr = gw.local_addr().expect("gw addr");
+        let gw_thread = std::thread::spawn(move || {
+            let (mut sock, _) = gw.accept().expect("accept gw");
+            let mut tls = ServerConnection::new(server_cfg).expect("srv conn");
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 256];
+            {
+                let mut stream = rustls::Stream::new(&mut tls, &mut sock);
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut tmp).expect("read connect");
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\nX-AIU-Conn-Id: cliearly\r\n\r\n")
+                    .expect("write 200");
+                stream.flush().expect("flush 200");
+            }
+            tls.send_close_notify();
+            tls.write_tls(&mut sock).ok();
+        });
+
+        let client_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind cli");
+        let cli_far = TcpStream::connect(client_listener.local_addr().unwrap()).unwrap();
+        let (cli_srv, _) = client_listener.accept().unwrap();
+
+        let connect_req = "CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\nX-AIU-Conn-Id: cliearly\r\nProxy-Authorization: Device ABCD1234EFGH.0000000000000000000000000000000000000000000000000000000000000000\r\n\r\n";
+        let reply = request_with_config(
+            gw_addr,
+            "eu1-aiu.nova-app.eu:443",
+            connect_req.as_bytes(),
+            client_cfg,
+        )
+        .expect("reply ok");
+
+        // Abort client socket with SO_LINGER=0 before proxy writes 200 Connection Established.
+        let sock = socket2::Socket::from(cli_far);
+        sock.set_linger(Some(Duration::ZERO)).unwrap();
+        drop(sock);
+        std::thread::sleep(Duration::from_millis(20));
+        let mut infos = Vec::new();
+        let mut errors = Vec::new();
+        serve_with_reply_impl(
+            cli_srv,
+            "api.anthropic.com",
+            443,
+            None,
+            || true,
+            "cliearly",
+            reply,
+            |info| infos.push(info.to_string()),
+            |line, failure, is_gate| errors.push((line.to_string(), failure, is_gate)),
+        )
+        .expect("early client close must not fail");
+        gw_thread.join().expect("gw join");
+        assert!(errors.is_empty(), "early client close must not emit error: {errors:?}");
+        assert!(
+            infos.iter().any(|s| s.contains("PAID клиент закрыл сокет до ответа [conn=cliearly]")),
+            "{infos:?}"
+        );
     }
 
     #[test]
@@ -3016,7 +3799,7 @@ mod tests {
             "play.googleapis.com",
             443,
             None,
-            Some(PaidApp::AntigravityDesktop),
+            || true,
             "cli256k1",
             reply,
             |_| {},
@@ -3054,6 +3837,10 @@ mod tests {
         assert!(is_logged_paid_ai_host("GEMINI.GOOGLE.COM."));
         assert!(is_logged_paid_ai_host("claude.ai"));
         assert!(is_logged_paid_ai_host("api.anthropic.com"));
+        assert!(is_logged_paid_ai_host("downloads.claude.ai"));
+        assert!(is_logged_paid_ai_host("bridge.claudeusercontent.com"));
+        assert!(is_logged_paid_ai_host("mcp-proxy.anthropic.com"));
+        assert!(is_logged_paid_ai_host("platform.claude.com"));
         assert!(is_logged_paid_ai_host("api.openai.com"));
         assert!(is_logged_paid_ai_host("chatgpt.com"));
         assert!(!is_logged_paid_ai_host("play.googleapis.com"));
@@ -3132,5 +3919,105 @@ mod tests {
                 "2001:db8::1".parse::<IpAddr>().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn resolve_host_cache_hits_and_invalidates() {
+        let cache = GatewayHostCache::new();
+        assert_eq!(
+            resolve_host_cached_with(&cache, "127.0.0.1", || panic!("must bypass DNS"))
+                .unwrap(),
+            vec!["127.0.0.1".parse::<IpAddr>().unwrap()]
+        );
+
+        let ip1: IpAddr = "48.103.187.55".parse().unwrap();
+        let ip2: IpAddr = "48.103.187.56".parse().unwrap();
+        let mut calls = 0usize;
+        let first = resolve_host_cached_with(&cache, "eu1-aiu.nova-app.eu", || {
+            calls += 1;
+            Ok((vec![ip1], Duration::from_secs(60)))
+        })
+        .unwrap();
+        let second = resolve_host_cached_with(&cache, "eu1-aiu.nova-app.eu", || {
+            calls += 1;
+            Ok((vec![ip2], Duration::from_secs(60)))
+        })
+        .unwrap();
+        assert_eq!(first, vec![ip1]);
+        assert_eq!(second, vec![ip1]);
+        assert_eq!(calls, 1);
+
+        invalidate_gateway_host_in(&cache, "eu1-aiu.nova-app.eu");
+        let third = resolve_host_cached_with(&cache, "eu1-aiu.nova-app.eu", || {
+            calls += 1;
+            Ok((vec![ip2], Duration::from_secs(60)))
+        })
+        .unwrap();
+        assert_eq!(third, vec![ip2]);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn race_host_lookup_returns_doh_before_slow_system_dns() {
+        let expected: IpAddr = "48.103.187.55".parse().unwrap();
+        let started = Instant::now();
+        let (ips, ttl) = race_host_lookup(
+            || {
+                std::thread::sleep(Duration::from_secs(2));
+                Err(io::Error::new(io::ErrorKind::TimedOut, "slow system dns"))
+            },
+            Some(move || Some((vec![expected], Duration::from_secs(300)))),
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected DoH result immediately, elapsed {:?}",
+            started.elapsed()
+        );
+        assert_eq!(ips, vec![expected]);
+        assert_eq!(ttl, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn device_rotate_replaces_identity_with_new_code_and_proof() {
+        let dir = std::env::temp_dir().join(format!("ag-paid-rotate-{}", next_conn_id()));
+        let path = dir.join("paid-device.json");
+        let first = Device::load_or_create_at(&path).unwrap();
+        let second = Device::rotate_at(&path).unwrap();
+        assert_ne!(first.code, second.code);
+        assert_ne!(first.proof, second.proof);
+        let reloaded = Device::load_from(&path).unwrap();
+        assert_eq!(reloaded.code, second.code);
+        assert_eq!(reloaded.proof, second.proof);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_protect_roundtrip_and_rejects_tamper() {
+        let plain = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut cipher = dpapi::protect(plain).unwrap();
+        assert_ne!(cipher.as_slice(), plain);
+        assert_eq!(dpapi::unprotect(&cipher).unwrap(), plain);
+        cipher[0] ^= 0xff;
+        assert!(dpapi::unprotect(&cipher).is_err());
+    }
+
+    #[test]
+    fn route_auth_header_produces_valid_format_and_hmac() {
+        let device = Device {
+            code: "7G9KD3KW3N67".to_string(),
+            proof: "0123456789abcdef".repeat(4),
+        };
+        let tok1 = route_auth_header(&device, 1_800_000_000).unwrap();
+        let tok2 = route_auth_header(&device, 1_800_000_001).unwrap();
+        let parts: Vec<&str> = tok1.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], "7G9KD3KW3N67");
+        assert_eq!(parts[1], "1800000000");
+        assert_eq!(parts[2].len(), 32);
+        assert!(parts[2].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(tok1, tok2);
     }
 }

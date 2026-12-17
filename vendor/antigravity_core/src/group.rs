@@ -5,7 +5,7 @@
 
 use std::cell::Cell;
 use std::fmt;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -62,6 +62,7 @@ impl Server {
     }
 }
 
+#[derive(Default)]
 struct GroupState {
     key_string: String,
     parsed: Option<GroupKey>,
@@ -73,19 +74,15 @@ struct GroupState {
     /// answer anyone who is not a patcher) since one last accepted it. Network
     /// trouble never counts: only an answer does.
     refusals: u32,
+    // A verified, nonce-bound retirement is final for this exact key.
+    retired: bool,
+    retry_at: Option<Instant>,
+    retries: u8,
 }
 
 fn group_state() -> &'static Mutex<GroupState> {
     static STATE: OnceLock<Mutex<GroupState>> = OnceLock::new();
-    STATE.get_or_init(|| {
-        Mutex::new(GroupState {
-            key_string: String::new(),
-            parsed: None,
-            servers: Vec::new(),
-            current: None,
-            refusals: 0,
-        })
-    })
+    STATE.get_or_init(Default::default)
 }
 
 /// Refusals in a row, with no acceptance between, after which the key counts as
@@ -97,20 +94,103 @@ const REJECT_AFTER: u32 = 2;
 /// replaced by a newer one (one PC per user), or this PC's code changed.
 pub const KEY_DEAD_NOTE: &str = "код перестал работать — получите новый в группе и вставьте его";
 
-/// A server answered this key with a refusal.
-fn note_refused(key: &GroupKey) {
-    let mut state = group_state().lock().unwrap();
-    if state.parsed.as_ref().map(key_id) == Some(key_id(key)) {
-        state.refusals = state.refusals.saturating_add(1);
+impl GroupState {
+    /// A server answered this key with a refusal.
+    fn note_refused(&mut self, key: &GroupKey) {
+        if self.parsed.as_ref() == Some(key) {
+            self.refusals = self.refusals.saturating_add(1);
+        }
+    }
+
+    /// A server accepted this key (a signed status answer, or a CONNECT that
+    /// opened): whatever refusals came before were not about the key.
+    fn note_accepted(&mut self, key: &GroupKey) {
+        if self.parsed.as_ref() == Some(key) && !self.retired {
+            self.refusals = 0;
+        }
+    }
+
+    // Classification and live streams still depend on this key during a
+    // temporary rate limit. Only new handshakes consult the retry deadline.
+    fn active_key(&self) -> Option<GroupKey> {
+        self.parsed.clone().filter(|_| !self.retired)
+    }
+
+    fn paused(&self, key: &GroupKey, now: Instant) -> bool {
+        self.parsed.as_ref() == Some(key)
+            && (self.retired || self.retry_at.is_some_and(|t| t > now))
+    }
+
+    fn backoff(&mut self, key: &GroupKey, now: Instant, base_ms: u64, jitter: f64) {
+        if self.parsed.as_ref() != Some(key) || self.paused(key, now) {
+            return;
+        }
+        let delay = (base_ms << self.retries.min(5)).min(24_000);
+        self.retries = self.retries.saturating_add(1);
+        let jitter_ms = (delay as f64 * 0.25 * jitter.clamp(0.0, 1.0)) as u64;
+        self.retry_at = Some(now + Duration::from_millis(delay + jitter_ms));
+    }
+
+    fn note_open(&mut self, key: &GroupKey) {
+        self.note_accepted(key);
+        if self.parsed.as_ref() == Some(key) && !self.paused(key, Instant::now()) {
+            self.retry_at = None;
+            self.retries = 0;
+        }
+    }
+
+    fn retire(&mut self, key: &GroupKey) -> bool {
+        if self.parsed.as_ref() != Some(key) || self.retired {
+            return false;
+        }
+        self.retired = true;
+        self.refusals = REJECT_AFTER;
+        true
     }
 }
 
-/// A server accepted this key (a signed status answer, or a CONNECT that
-/// opened): whatever refusals came before were not about the key.
-fn note_accepted(key: &GroupKey) {
-    let mut state = group_state().lock().unwrap();
-    if state.parsed.as_ref().map(key_id) == Some(key_id(key)) {
-        state.refusals = 0;
+fn paused(key: &GroupKey) -> bool {
+    group_state().lock().unwrap().paused(key, Instant::now())
+}
+
+fn signed_refusal<'a>(head: &'a str, key: &GroupKey, nonce: &str) -> Option<&'a str> {
+    let status = head.lines().next()?;
+    let code = status.strip_prefix("HTTP/")?.split_ascii_whitespace().nth(1)?;
+    let value = |name: &str| {
+        let mut matches = head.lines().skip(1).filter_map(|line| line.split_once(':'))
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim());
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    };
+    let reason = value("X-AGU2-Reason")?;
+    if !matches!((code, reason), ("409", "superseded")
+        | ("429", "networks" | "connections" | "frequency" | "capacity")) {
+        return None;
+    }
+    let proof = value("X-AGU2-Proof")?;
+    let msg = format!("AGU2-REFUSAL\n{}\n{}", nonce, reason);
+    let want = hex::encode(hmac_sha256(&key.user_key, msg.as_bytes()));
+    crate::group_key::ct_eq(want.as_bytes(), proof.as_bytes()).then_some(reason)
+}
+
+fn note_refusal(head: &str, key: &GroupKey, nonce: &str, legacy_core: bool) {
+    match signed_refusal(head, key, nonce) {
+        Some("superseded") => {
+            let first = group_state().lock().unwrap().retire(key);
+            if first {
+                crate::dns_forwarder::log_proxy(KEY_DEAD_NOTE);
+            }
+        }
+        Some(reason) => {
+            let delay = if reason == "networks" { 5_000 } else { 1_500 };
+            group_state().lock().unwrap().backoff(key, Instant::now(), delay, unit_random());
+        }
+        None if legacy_core && head.lines().next().and_then(|l| l.split_ascii_whitespace().nth(1)) == Some("404") => {
+            // A legacy 404 remains a UI hint. Only a verified 409 stops the key.
+            group_state().lock().unwrap().note_refused(key);
+        }
+        None => {}
     }
 }
 
@@ -314,14 +394,22 @@ fn ensure_pool(key: &GroupKey) {
 
 /// The server new tunnels go to: its number (for logs) and its `host:port`
 /// (its identity — indices shift when the key and so the pool changes).
-fn pick_server(key: &GroupKey, skip: Option<&str>) -> Option<(usize, String)> {
+fn pick_server(key: &GroupKey, skip: &[String]) -> Option<(usize, String)> {
     ensure_pool(key);
-    let mut state = group_state().lock().unwrap();
+    pick_server_from(group_state(), key, skip)
+}
+
+fn pick_server_from(
+    pool: &Mutex<GroupState>,
+    key: &GroupKey,
+    skip: &[String],
+) -> Option<(usize, String)> {
+    let mut state = pool.lock().unwrap();
     if state.servers.is_empty() {
         let bootstrap = format!("{}:{}", key.host, key.port);
-        return (skip != Some(bootstrap.as_str())).then_some((0, bootstrap));
+        return (!skip.iter().any(|s| s == &bootstrap)).then_some((0, bootstrap));
     }
-    let eligible = |server: &Server| skip.is_none_or(|skip| server.name() != skip);
+    let eligible = |server: &Server| !skip.iter().any(|s| s == &server.name());
     let cands: Vec<Cand> = state
         .servers
         .iter()
@@ -336,6 +424,7 @@ fn pick_server(key: &GroupKey, skip: Option<&str>) -> Option<(usize, String)> {
         ACTIVE.load(Ordering::SeqCst),
         unit_random(),
     )
+    .filter(|&i| eligible(&state.servers[i]))
     .or_else(|| state.servers.iter().position(eligible))?;
     let name = state.servers[pick].name();
     if state.current != Some(pick) {
@@ -420,7 +509,7 @@ pub fn get_active_key() -> Option<GroupKey> {
     {
         let state = group_state().lock().unwrap();
         if state.key_string == settings_key {
-            return state.parsed.clone();
+            return state.active_key();
         }
     }
     // A new key: parse it and read its saved pool outside the lock.
@@ -433,8 +522,11 @@ pub fn get_active_key() -> Option<GroupKey> {
         state.servers = servers;
         state.current = None;
         state.refusals = 0;
+        state.retry_at = None;
+        state.retries = 0;
+        state.retired = false;
     }
-    state.parsed.clone()
+    state.active_key()
 }
 
 fn group_route() -> &'static Route {
@@ -448,7 +540,7 @@ fn group_route() -> &'static Route {
 }
 
 pub fn available() -> bool {
-    get_active_key().is_some() && group_route().usable()
+    get_active_key().is_some_and(|key| !paused(&key)) && group_route().usable()
 }
 
 fn agu2_config() -> std::sync::Arc<rustls::ClientConfig> {
@@ -595,6 +687,9 @@ fn open_agu2(
     force_refresh: bool,
     target_host: &str,
 ) -> Result<(ClientConnection, TcpStream, Vec<u8>), String> {
+    if paused(key) {
+        return Err("новые подключения временно приостановлены".into());
+    }
     let budget = upstream::LIVE_OPEN_BUDGET;
     let (mut tls, mut sock) = open_tls(server, force_refresh, budget)?;
 
@@ -609,7 +704,7 @@ fn open_agu2(
         crate::group_key::auth_header(key, crate::hwid::pc_code(), ts, &nonce_hex, target_host);
 
     let req = format!(
-        "CONNECT {}:443 HTTP/1.1\r\nHost: {}:443\r\nProxy-Authorization: {}\r\n\r\n",
+        "CONNECT {}:443 HTTP/1.1\r\nHost: {}:443\r\nX-AGU2-Limits: 1\r\nProxy-Authorization: {}\r\n\r\n",
         target_host, target_host, auth_header
     );
 
@@ -644,15 +739,12 @@ fn open_agu2(
         .map(|l| String::from_utf8_lossy(l).into_owned())
         .unwrap_or_default();
 
-    if !status.contains(" 200") {
-        // Additional hosts can be denied by the server's destination policy.
-        // Only replies on core hosts are evidence that the key was refused.
-        if status.starts_with("HTTP/") && crate::proxy::is_gate_host(target_host) {
-            note_refused(key);
-        }
+    if status.split_ascii_whitespace().nth(1) != Some("200") || !status.starts_with("HTTP/") {
+        note_refusal(&String::from_utf8_lossy(&acc[..hdr_end]), key, &nonce_hex,
+            status.starts_with("HTTP/") && crate::proxy::is_gate_host(target_host));
         return Err(format!("сервер группы отказал: {}", status));
     }
-    note_accepted(key);
+    group_state().lock().unwrap().note_open(key);
 
     STAGES.with(|c| {
         let mut v = c.get();
@@ -726,13 +818,41 @@ pub(crate) fn tls_pump(
     let _ = tls_pump_report(client, conn, upstream_sock, leftover, keep_open);
 }
 
+pub(crate) trait TunnelClient: Read + Write {
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
+    fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()>;
+}
+
+impl TunnelClient for TcpStream {
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        TcpStream::set_nonblocking(self, nonblocking)
+    }
+
+    fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        TcpStream::shutdown(self, how)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl TunnelClient for std::os::unix::net::UnixStream {
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        std::os::unix::net::UnixStream::set_nonblocking(self, nonblocking)
+    }
+
+    fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        std::os::unix::net::UnixStream::shutdown(self, how)
+    }
+}
+
 pub(crate) fn tls_pump_report(
-    mut client: TcpStream,
+    mut client: impl TunnelClient,
     mut conn: ClientConnection,
     mut upstream_sock: TcpStream,
     leftover: Vec<u8>,
     mut keep_open: impl FnMut() -> bool,
 ) -> PumpOutcome {
+    #[cfg(windows)]
+    let _forwarded = crate::relay_traffic::track(&upstream_sock);
     client.set_nonblocking(true).ok();
     upstream_sock.set_nonblocking(true).ok();
     conn.set_buffer_limit(Some(256 * 1024));
@@ -1037,18 +1157,52 @@ fn enabled_for_host(host: &str) -> bool {
             .is_file()
 }
 
-pub fn tunnel(mut client: TcpStream, host: &str, same_gemini_exit: bool) -> Result<(), TcpStream> {
+pub fn tunnel(client: TcpStream, host: &str, same_gemini_exit: bool) -> Result<(), TcpStream> {
+    tunnel_when(client, host, same_gemini_exit, true, || enabled_for_host(host))
+}
+
+/// Only an explicit WSL Gemini FREE launch uses this path. Windows keeps the
+/// licence, PC identity and the normal node authentication on the host.
+#[cfg(windows)]
+pub(crate) fn tunnel_wsl_gemini(client: TcpStream, host: &str) -> Result<(), TcpStream> {
+    if crate::proxy::is_gate_host(host) || !crate::proxy::gemini_origin(host) {
+        return Err(client);
+    }
+    tunnel_when(client, host, true, true, crate::settings::wsl_gemini_group_enabled)
+}
+
+/// The extension has its own explicit switch. Never include a browser
+/// destination in the relay log or forward an unrelated site via FREE.
+#[cfg(windows)]
+pub(crate) fn tunnel_browser(
+    client: TcpStream, host: &str, enabled: impl Fn() -> bool,
+) -> Result<(), TcpStream> {
+    if !crate::browser_web::free_host(host) {
+        return Err(client);
+    }
+    tunnel_when(client, host, true, false, enabled)
+}
+
+fn tunnel_when(
+    mut client: TcpStream, host: &str, same_gemini_exit: bool, record: bool, enabled: impl Fn() -> bool,
+) -> Result<(), TcpStream> {
     let core = crate::proxy::is_gate_host(host);
-    if !enabled_for_host(host) || (core && !available()) {
+    if !enabled() || (core && !available()) {
         return Err(client);
     }
 
-    if let Some(key) = get_active_key() {
+    if let Some(key) = get_active_key().filter(|key| !paused(key)) {
         let route = group_route();
-        let attempts = if same_gemini_exit { 1 } else { 2 };
-        let mut previous = None;
+        let attempts = if same_gemini_exit {
+            1
+        } else if crate::proxy::is_antigravity_support_host(host) {
+            4
+        } else {
+            2
+        };
+        let mut tried: Vec<String> = Vec::new();
         for _ in 0..attempts {
-            if !enabled_for_host(host) {
+            if !enabled() {
                 return Err(client);
             }
             let (idx, server) = if same_gemini_exit {
@@ -1064,14 +1218,14 @@ pub fn tunnel(mut client: TcpStream, host: &str, same_gemini_exit: bool) -> Resu
                 };
                 (idx, server.name())
             } else {
-                let Some(selected) = pick_server(&key, previous.as_deref()) else {
+                let Some(selected) = pick_server(&key, &tried) else {
                     break;
                 };
                 selected
             };
             match open_agu2(&key, &server, false, host) {
                 Ok((tls, sock, leftover)) => {
-                    if !enabled_for_host(host) {
+                    if !enabled() {
                         return Err(client);
                     }
                     let _active = ActiveGuard::new();
@@ -1081,12 +1235,14 @@ pub fn tunnel(mut client: TcpStream, host: &str, same_gemini_exit: bool) -> Resu
                     crate::routes::note_used(crate::routes::Kind::Group);
                     #[cfg(not(target_os = "windows"))]
                     crate::routes::note_upstream_source(&sock);
-                    crate::dns_forwarder::log_proxy(&format!(
-                        "{} #{} -> {}",
-                        route.label(),
-                        idx + 1,
-                        host
-                    ));
+                    if record {
+                        crate::dns_forwarder::log_proxy(&format!(
+                            "{} #{} -> {}",
+                            route.label(),
+                            idx + 1,
+                            host
+                        ));
+                    }
 
                     let mut check_at = Instant::now();
                     tls_pump(client, tls, sock, leftover, || {
@@ -1095,25 +1251,32 @@ pub fn tunnel(mut client: TcpStream, host: &str, same_gemini_exit: bool) -> Resu
                             return true;
                         }
                         check_at = now + Duration::from_millis(250);
-                        enabled_for_host(host)
+                        enabled()
                     });
                     return Ok(());
                 }
                 Err(why) => {
-                    crate::dns_forwarder::log_proxy(&format!(
-                        "{} #{}: {}",
-                        route.label(),
-                        idx + 1,
-                        scrub(&why)
-                    ));
+                    // A shared account limit follows this key across all nodes.
+                    if paused(&key) {
+                        return Err(client);
+                    }
+                    if record {
+                        crate::dns_forwarder::log_proxy(&format!(
+                            "{} #{}: {}",
+                            route.label(),
+                            idx + 1,
+                            scrub(&why)
+                        ));
+                    }
                     if core {
                         set_tunnel_ok(&server, false);
                     }
-                    previous = Some(server);
+                    tried.push(server);
                 }
             }
         }
         if core {
+            group_state().lock().unwrap().backoff(&key, Instant::now(), 350, unit_random());
             route.health.note(false);
         }
     }
@@ -1124,13 +1287,20 @@ pub fn probe_health() {
     if !crate::settings::group_proxy_enabled() {
         return;
     }
-    let key = match get_active_key() {
+    let key = match get_active_key().filter(|key| !paused(key)) {
         Some(k) => k,
         None => return,
     };
 
     poll_pool(&key);
-    group_route().probe_with(|| probe_once(&key, true));
+    if !paused(&key) {
+        let started = Instant::now();
+        let result = probe_once(&key, true);
+        // A signed quota refusal during a probe is neutral for route health.
+        if !paused(&key) {
+            group_route().record_probe(started, result);
+        }
+    }
 }
 
 /// What a server says about itself, signed with this user's key.
@@ -1159,7 +1329,7 @@ fn fetch_status(key: &GroupKey, server: &str) -> Result<Status, String> {
     let auth =
         crate::group_key::auth_header(key, crate::hwid::pc_code(), ts, &nonce_hex, status_host);
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: x\r\nProxy-Authorization: {}\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: x\r\nX-AGU2-Limits: 1\r\nProxy-Authorization: {}\r\n\r\n",
         path, auth
     );
     rustls::Stream::new(&mut tls, &mut sock)
@@ -1194,8 +1364,8 @@ fn fetch_status(key: &GroupKey, server: &str) -> Result<Status, String> {
         .ok_or("нет ответа")?;
     let head = String::from_utf8_lossy(&raw[..end]).into_owned();
     let body = &raw[end + 4..];
-    if !head.lines().next().unwrap_or("").contains(" 200") {
-        note_refused(key);
+    if head.lines().next().and_then(|l| l.split_ascii_whitespace().nth(1)) != Some("200") {
+        note_refusal(&head, key, &nonce_hex, head.starts_with("HTTP/"));
         return Err("сервер отказал".to_string());
     }
     let sig = head
@@ -1210,7 +1380,7 @@ fn fetch_status(key: &GroupKey, server: &str) -> Result<Status, String> {
     if !crate::group_key::ct_eq(want.as_bytes(), sig.as_bytes()) {
         return Err("подпись не сходится".to_string());
     }
-    note_accepted(key);
+    group_state().lock().unwrap().note_accepted(key);
     let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     Ok(Status {
         cpu: v["cpu"].as_i64().unwrap_or(-1),
@@ -1234,8 +1404,7 @@ fn fetch_status(key: &GroupKey, server: &str) -> Result<Status, String> {
     })
 }
 
-/// Asks every pool server how loaded it is, in parallel, and learns the
-/// servers they list. Then re-chooses (sticky while tunnels are open).
+/// Read a signed pool snapshot, then re-choose (sticky while tunnels are open).
 fn poll_pool(key: &GroupKey) {
     ensure_pool(key);
     // Any one server reports the whole pool's load (servers pull it from each
@@ -1253,7 +1422,13 @@ fn poll_pool(key: &GroupKey) {
     let mut asked = Vec::new();
     let mut results = Vec::new();
     for name in names.into_iter().take(STATUS_TRIES) {
+        if paused(key) {
+            return;
+        }
         let r = fetch_status(key, &name);
+        if paused(key) {
+            return;
+        }
         let done = r.is_ok();
         asked.push(name);
         results.push(r);
@@ -1265,7 +1440,7 @@ fn poll_pool(key: &GroupKey) {
 
     let mut state = group_state().lock().unwrap();
     // Results belong to this key's pool; a key changed meanwhile has its own.
-    if state.parsed.as_ref().map(key_id) != Some(key_id(key)) {
+    if state.parsed.as_ref() != Some(key) {
         return;
     }
     let mut learned = false;
@@ -1307,7 +1482,10 @@ fn poll_pool(key: &GroupKey) {
                         if state.servers.len() < MAX_SERVERS
                             && !state.servers.iter().any(|s| s.host == h && s.port == p)
                         {
-                            state.servers.push(Server::new(h, p));
+                            let mut server = Server::new(h, p);
+                            server.cpu = st.pool.iter().find(|(n, _)| n == name)
+                                .map(|(_, cpu)| *cpu).filter(|cpu| *cpu >= 0);
+                            state.servers.push(server);
                             learned = true;
                         }
                     }
@@ -1344,18 +1522,25 @@ fn poll_pool(key: &GroupKey) {
         save_servers(key, names);
     }
     for name in retry {
+        if paused(key) {
+            return;
+        }
         let ok = probe_via(key, &name, false).is_ok();
-        set_tunnel_ok(&name, ok);
+        if !paused(key) {
+            set_tunnel_ok(&name, ok);
+        }
     }
-    let _ = pick_server(key, None);
+    let _ = pick_server(key, &[]);
 }
 
 /// One request to Google through the group server: proof the tunnel carries
 /// TLS end to end, not just that the CONNECT was accepted.
 fn probe_once(key: &GroupKey, force_refresh: bool) -> Result<(), String> {
-    let (_, server) = pick_server(key, None).ok_or("нет сервера группы")?;
+    let (_, server) = pick_server(key, &[]).ok_or("нет сервера группы")?;
     let r = probe_via(key, &server, force_refresh);
-    set_tunnel_ok(&server, r.is_ok());
+    if !paused(key) {
+        set_tunnel_ok(&server, r.is_ok());
+    }
     r.map_err(|e| scrub(&e))
 }
 
@@ -1419,6 +1604,80 @@ fn probe_via(key: &GroupKey, server: &str, force_refresh: bool) -> Result<(), St
 mod tests {
     use super::*;
 
+    /// Opt-in smoke test for a single operator-selected member. Credentials
+    /// never leave the normal client protocol. Never print a pool address.
+    #[test]
+    #[ignore = "requires a configured FREE client and AIU_TEST_FREE_NODE in the signed pool"]
+    fn signed_member_serves_google_font() {
+        let member = std::env::var("AIU_TEST_FREE_NODE").expect("FREE_NODE_REQUIRED");
+        let settings = crate::settings::Settings::load();
+        // The explicit probe must not require changing the desktop route.
+        assert!(settings.group_proxy_configured(), "FREE_CONFIGURATION");
+        let key = crate::group_key::parse_key(&settings.group_key)
+            .ok()
+            .expect("FREE_CONFIGURATION");
+        ensure_pool(&key);
+        let bootstrap = Server::new(key.host.clone(), key.port).name();
+        let status = fetch_status(&key, &bootstrap).ok().expect("FREE_STATUS");
+        assert!(
+            valid_server_name(&member).is_some() && status.servers.contains(&member),
+            "FREE_MEMBERSHIP"
+        );
+        let target = "fonts.gstatic.com";
+        let (outer, sock, leftover) = open_agu2(&key, &member, true, target)
+            .map_err(|e| {
+                if e.contains(" 404") {
+                    "FREE_DENIED"
+                } else {
+                    "FREE_CONNECT"
+                }
+            })
+            .expect("FREE_TUNNEL");
+        assert!(leftover.is_empty(), "FREE_UNEXPECTED_DATA");
+        let budget = Some(Duration::from_secs(8));
+        sock.set_read_timeout(budget).unwrap();
+        sock.set_write_timeout(budget).unwrap();
+        let mut tunnel = rustls::StreamOwned::new(outer, sock);
+        let mut tls = ClientConnection::new(
+            crate::proxy::probe_config(),
+            ServerName::try_from(target).unwrap(),
+        )
+        .unwrap();
+        let mut stream = rustls::Stream::new(&mut tls, &mut tunnel);
+        stream
+            .write_all(
+                concat!(
+                    "GET /s/materialicons/v145/flUhRq6tzZclQEJ-Vdg-IuiaDsNZ.ttf HTTP/1.1\r\n",
+                    "Host: fonts.gstatic.com\r\nRange: bytes=0-63\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("FREE_FONT_TLS");
+        let mut response = Vec::new();
+        let mut buf = [0; 1024];
+        loop {
+            let n = stream.read(&mut buf).expect("FREE_FONT_READ");
+            assert!(n > 0 && response.len() < 16384, "FREE_FONT_INCOMPLETE");
+            response.extend_from_slice(&buf[..n]);
+            if let Some(end) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+                if response.len() >= end + 8 {
+                    assert!(
+                        response.starts_with(b"HTTP/1.1 200 ")
+                            || response.starts_with(b"HTTP/1.1 206 "),
+                        "FREE_FONT_HTTP"
+                    );
+                    assert_eq!(
+                        &response[end + 4..end + 8],
+                        b"\0\x01\0\0",
+                        "FREE_FONT_MAGIC"
+                    );
+                    println!("FREE_FONT_OK");
+                    break;
+                }
+            }
+        }
+    }
+
     #[test]
     fn refusals_count_until_a_server_accepts_the_key() {
         let key = GroupKey {
@@ -1430,21 +1689,70 @@ mod tests {
             user_key: [0; 32],
         };
         let other = GroupKey { issued: 2, ..key.clone() };
-        {
-            let mut st = group_state().lock().unwrap();
-            st.parsed = Some(key.clone());
-            st.refusals = 0;
-        }
-        note_refused(&key);
-        note_refused(&other); // another key's refusal is not this key's
-        assert_eq!(group_state().lock().unwrap().refusals, 1);
-        note_refused(&key);
-        assert!(group_state().lock().unwrap().refusals >= REJECT_AFTER);
-        note_accepted(&other); // nor does another key's acceptance clear it
-        assert!(group_state().lock().unwrap().refusals >= REJECT_AFTER);
-        note_accepted(&key);
-        assert_eq!(group_state().lock().unwrap().refusals, 0);
-        group_state().lock().unwrap().parsed = None;
+        let mut state = GroupState {
+            parsed: Some(key.clone()),
+            ..Default::default()
+        };
+        state.note_refused(&key);
+        state.note_refused(&other); // another key's refusal is not this key's
+        assert_eq!(state.refusals, 1);
+        state.note_refused(&key);
+        assert!(state.refusals >= REJECT_AFTER);
+        state.note_accepted(&other); // nor does another key's acceptance clear it
+        assert!(state.refusals >= REJECT_AFTER);
+        state.note_accepted(&key);
+        assert_eq!(state.refusals, 0);
+    }
+
+    #[test]
+    fn retirement_requires_a_fresh_authenticated_response() {
+        let key = GroupKey {
+            host: "h.example".into(), port: 443, tg: 12, code: "aaaaaaaa".into(),
+            issued: 10, user_key: [7; 32],
+        };
+        let other = GroupKey { issued: 11, user_key: [8; 32], ..key.clone() };
+        let make = |code: &str, reason: &str| {
+            let proof = hex::encode(hmac_sha256(&key.user_key,
+                format!("AGU2-REFUSAL\nonce\n{reason}").as_bytes()));
+            format!("HTTP/1.1 {code} x\r\nX-AGU2-Reason: {reason}\r\nX-AGU2-Proof: {proof}\r\n")
+        };
+        let retired = make("409", "superseded");
+        assert_eq!(signed_refusal(&retired, &key, "once"), Some("superseded"));
+        assert_eq!(signed_refusal(&retired, &key, "later"), None);
+        assert_eq!(signed_refusal(&retired, &other, "once"), None);
+        assert_eq!(signed_refusal(&make("429", "superseded"), &key, "once"), None);
+        assert_eq!(signed_refusal(&(retired + "X-AGU2-Proof: x\r\n"), &key, "once"), None);
+        assert_eq!(signed_refusal(&make("429", "connections"), &key, "once"), Some("connections"));
+        assert_eq!(signed_refusal("HTTP/1.1 404 Not Found\r\n", &key, "once"), None);
+
+        let mut state = GroupState { parsed: Some(key.clone()), ..Default::default() };
+        let now = Instant::now();
+        assert!(!state.retire(&other));
+        assert!(state.retire(&key));
+        assert!(state.active_key().is_none());
+        state.note_open(&key);
+        assert!(state.paused(&key, now + Duration::from_secs(3600)));
+        assert!(!state.paused(&other, now));
+        assert!(state.refusals >= REJECT_AFTER);
+    }
+
+    #[test]
+    fn quota_backoff_recovers_without_marking_the_key_dead() {
+        let key = GroupKey {
+            host: "h.example".into(), port: 443, tg: 12, code: "aaaaaaaa".into(),
+            issued: 10, user_key: [7; 32],
+        };
+        let mut state = GroupState { parsed: Some(key.clone()), ..Default::default() };
+        let now = Instant::now();
+        state.backoff(&key, now, 1500, 0.0);
+        state.backoff(&key, now, 1500, 1.0);
+        assert!(state.active_key().as_ref() == Some(&key));
+        assert!(state.paused(&key, now));
+        assert!(!state.paused(&key, now + Duration::from_millis(1500)));
+        state.backoff(&key, now + Duration::from_secs(2), 1500, 0.0);
+        assert!(state.paused(&key, now + Duration::from_secs(4)));
+        assert!(!state.paused(&key, now + Duration::from_secs(5)));
+        assert!(!state.retired && state.refusals == 0);
     }
 
     #[test]
@@ -1638,5 +1946,30 @@ mod tests {
         ] {
             assert_eq!(valid_server_name(bad), None, "{}", bad);
         }
+    }
+
+    #[test]
+    fn pick_server_skips_all_tried_names() {
+        let key = GroupKey {
+            host: "ag1.example.com".into(),
+            port: 443,
+            tg: 1,
+            code: "test".into(),
+            issued: 0,
+            user_key: [0u8; 32],
+        };
+        let mut s1 = Server::new("ag1.example.com".into(), 443);
+        s1.cpu = Some(10);
+        let mut s2 = Server::new("ag2.example.com".into(), 443);
+        s2.cpu = Some(20);
+        let pool = Mutex::new(GroupState {
+            parsed: Some(key.clone()),
+            servers: vec![s1, s2],
+            ..Default::default()
+        });
+        let first = pick_server_from(&pool, &key, &[]).unwrap();
+        let second = pick_server_from(&pool, &key, std::slice::from_ref(&first.1)).unwrap();
+        assert_ne!(first.1, second.1);
+        assert!(pick_server_from(&pool, &key, &[first.1, second.1]).is_none());
     }
 }

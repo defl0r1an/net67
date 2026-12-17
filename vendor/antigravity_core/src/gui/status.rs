@@ -22,8 +22,21 @@ use std::time::Duration;
 use crate::gate::View;
 use crate::ops::{Cap, Status};
 
-pub const VPN_TRAFFIC_NOTICE: &str = "Трафик анлокера идёт через VPN.\n\
-    Если возникают ошибки, добавьте анлокер в исключения приложения VPN.";
+pub const VPN_TRAFFIC_NOTICE: &str = "Служба передаёт запросы приложений через интерфейс VPN.\n\
+    Если возникают ошибки, проверьте маршрут службы в настройках VPN.";
+/// The relay reports only a known product on the actual forwarding adapter.
+/// Older relay reports and mixed or anonymous tunnels keep the generic text.
+pub fn vpn_traffic_notice(gate: &View) -> std::borrow::Cow<'static, str> {
+    let name = gate.relay.as_ref().filter(|r| r.vpn_traffic)
+        .and_then(|r| r.vpn_product.as_deref()).filter(|name| !name.is_empty());
+    match name {
+        Some(name) => format!(
+            "Служба передаёт запросы приложений через {name}.\nЕсли возникают ошибки, проверьте маршрут службы в настройках {name}."
+        ).into(),
+        None => VPN_TRAFFIC_NOTICE.into(),
+    }
+}
+
 pub const GOOGLE_ONE_LABEL: &str = "one.google.com";
 pub const GOOGLE_ONE_URL: &str = "https://one.google.com/";
 
@@ -56,6 +69,8 @@ pub enum Action {
     GoogleOne,
     /// Repair PAID Antigravity configuration and restart stale Antigravity windows.
     FixPaidRestart,
+    /// Switch Antigravity 2.0 Desktop from WSL backend back to Windows and relaunch it.
+    SwitchDesktopFromWsl,
 }
 
 impl Action {
@@ -67,6 +82,7 @@ impl Action {
             Action::Verify => "Пройти верификацию в браузере",
             Action::GoogleOne => GOOGLE_ONE_LABEL,
             Action::FixPaidRestart => "Исправить и перезапустить",
+            Action::SwitchDesktopFromWsl => "Переключить на Windows",
         }
     }
 }
@@ -132,6 +148,10 @@ pub struct Facts {
     pub route: Option<String>,
     /// What keeps the local proxy from listening, as the relay diagnosed it.
     pub proxy_blocked: Option<crate::gate::Blocker>,
+    /// What keeps the dedicated PAID proxy from listening, as the relay diagnosed it.
+    pub paid_proxy_blocked: Option<crate::gate::Blocker>,
+    /// True when Windows changed volume numbering and saved PAID WFP rules no longer match the relay App ID.
+    pub paid_wfp_stale: bool,
     /// What keeps the gate hosts' door on `:443` shut, the same way.
     pub door_blocked: Option<crate::gate::Blocker>,
     /// What keeps the DNS relay off `127.0.0.53:53`. Unlike the other two this
@@ -163,6 +183,10 @@ pub struct Facts {
     pub paid_restart_needed: Vec<String>,
     /// Newest direct-dial socket block (WFP error 10013) while PAID is active.
     pub direct_blocked_10013: Option<Duration>,
+    /// Newest third-party local endpoint/unlocker error on port 8047.
+    pub third_party_8047: Option<Duration>,
+    /// WSL distro name if Antigravity 2.0 Desktop is configured to run its server in WSL.
+    pub desktop_wsl_distro: Option<String>,
 }
 
 /// One 401 can be a token refreshed a moment late; a credential Google stopped
@@ -252,12 +276,9 @@ impl Facts {
             patch_on: s.client_patch.is_on(),
             bypass_on: paid_antigravity || s.bypass_on(),
             relay_running: s.relay_running,
-            relay_uses_vpn: s.relay_running
-                && (relay.is_some_and(|r| r.vpn_traffic)
-                    || matches!(
-                        s.relay_egress,
-                        Some(crate::egress::ClientEgress::Tunnel | crate::egress::ClientEgress::Mixed)
-                    )),
+            // The process-wide sample also includes probes and background checks.
+            // Only a live relay can attest that it is forwarding application data.
+            relay_uses_vpn: relay.is_some_and(|r| r.vpn_traffic),
             relay_outdated: s.relay_outdated,
             // Rules are only owed while the DNS switch is on: a route running alone
             // (own proxy, group, exits) has none by design.
@@ -270,6 +291,17 @@ impl Facts {
             answered,
             route,
             proxy_blocked: blocker(relay, "proxy"),
+            paid_proxy_blocked: blocker(relay, "paid_proxy"),
+            paid_wfp_stale: {
+                #[cfg(windows)]
+                {
+                    crate::paid_windows::wfp_listener_app_id_stale()
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            },
             door_blocked: blocker(relay, "door"),
             dns_blocked: blocker(relay, "dns"),
             cut_off: !crate::dns_forwarder::free_checks_paused()
@@ -287,6 +319,8 @@ impl Facts {
             paid_antigravity,
             paid_restart_needed: s.paid_restart_needed.clone(),
             direct_blocked_10013: gate.direct_blocked_10013.map(|d| aged(d.ago)),
+            third_party_8047: gate.third_party_8047.map(|d| aged(d.ago)),
+            desktop_wsl_distro: s.desktop_wsl_distro.clone(),
         }
     }
 }
@@ -372,6 +406,7 @@ fn blocked(b: &crate::gate::Blocker, exe: &str) -> Headline {
     let effect = match b.what.as_str() {
         "door" => "Antigravity обращается к Google мимо обхода и получает ошибку 400",
         "dns" => "подмена адресов не работает и запросы к Google идут медленнее",
+        "paid_proxy" => "локальный прокси PAID не запущен",
         _ => "обход ошибки 400 работает не полностью",
     };
     // Port 53 held by a service is the one case where the image name is worse
@@ -416,6 +451,24 @@ fn blocked(b: &crate::gate::Blocker, exe: &str) -> Headline {
                 "Порт {port} зарезервирован системой — так делают Hyper-V, WSL и Docker, — \
                  поэтому {effect}. Откройте командную строку от имени администратора, выполните \
                  «net stop winnat», затем «net start winnat» и нажмите «Починить»."
+            ),
+        ),
+        "wfp_stale" => (
+            "Правила PAID устарели после обновления Windows".to_string(),
+            format!(
+                "После обновления Windows или изменения дисков изменился системный путь службы обхода, \
+                 поэтому собственные правила PAID (WFP) блокируют порт {port} (ошибка 10013). \
+                 Антивирус тут ни при чём — нажмите «Починить», чтобы обновить правила PAID."
+            ),
+        ),
+        "wfp_or_denied" => (
+            format!("Порт {port} заблокирован правилами PAID или антивирусом"),
+            format!(
+                "Службе обхода отказано в открытии порта {port} (ошибка 10013), поэтому {effect}. \
+                 Чаще всего это происходит из-за устаревших правил PAID (WFP) после обновления \
+                 Windows, реже — из-за антивируса. Сначала нажмите «Починить» (обновит правила PAID); \
+                 если не поможет — добавьте в исключения антивируса файл {}.",
+                exe_or_default(exe)
             ),
         ),
         "denied" => (
@@ -466,16 +519,27 @@ pub fn blocker_line(b: &crate::gate::Blocker) -> String {
     let what = match b.what.as_str() {
         "door" => "локальные адреса гейт-хостов",
         "dns" => "DNS-релей",
+        "paid_proxy" => "локальный прокси PAID",
         _ => "локальный прокси",
     };
     let why = match b.cause.as_str() {
         "held" if !b.by.is_empty() => format!("порт занят программой «{}»", b.by),
         "held" => "порт занят другой программой".to_string(),
         "reserved" => "порт зарезервирован Windows (Hyper-V/WSL/Docker)".to_string(),
+        "wfp_stale" => "устарели правила PAID (сменился том Windows)".to_string(),
+        "wfp_or_denied" => "доступ запрещён правилами PAID (WFP) или антивирусом".to_string(),
         "denied" => "доступ запрещён — антивирус или файрвол".to_string(),
         _ => "причина не определена".to_string(),
     };
     format!("{what} ({}): {why} — {}", b.addr, b.error)
+}
+
+fn is_cli_paid_label(name: &str) -> bool {
+    matches!(name, "Antigravity CLI" | "Claude Code" | "Codex CLI")
+}
+
+fn can_auto_restart_paid_label(name: &str) -> bool {
+    matches!(name, "Antigravity 2.0" | "Antigravity IDE")
 }
 
 pub fn headline(f: &Facts) -> Headline {
@@ -596,6 +660,35 @@ pub fn headline(f: &Facts) -> Headline {
                 ),
                 action: None,
             },
+            crate::ls_log::OverloadKind::NotFound404 => Headline {
+                tone: Tone::Action,
+                title: "Временная ошибка 404 на стороне Google".into(),
+                detail: format!(
+                    "Google отвечает ошибкой 404 (Requested entity was not found){which} — {}. \
+                     Обход тут ни при чём — запрос до Google дошёл, но сервер Google временно не \
+                     нашёл запрошенную сущность или модель. Повторите запрос или выберите другую модель.",
+                    ago_text(*ago)
+                ),
+                action: None,
+            },
+        };
+    }
+
+    if let Some(ago) = f
+        .third_party_8047
+        .filter(|ago| *ago <= crate::gate::RECENT && unanswered(*ago))
+    {
+        return Headline {
+            tone: Tone::Action,
+            title: "Обнаружен сторонний анлокер (порт 8047)".into(),
+            detail: format!(
+                "Antigravity пытается подключаться через сторонний локальный шлюз 127.0.0.1:8047 \
+                 (например, Antigravity Client) ({}) — некоторые сторонние программы ломают доступ к \
+                 Antigravity. Чтобы AI Unlocker заработал, полностью удалите сторонние анлокеры и клиенты, \
+                 скачайте и установите последнюю версию Antigravity и повторите попытку.",
+                ago_text(ago)
+            ),
+            action: None,
         };
     }
 
@@ -650,7 +743,7 @@ pub fn headline(f: &Facts) -> Headline {
 
     // Something on this machine keeps part of the relay down (P53). Said with
     // the thing to do about it - the 400 it causes says nothing of the sort.
-    if let Some(b) = &f.proxy_blocked {
+    if let Some(b) = f.paid_proxy_blocked.as_ref().or(f.proxy_blocked.as_ref()) {
         return blocked(b, &f.relay_exe);
     }
     // The DNS listener is the other half the relay cannot open by itself. Below
@@ -659,6 +752,17 @@ pub fn headline(f: &Facts) -> Headline {
     // off is a guess.
     if let Some(b) = &f.dns_blocked {
         return blocked(b, &f.relay_exe);
+    }
+    if f.paid_wfp_stale {
+        return Headline {
+            tone: Tone::Action,
+            title: "Правила PAID устарели после обновления Windows".into(),
+            detail: "После обновления Windows или изменения дисков изменился системный путь \
+                     службы обхода, поэтому часть правил PAID (WFP) больше не совпадает с \
+                     приложением. Нажмите «Починить», чтобы обновить защиту PAID."
+                .into(),
+            action: Some(Action::Repair),
+        };
     }
     if f.cut_off {
         match f.net_ok {
@@ -692,19 +796,56 @@ pub fn headline(f: &Facts) -> Headline {
         }
     }
 
+    if f.bypass_on {
+        if let Some(distro) = &f.desktop_wsl_distro {
+            return Headline {
+                tone: Tone::Action,
+                title: format!("Antigravity работает в WSL ({distro})"),
+                detail: format!(
+                    "Antigravity 2.0 запускает сервер внутри WSL ({distro}), поэтому Windows-обход и режим PAID его не видят — трафик идёт мимо. Нажмите кнопку ниже, чтобы переключить Antigravity на обычный режим Windows и перезапустить его."
+                ),
+                action: Some(Action::SwitchDesktopFromWsl),
+            };
+        }
+    }
+
     if !f.paid_restart_needed.is_empty() {
         let apps = f.paid_restart_needed.join(", ");
-        let has_ag = f
+        let has_auto_ag = f
             .paid_restart_needed
             .iter()
-            .any(|name| name.starts_with("Antigravity"));
-        let action = has_ag.then_some(Action::FixPaidRestart);
+            .any(|name| can_auto_restart_paid_label(name));
+        let has_cli = f
+            .paid_restart_needed
+            .iter()
+            .any(|name| is_cli_paid_label(name));
+        let only_cli = f
+            .paid_restart_needed
+            .iter()
+            .all(|name| is_cli_paid_label(name));
+        let action = has_auto_ag.then_some(Action::FixPaidRestart);
+        let title = if only_cli {
+            format!("Требуется перезапуск терминала для {apps}")
+        } else {
+            format!("Требуется перезапуск {apps}")
+        };
+        let detail = if only_cli {
+            format!(
+                "Для активации режима PAID в {apps} полностью закройте все окна терминала (Windows Terminal, PowerShell, cmd или редактора, если запускаете из него) и откройте терминал заново — простого перезапуска внутри того же окна недостаточно, иначе системный фильтр блокирует сеть с ошибкой 10013."
+            )
+        } else if has_cli {
+            format!(
+                "Требуется перезапуск {apps} для активации режима PAID (иначе системный фильтр блокирует сеть с ошибкой 10013). Для CLI полностью закройте все окна терминала и откройте заново — перезапуск в том же окне не обновляет переменные среды."
+            )
+        } else {
+            format!(
+                "Требуется перезапуск {apps} для активации режима PAID (иначе системный фильтр блокирует сеть с ошибкой 10013)."
+            )
+        };
         return Headline {
             tone: Tone::Action,
-            title: format!("Требуется перезапуск {apps}"),
-            detail: format!(
-                "Требуется перезапуск {apps} для активации режима PAID (иначе системный фильтр блокирует сеть с ошибкой 10013)."
-            ),
+            title,
+            detail,
             action,
         };
     }
@@ -718,7 +859,7 @@ pub fn headline(f: &Facts) -> Headline {
                 tone: Tone::Action,
                 title: "Соединение Antigravity заблокировано без PAID (10013)".into(),
                 detail: format!(
-                    "Antigravity обратился напрямую мимо прокси PAID ({}) — системный фильтр заблокировал сокет (ошибка 10013 / access permissions). Нажмите кнопку ниже, чтобы восстановить настройки и перезапустить Antigravity.",
+                    "Antigravity обратился напрямую мимо прокси PAID ({}) — системный фильтр заблокировал сокет (ошибка 10013 / access permissions). Нажмите кнопку ниже, чтобы восстановить настройки и перезапустить Antigravity; для Antigravity CLI полностью закройте все окна терминала и откройте заново.",
                     ago_text(ago)
                 ),
                 action: Some(Action::FixPaidRestart),
@@ -784,6 +925,20 @@ pub fn headline(f: &Facts) -> Headline {
             return blocked(b, &f.relay_exe);
         }
         let (ago, lines) = f.refusal.unwrap_or_default();
+        if f.paid_antigravity
+            && ago <= FIXING_FOR
+            && f.answered.as_ref().is_none_or(|a| a.bypassed)
+        {
+            return Headline {
+                tone: Tone::Action,
+                title: "Antigravity обратился мимо PAID".into(),
+                detail: format!(
+                    "Отказ по региону — {}, но трафик не попал в прокси PAID. Отключите сторонний VPN (если включён) и нажмите кнопку ниже, чтобы синхронизировать настройки и перезапустить Antigravity.",
+                    ago_text(ago)
+                ),
+                action: Some(Action::FixPaidRestart),
+            };
+        }
         let via_free = f.answered.as_ref().is_some_and(Answered::via_free);
         let suggest_free = !via_free && !f.free_active && !f.paid_antigravity;
         let free_hint = if suggest_free {
@@ -1448,6 +1603,32 @@ mod tests {
     }
 
     #[test]
+    fn a_not_found_404_explains_google_side_error_and_clears_after_answer() {
+        let not_found = Facts {
+            overloaded: Some((
+                secs(30),
+                crate::ls_log::OverloadKind::NotFound404,
+                String::new(),
+            )),
+            answer: Some(secs(900)),
+            ..working()
+        };
+        let h = headline(&not_found);
+        assert_eq!(h.tone, Tone::Action);
+        assert_eq!(h.title, "Временная ошибка 404 на стороне Google");
+        assert!(h.detail.contains("404"), "{}", h.detail);
+        assert!(h.detail.contains("Обход тут ни при чём"), "{}", h.detail);
+        assert_eq!(h.action, None);
+
+        let answered = Facts {
+            answer: Some(secs(10)),
+            ..not_found
+        };
+        let h_ok = headline(&answered);
+        assert_eq!(h_ok.tone, Tone::Ok);
+    }
+
+    #[test]
     fn a_dropped_generation_supersedes_an_old_answer() {
         let mut f = Facts {
             answer: Some(secs(2100)),
@@ -1525,8 +1706,7 @@ mod tests {
         assert_eq!(headline(&recovered).tone, Tone::Ok);
     }
 
-    #[test]
-    fn facts_read_requires_relay_last_ok_proof_for_route_badge() {
+    fn status_with_live_relay() -> Status {
         let mut s = Status {
             admin: true,
             installs: Vec::new(),
@@ -1548,6 +1728,7 @@ mod tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         };
         s.installs.push(crate::ops::InstallRow {
@@ -1556,6 +1737,43 @@ mod tests {
             patched: Some(true),
             manual: false,
         });
+        s
+    }
+
+    #[test]
+    fn vpn_notice_names_only_a_confirmed_product() {
+        let mut view = View::default();
+        view.relay = Some(crate::gate::Report {
+            vpn_product: Some("HAPP".into()), ..Default::default()
+        });
+        assert_eq!(vpn_traffic_notice(&view), VPN_TRAFFIC_NOTICE);
+        view.relay.as_mut().unwrap().vpn_traffic = true;
+        assert!(vpn_traffic_notice(&view).contains("через HAPP"));
+        view.relay.as_mut().unwrap().vpn_product = None;
+        assert_eq!(vpn_traffic_notice(&view), VPN_TRAFFIC_NOTICE);
+    }
+
+    #[test]
+    fn vpn_notice_requires_confirmed_forwarding_by_a_live_relay() {
+        use crate::egress::ClientEgress;
+        let mut s = status_with_live_relay();
+        let mut view = View::default();
+        for sample in [ClientEgress::Mixed, ClientEgress::Tunnel] {
+            s.relay_egress = Some(sample);
+            assert!(!Facts::read(&s, &view, Duration::ZERO).relay_uses_vpn);
+            view.relay = Some(crate::gate::Report::default());
+            assert!(!Facts::read(&s, &view, Duration::ZERO).relay_uses_vpn);
+        }
+        s.relay_egress = None;
+        view.relay.as_mut().unwrap().vpn_traffic = true;
+        assert!(Facts::read(&s, &view, Duration::ZERO).relay_uses_vpn);
+        s.relay_running = false;
+        assert!(!Facts::read(&s, &view, Duration::ZERO).relay_uses_vpn);
+    }
+
+    #[test]
+    fn facts_read_requires_relay_last_ok_proof_for_route_badge() {
+        let s = status_with_live_relay();
         let now = crate::gate::now_unix();
         let no_proof_view = View {
             answered: Some(crate::ls_log::Sighting {
@@ -1759,6 +1977,7 @@ mod tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         };
         let now = crate::gate::now_unix();
@@ -1817,6 +2036,22 @@ mod tests {
         assert_eq!(h2.tone, Tone::Action);
         assert_eq!(h2.title, "Требуется перезапуск Antigravity 2.0, Codex CLI");
         assert!(h2.detail.contains("Antigravity 2.0, Codex CLI"));
+        assert!(h2.detail.contains("все окна терминала"));
+        assert_eq!(h2.action, Some(Action::FixPaidRestart));
+
+        let f_cli = Facts {
+            paid_restart_needed: vec!["Antigravity CLI".into()],
+            ..working()
+        };
+        let h_cli = headline(&f_cli);
+        assert_eq!(h_cli.tone, Tone::Action);
+        assert_eq!(
+            h_cli.title,
+            "Требуется перезапуск терминала для Antigravity CLI"
+        );
+        assert!(h_cli.detail.contains("все окна терминала"));
+        assert!(h_cli.detail.contains("10013"));
+        assert_eq!(h_cli.action, None);
 
         let f_clear = working();
         assert_eq!(headline(&f_clear).tone, Tone::Wait);
@@ -1833,6 +2068,105 @@ mod tests {
             h_10013.title,
             "Соединение Antigravity заблокировано без PAID (10013)"
         );
+        assert!(h_10013.detail.contains("все окна терминала"));
         assert_eq!(h_10013.action, Some(Action::FixPaidRestart));
+
+        let mut f_8047 = Facts {
+            third_party_8047: Some(secs(25)),
+            ..working()
+        };
+        let h_8047 = headline(&f_8047);
+        assert_eq!(h_8047.tone, Tone::Action);
+        assert_eq!(h_8047.title, "Обнаружен сторонний анлокер (порт 8047)");
+        assert!(h_8047.detail.contains("127.0.0.1:8047"));
+        assert!(h_8047.detail.contains("удалите сторонние анлокеры"));
+
+        f_8047.answer = Some(secs(10));
+        assert_ne!(
+            headline(&f_8047).title,
+            "Обнаружен сторонний анлокер (порт 8047)"
+        );
+
+        let wsl_on = Facts {
+            bypass_on: true,
+            desktop_wsl_distro: Some("Ubuntu".into()),
+            ..working()
+        };
+        let h_wsl = headline(&wsl_on);
+        assert_eq!(h_wsl.tone, Tone::Action);
+        assert_eq!(h_wsl.title, "Antigravity работает в WSL (Ubuntu)");
+        assert_eq!(h_wsl.action, Some(Action::SwitchDesktopFromWsl));
+
+        let wsl_off = Facts {
+            bypass_on: false,
+            desktop_wsl_distro: Some("Ubuntu".into()),
+            ..working()
+        };
+        assert_ne!(
+            headline(&wsl_off).title,
+            "Antigravity работает в WSL (Ubuntu)"
+        );
+
+        let paid_bypass = Facts {
+            paid_antigravity: true,
+            refusal: Some((secs(20), 2)),
+            answer: None,
+            answered: None,
+            ..working()
+        };
+        let h_paid_bypass = headline(&paid_bypass);
+        assert_eq!(h_paid_bypass.tone, Tone::Action);
+        assert_eq!(h_paid_bypass.title, "Antigravity обратился мимо PAID");
+        assert_eq!(h_paid_bypass.action, Some(Action::FixPaidRestart));
+        assert!(!h_paid_bypass.detail.contains("FREE"));
+    }
+
+    #[test]
+    fn stale_wfp_blocker_points_to_repair_instead_of_antivirus() {
+        let mut paid_blocker = blocker("paid_proxy", "wfp_stale", "");
+        paid_blocker.addr = "127.0.0.1:53130".into();
+        let f_stale = Facts {
+            paid_antigravity: true,
+            paid_proxy_blocked: Some(paid_blocker.clone()),
+            paid_wfp_stale: true,
+            relay_exe: r"C:\ProgramData\AGUnlocker\ag_dns.exe".into(),
+            ..working()
+        };
+        let h_stale = headline(&f_stale);
+        assert_eq!(h_stale.tone, Tone::Action);
+        assert_eq!(h_stale.title, "Правила PAID устарели после обновления Windows");
+        assert!(!h_stale.title.contains("Антивирус"), "{}", h_stale.title);
+        assert!(h_stale.detail.contains("53130"), "{}", h_stale.detail);
+        assert!(h_stale.detail.contains("10013"), "{}", h_stale.detail);
+        assert_eq!(exclusion_path(&f_stale, &h_stale), None);
+        assert_eq!(h_stale.action, Some(Action::Repair));
+        assert!(blocker_line(&paid_blocker).contains("устарели правила PAID"));
+
+        let f_legacy = Facts {
+            paid_antigravity: true,
+            proxy_blocked: Some(blocker("proxy", "wfp_or_denied", "")),
+            relay_exe: r"C:\ProgramData\AGUnlocker\ag_dns.exe".into(),
+            ..working()
+        };
+        let h_legacy = headline(&f_legacy);
+        assert_eq!(h_legacy.tone, Tone::Action);
+        assert!(h_legacy.title.contains("правилами PAID или антивирусом"), "{}", h_legacy.title);
+        assert!(h_legacy.detail.contains("Починить"), "{}", h_legacy.detail);
+        assert!(
+            h_legacy.detail.contains(r"C:\ProgramData\AGUnlocker\ag_dns.exe"),
+            "{}",
+            h_legacy.detail
+        );
+        assert_eq!(h_legacy.action, Some(Action::Repair));
+
+        let f_stale_only = Facts {
+            paid_antigravity: true,
+            paid_wfp_stale: true,
+            ..working()
+        };
+        let h_stale_only = headline(&f_stale_only);
+        assert_eq!(h_stale_only.tone, Tone::Action);
+        assert_eq!(h_stale_only.title, "Правила PAID устарели после обновления Windows");
+        assert_eq!(h_stale_only.action, Some(Action::Repair));
     }
 }

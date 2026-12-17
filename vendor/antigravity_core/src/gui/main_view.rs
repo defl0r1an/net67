@@ -71,10 +71,15 @@ pub(super) struct ViewState {
     focus_setup: bool,
     saving_proxy: Option<Cap>,
     proxy_saved: Option<(Cap, Result<(), String>)>,
+    custom_dns_saved: Option<Result<String, String>>,
     free_cmd_copied: bool,
     free_manual_activate: bool,
     free_last_auto_key: Option<String>,
     free_clipboard_checked_at: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    gemini_tab_message: Option<String>,
+    #[cfg(windows)]
+    pub(super) web: super::web_extension::Panel,
     relay_path_copied: Option<Instant>,
     log_copied: Option<(Instant, bool)>,
     confirm_deactivation: bool,
@@ -133,10 +138,16 @@ impl ViewState {
         }
         self.proxy_saved = Some((cap, result));
     }
+
+    pub(super) fn custom_dns_saved(&mut self, result: Result<String, String>) {
+        self.custom_dns_saved = Some(result);
+    }
 }
 
 pub fn view(app: &mut App, ui: &mut egui::Ui) {
     #[cfg(windows)]
+    app.main_view.web.poll();
+    #[cfg(any(windows, target_os = "linux"))]
     if app.main_view.page != Page::Overview {
         app.paid_activation.dismiss_device_popup();
     }
@@ -263,7 +274,8 @@ fn page_content(app: &mut App, ui: &mut egui::Ui) {
         }
         Page::Tariffs => {
             title(app, ui, Page::Tariffs.label());
-            tariffs_page(ui, &mut app.main_view.page);
+            let mv = &mut app.main_view;
+            tariffs_page(ui, &mut mv.page, &mut mv.product_icons);
         }
         Page::Settings => {
             title(app, ui, Page::Settings.label());
@@ -284,12 +296,26 @@ struct TariffLink {
 }
 
 #[derive(serde::Deserialize)]
+struct TariffChip {
+    label: String,
+    icon: String,
+}
+
+#[derive(serde::Deserialize)]
+struct TariffChipGroup {
+    heading: String,
+    items: Vec<TariffChip>,
+}
+
+#[derive(serde::Deserialize)]
 struct TariffSection {
     title: String,
     #[serde(default)]
     badge: Option<String>,
     subtitle: String,
     points: Vec<String>,
+    #[serde(default)]
+    app_groups: Vec<TariffChipGroup>,
     #[serde(default)]
     support_note: Option<TariffLink>,
     #[serde(default)]
@@ -455,7 +481,25 @@ fn render_inline_text(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Col
     });
 }
 
-fn tariff_card(ui: &mut egui::Ui, section: &TariffSection, highlight: bool, page: &mut Page) {
+fn tariff_chip_group(icon: &str) -> Option<crate::paid::PaidGroup> {
+    use crate::paid::PaidGroup;
+    match icon {
+        "antigravity" => Some(PaidGroup::Antigravity),
+        "claude" => Some(PaidGroup::Claude),
+        "codex" => Some(PaidGroup::Codex),
+        "gemini" => Some(PaidGroup::Gemini),
+        "browsers" => Some(PaidGroup::Browsers),
+        _ => None,
+    }
+}
+
+fn tariff_card(
+    ui: &mut egui::Ui,
+    section: &TariffSection,
+    highlight: bool,
+    page: &mut Page,
+    icons: &mut std::collections::HashMap<crate::paid::PaidGroup, egui::TextureHandle>,
+) {
     let colors = theme::palette(ui);
     let fill = if highlight { colors.soft } else { colors.card };
     let title_color = if highlight { colors.accent_text } else { colors.text };
@@ -515,6 +559,45 @@ fn tariff_card(ui: &mut egui::Ui, section: &TariffSection, highlight: bool, page
                     render_inline_text(ui, &bullet, 13.5, colors.text);
                     ui.add_space(6.0);
                 }
+                for group in &section.app_groups {
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&group.heading)
+                                .size(12.5)
+                                .strong()
+                                .color(colors.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(3.0);
+                    let chip_fill = if highlight { colors.card } else { colors.chrome };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        for chip in &group.items {
+                            egui::Frame::new()
+                                .fill(chip_fill)
+                                .stroke(egui::Stroke::new(1.0, colors.line))
+                                .corner_radius(egui::CornerRadius::same(12))
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        if let Some(paid_group) = tariff_chip_group(&chip.icon) {
+                                            product_icon_sized(icons, ui, paid_group, 14.0);
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(&chip.label)
+                                                .size(12.0)
+                                                .strong()
+                                                .color(colors.text),
+                                        );
+                                    });
+                                });
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
                 if let Some(note) = &section.support_note {
                     ui.add_space(4.0);
                     let combined = format!(
@@ -545,15 +628,19 @@ fn tariff_card(ui: &mut egui::Ui, section: &TariffSection, highlight: bool, page
         });
 }
 
-fn tariffs_page(ui: &mut egui::Ui, page: &mut Page) {
+fn tariffs_page(
+    ui: &mut egui::Ui,
+    page: &mut Page,
+    icons: &mut std::collections::HashMap<crate::paid::PaidGroup, egui::TextureHandle>,
+) {
     let doc = tariffs_doc();
     let colors = theme::palette(ui);
     ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
         ui.add(egui::Label::new(egui::RichText::new(&doc.intro).size(13.5).color(colors.text)).wrap());
         ui.add_space(12.0);
         ui.columns(2, |cols| {
-            tariff_card(&mut cols[0], &doc.free, false, page);
-            tariff_card(&mut cols[1], &doc.paid, true, page);
+            tariff_card(&mut cols[0], &doc.free, false, page, icons);
+            tariff_card(&mut cols[1], &doc.paid, true, page, icons);
         });
         ui.add_space(12.0);
         ui.add(egui::Label::new(egui::RichText::new(&doc.outro).size(13.5).color(colors.muted)).wrap());
@@ -579,6 +666,8 @@ fn license_header(ui: &mut egui::Ui, label: &str, active: bool) {
 
 fn license(app: &mut App, ui: &mut egui::Ui) {
     let paid = crate::paid::enabled();
+    #[cfg(windows)]
+    let paid = paid || app.main_view.web.selected() == crate::browser_web::Mode::Paid;
     let colors = theme::palette(ui);
     let group = app.status.as_ref().map(|status| status.group_proxy.clone());
     let saved = proxy_configured(app, Cap::GroupProxy);
@@ -591,7 +680,7 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
             status
                 .paid_apps
                 .iter()
-                .filter(|row| row.found && row.app.paid_implemented())
+                .filter(|row| row.found && row.app.include_in_bulk())
                 .map(|row| row.app)
                 .collect()
         })
@@ -604,7 +693,7 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
         .stroke(egui::Stroke::new(1.0, colors.line))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 let total_w = ui.available_width();
                 let gap = 16.0;
@@ -635,7 +724,13 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
                                 |ui| {
                                     ui.set_min_width(right_w);
                                     ui.set_max_width(right_w);
-                                    paid_license_block(app, ui, paid, &found_paid);
+                                    paid_license_block(
+                                        app,
+                                        ui,
+                                        paid,
+                                        #[cfg(windows)]
+                                        &found_paid,
+                                    );
                                 },
                             )
                             .response
@@ -652,9 +747,9 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
                     egui::Stroke::new(1.0, colors.line),
                 );
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             let _ = paid;
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             free_license_block(app, ui, saved, group.as_ref());
 
             if !saved || free_rejected {
@@ -662,7 +757,11 @@ fn license(app: &mut App, ui: &mut egui::Ui) {
                     Some((Cap::GroupProxy, Err(error))) => Some((colors.bad, error.as_str())),
                     _ if app.main_view.free_cmd_copied => Some((
                         colors.ok,
-                        "Команда для активации лицензии скопирована. Отправьте её в Телеграм группу.",
+                        "Команда скопирована: вставьте и отправьте её в группе Telegram, затем нажмите кнопку в ответе бота — FREE активируется сам.",
+                    )),
+                    _ if !app.main_view.free_manual_activate => Some((
+                        colors.muted,
+                        "Откроется группа Telegram — вставьте команду и нажмите кнопку бота.",
                     )),
                     _ => None,
                 };
@@ -679,8 +778,9 @@ const BOT_CMD_ERROR: &str = "Команду для бота нужно отпр�
 const FREE_CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(800);
 
 fn is_bot_command(text: &str) -> bool {
-    let trimmed = text.trim();
-    trimmed.len() >= 5 && trimmed[..4].eq_ignore_ascii_case("/ag+")
+    let bytes = text.trim().as_bytes();
+    (bytes.len() >= 5 && bytes[..4].eq_ignore_ascii_case(b"/ag+"))
+        || (bytes.len() >= 7 && bytes[..6].eq_ignore_ascii_case(b"/free+"))
 }
 
 fn reject_bot_command_if_present(app: &mut App) -> bool {
@@ -726,7 +826,12 @@ fn free_license_block(
     state: Option<&State>,
 ) {
     let colors = theme::palette(ui);
-    let free_active = saved && matches!(state, Some(State::On));
+    let desktop_free = saved && matches!(state, Some(State::On));
+    #[cfg(windows)]
+    let web_free = saved && app.main_view.web.selected() == crate::browser_web::Mode::Free;
+    #[cfg(not(windows))]
+    let web_free = false;
+    let free_active = desktop_free || web_free;
     let free_rejected = saved && matches!(state, Some(State::Partial(_)));
     let enabled = !app.is_busy() && app.main_view.saving_proxy.is_none();
     ui.horizontal(|ui| {
@@ -743,7 +848,9 @@ fn free_license_block(
             && !(app.paid_activation.checked_once() && !app.paid_activation.eligible());
         #[cfg(not(windows))]
         let paid_in_use = false;
-        let (status, color) = if free_active {
+        let (status, color) = if web_free && !desktop_free {
+            ("В браузерах выбран FREE", colors.ok)
+        } else if free_active {
             ("Лицензия FREE: активна", colors.ok)
         } else if paid_in_use {
             ("Не используется: активен PAID", colors.ok)
@@ -763,6 +870,17 @@ fn free_license_block(
                     "Включить FREE"
                 };
                 if ui.add_enabled(enabled, egui::Button::new(action)).clicked() {
+                    #[cfg(windows)]
+                    if web_free {
+                        if let Err(error) = crate::browser_web::set_mode(crate::browser_web::Mode::Off) {
+                            app.main_view.proxy_saved = Some((Cap::GroupProxy, Err(error)));
+                            return;
+                        }
+                        app.main_view.web.invalidate();
+                        if !desktop_free {
+                            return;
+                        }
+                    }
                     app.worker.send(Cmd::Set(Cap::GroupProxy, !free_active));
                 }
             }
@@ -799,10 +917,10 @@ fn free_license_block(
         ui.spacing_mut().item_spacing.x = 6.0;
         if !app.main_view.free_cmd_copied {
             if get_free_button(ui, enabled && app.main_view.saving_proxy.is_none())
-                .on_hover_text("Скопировать команду для бота в буфер обмена")
+                .on_hover_text("Скопировать команду и открыть группу Telegram")
                 .clicked()
             {
-                let command = format!("/ag+{}", crate::hwid::pc_code());
+                let command = format!("/free+{}", crate::hwid::pc_code());
                 if crate::utils::set_clipboard_text(&command) {
                     app.main_view.free_cmd_copied = true;
                     app.main_view.free_clipboard_checked_at = Some(Instant::now());
@@ -814,6 +932,7 @@ fn free_license_block(
                     {
                         app.main_view.proxy_saved = None;
                     }
+                    crate::utils::open_url_as_user(TELEGRAM_KEYS_URL);
                 } else {
                     ui.ctx().copy_text(command);
                     app.main_view.free_manual_activate = true;
@@ -824,33 +943,37 @@ fn free_license_block(
                 }
             }
         } else if ui
-            .add_enabled(enabled, egui::Button::new("Отправить команду в ТГ"))
+            .add_enabled(enabled, egui::Button::new("Открыть Telegram"))
             .on_hover_text("Открыть Telegram-группу и отправить скопированную команду боту")
             .clicked()
         {
+            let command = format!("/free+{}", crate::hwid::pc_code());
+            let should_recopy = crate::utils::clipboard_text().as_deref().is_none_or(|clip| {
+                clip.trim() != command && crate::group_key::looks_like_key(clip).is_none()
+            });
+            if should_recopy {
+                let _ = crate::utils::set_clipboard_text(&command);
+            }
             crate::utils::open_url_as_user(TELEGRAM_KEYS_URL);
         }
-        let field = egui::TextEdit::singleline(&mut app.group_key_input)
-            .hint_text("вставьте код из ТГ")
-            .desired_width(ui.available_width().max(100.0))
-            .margin(egui::Margin::symmetric(7, 3))
-            .background_color(colors.sunken);
-        let response = ui
-            .add_enabled(enabled, field)
-            .on_hover_text("Вставьте код из Telegram. Правый клик — вставить из буфера");
-        if response.secondary_clicked() && enabled {
-            if let Some(text) = crate::utils::clipboard_text() {
-                app.group_key_input = text.trim().to_string();
+        if app.main_view.free_manual_activate {
+            let field = egui::TextEdit::singleline(&mut app.group_key_input)
+                .hint_text("вставьте код из ТГ")
+                .desired_width(ui.available_width().max(100.0))
+                .margin(egui::Margin::symmetric(7, 3))
+                .background_color(colors.sunken);
+            let response = ui
+                .add_enabled(enabled, field)
+                .on_hover_text("Вставьте код из Telegram. Правый клик — вставить из буфера");
+            if response.secondary_clicked() && enabled {
+                if let Some(text) = crate::utils::clipboard_text() {
+                    app.group_key_input = text.trim().to_string();
+                }
             }
+            reject_bot_command_if_present(app);
+            enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         }
-        if !reject_bot_command_if_present(app)
-            && !app.main_view.free_manual_activate
-            && enabled
-        {
-            let current = app.group_key_input.clone();
-            maybe_auto_activate_free_from_text(app, &current);
-        }
-        enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
     });
     if app.main_view.free_manual_activate {
         ui.add_space(3.0);
@@ -862,9 +985,6 @@ fn free_license_block(
             let text = app.group_key_input.trim().to_string();
             submit_group_key(app, text);
         }
-    } else if enter && enabled && !app.group_key_input.trim().is_empty() {
-        let text = app.group_key_input.trim().to_string();
-        submit_group_key(app, text);
     }
 }
 
@@ -872,12 +992,12 @@ fn get_free_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     widgets::green_compact_accent(ui, "Получить FREE", enabled)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn paid_license_block(
     app: &mut App,
     ui: &mut egui::Ui,
     paid: bool,
-    found_paid: &[crate::paid::PaidApp],
+    #[cfg(windows)] found_paid: &[crate::paid::PaidApp],
 ) {
     let colors = theme::palette(ui);
     let paid_active =
@@ -888,7 +1008,10 @@ fn paid_license_block(
         app.paid_activation.view_device_usage(ui);
     });
     ui.add_space(3.0);
-    app.paid_activation.view_compact(ui, found_paid);
+    #[cfg(windows)]
+    app.paid_activation.view_compact(ui, found_paid, &mut app.main_view.web);
+    #[cfg(target_os = "linux")]
+    app.paid_activation.view_storefront(ui);
     if let Some((color, text)) = paid_status_line(app, colors, paid) {
         ui.add_space(3.0);
         let font_size = if color == colors.bad { 12.0 } else { 14.0 };
@@ -899,7 +1022,7 @@ fn paid_license_block(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn paid_status_line(
     app: &App,
     colors: &theme::Palette,
@@ -932,13 +1055,17 @@ fn paid_status_line(
             ))
         }
     } else if app.paid_activation.eligible() {
+        #[cfg(windows)]
+        let status = "Лицензия PAID выдана, не включена";
+        #[cfg(target_os = "linux")]
+        let status = "Лицензия PAID подключена";
         let msg = if let Some(until) = app.paid_activation.expires_at() {
             format!(
-                "Лицензия PAID выдана, не включена · до {}",
+                "{status} · до {}",
                 crate::paid::format_moscow_expiry(until)
             )
         } else {
-            "Лицензия PAID выдана, не включена".into()
+            status.into()
         };
         Some((colors.ok, msg))
     } else if let Some(msg) = app
@@ -1226,6 +1353,7 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
             crate::utils::open_url_as_user(status::GOOGLE_ONE_URL);
         }
         Some(Action::FixPaidRestart) => app.worker.send(Cmd::FixPaidRestart),
+        Some(Action::SwitchDesktopFromWsl) => app.worker.send(Cmd::SwitchDesktopFromWsl),
         None => {}
     }
     if copy {
@@ -1252,7 +1380,7 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
     }
     if f.relay_uses_vpn {
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(status::VPN_TRAFFIC_NOTICE).color(theme::palette(ui).warn));
+        ui.label(egui::RichText::new(status::vpn_traffic_notice(&app.gate).as_ref()).color(theme::palette(ui).warn));
         vpn_exclusion_button(app, ui, &f);
     }
 }
@@ -1408,9 +1536,9 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
     };
     #[cfg(not(windows))]
     let (paid_active, paid_protected) = (false, false);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let paid_eligible = app.paid_activation.eligible();
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let paid_eligible = false;
     #[cfg(windows)]
     let paid_busy = app.paid_activation.busy();
@@ -1426,19 +1554,25 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
             if paid_protected {
                 ui.colored_label(
                     colors.ok,
-                    "Режим PAID защищает трафик от утечек.",
+                    "Для выбранных приложений настроена защита PAID.",
                 );
             } else if paid_active {
                 ui.colored_label(colors.muted, "Защита PAID ещё не подтверждена. Подробности в журнале.");
+            } else if cfg!(target_os = "linux") && paid_eligible {
+                widgets::hint(ui, "Маршрут применяется при следующем запуске приложения.");
             } else if paid_eligible {
                 ui.colored_label(
                     colors.ok,
-                    "Лицензия PAID готова — выберите нужные IDE переключателями ниже.",
+                    "Лицензия PAID готова. Выберите приложения ниже.",
                 );
             } else {
                 widgets::hint(
                     ui,
-                    "FREE поддерживается для Antigravity и Gemini. Для остальных IDE и маршрута PAID активируйте PAID на вкладке «Обзор».",
+                    if cfg!(windows) {
+                        "FREE доступен для Antigravity, Gemini и Google AI Studio. Подключить PAID можно на вкладке «Обзор»."
+                    } else {
+                        "FREE доступен для Antigravity и Gemini. Подключить PAID можно на вкладке «Обзор»."
+                    },
                 );
             }
             #[cfg(windows)]
@@ -1495,6 +1629,18 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
     );
 
     #[cfg(windows)]
+    {
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            product_icon(&mut app.main_view, ui, crate::paid::PaidGroup::Browsers);
+            section_title(ui, "Браузеры");
+        });
+        ui.separator();
+        if app.main_view.web.show(ui, &paid_apps, idle) {
+            app.paid_activation.request_apps(without_legacy_browsers(&crate::paid::active_apps()), ui.ctx());
+        }
+    }
+    #[cfg(windows)]
     if let Some((toggled, turn_on)) = toggle_app {
         let next = next_paid_apps_after_toggle(
             &crate::paid::active_apps(),
@@ -1504,8 +1650,21 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
         );
         app.paid_activation.request_apps(next, ui.ctx());
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    if let Some((kind, paid)) = toggle_app {
+        let install = rows
+            .iter()
+            .find(|row| row.label == kind.label())
+            .and_then(|row| row.path.clone());
+        app.worker.send(Cmd::SetLinuxPaidRoute(kind, paid, install));
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = toggle_app;
+}
+
+#[cfg(any(windows, test))]
+fn without_legacy_browsers(active: &[crate::paid::PaidApp]) -> Vec<crate::paid::PaidApp> {
+    active.iter().copied().filter(|app| !app.is_browser()).collect()
 }
 
 #[cfg(any(windows, test))]
@@ -1537,6 +1696,7 @@ fn paid_app_for_label(label: &str) -> Option<crate::paid::PaidApp> {
         "Antigravity 2.0" => Some(crate::paid::PaidApp::AntigravityDesktop),
         "Antigravity IDE" => Some(crate::paid::PaidApp::AntigravityIde),
         "Antigravity CLI" => Some(crate::paid::PaidApp::AntigravityCli),
+        "Antigravity CLI (WSL)" => Some(crate::paid::PaidApp::AntigravityCliWsl),
         "Antigravity для VS Code" => Some(crate::paid::PaidApp::AntigravityVscode),
         _ => None,
     }
@@ -1608,7 +1768,7 @@ fn integration_row(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if let Some(status) = paid_status {
                 let mut paid_on = status.active;
-                let can_toggle = cfg!(windows)
+                let can_toggle = cfg!(any(windows, target_os = "linux"))
                     && !app.is_busy()
                     && !paid_busy
                     && (status.found || paid_on)
@@ -1630,6 +1790,8 @@ fn integration_row(
                 if route_switch(ui, status.app, &mut paid_on, can_toggle, tip).changed() {
                     *toggle_app = Some((status.app, paid_on));
                 }
+            } else if cfg!(target_os = "linux") && row.label == "Antigravity для VS Code" {
+                ui.label(egui::RichText::new("FREE").size(11.5).color(colors.muted));
             }
             let edit = ui.add_enabled(
                 enabled,
@@ -1650,6 +1812,11 @@ fn integration_row(
                     && widgets::command(ui, widgets::REPAIR, "Пропатчить", false, enabled).clicked()
                 {
                     app.worker.send(Cmd::PatchInstall(path.clone()));
+                }
+            } else if cfg!(windows) && row.label == "Antigravity CLI (WSL)" {
+                #[cfg(windows)]
+                if widgets::command(ui, widgets::REFRESH, "Найти в WSL", false, enabled).clicked() {
+                    app.worker.send(Cmd::ScanWsl);
                 }
             }
             match (&row.path, row.patched) {
@@ -1727,14 +1894,23 @@ fn integration_row(
 }
 
 fn product_icon(state: &mut ViewState, ui: &mut egui::Ui, group: crate::paid::PaidGroup) {
-    let texture = state.product_icons.entry(group).or_insert_with(|| {
+    product_icon_sized(&mut state.product_icons, ui, group, 20.0);
+}
+
+fn product_icon_sized(
+    icons: &mut std::collections::HashMap<crate::paid::PaidGroup, egui::TextureHandle>,
+    ui: &mut egui::Ui,
+    group: crate::paid::PaidGroup,
+    size: f32,
+) {
+    let texture = icons.entry(group).or_insert_with(|| {
         ui.ctx().load_texture(
             format!("{group:?}-group-icon"),
             super::icon::product_image(group),
             egui::TextureOptions::LINEAR,
         )
     });
-    let mut icon = egui::Image::new((texture.id(), egui::vec2(20.0, 20.0)));
+    let mut icon = egui::Image::new((texture.id(), egui::vec2(size, size)));
     if group == crate::paid::PaidGroup::Codex {
         icon = icon.tint(theme::palette(ui).text);
     }
@@ -1814,14 +1990,29 @@ fn paid_group_section(
         }
         ui.push_id((title, index), |ui| {
             ui.horizontal(|ui| {
-                let label = ui.label(item.app.label());
+                let web = cfg!(target_os = "linux") && item.app == crate::paid::PaidApp::GeminiDesktop;
+                let label = ui.label(if web { "Gemini Web" } else { item.app.label() });
                 if let Some(hint) = &item.path_hint {
                     label.on_hover_text(hint);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut on = item.active;
                     let implemented = item.app.paid_implemented();
-                    let can_toggle = cfg!(windows)
+                    if web && !item.active && !item.found && item.path_hint.is_some() {
+                        widgets::hint(ui, "Проверьте ярлык и установку Chrome");
+                        return;
+                    }
+                    if web && !item.active && item.path_hint.is_none() {
+                        if item.found {
+                            if ui.add_enabled(idle, egui::Button::new("Добавить в меню")).clicked() {
+                                *toggle_app = Some((item.app, false));
+                            }
+                        } else {
+                            widgets::hint(ui, "Нужен Google Chrome Stable");
+                        }
+                        return;
+                    }
+                    let can_toggle = (cfg!(windows) || web)
                         && idle
                         && (item.found || on)
                         && implemented
@@ -1856,8 +2047,50 @@ fn paid_group_section(
             if item.app == crate::paid::PaidApp::ChatGptDesktop && item.active {
                 widgets::hint(ui, "Запуск через меню «Пуск» → «ChatGPT (PAID)».");
             }
+            #[cfg(target_os = "linux")]
+            if item.app == crate::paid::PaidApp::GeminiDesktop {
+                widgets::hint(ui, "Ярлык «Gemini (AI Unlocker)» открывает отдельное окно Chrome со своим профилем. Для изоляции PAID нужны Wayland и bubblewrap.");
+                if item.found && item.path_hint.is_some() {
+                    gemini_tab_options(state, ui, idle);
+                }
+            }
         });
     }
+}
+
+#[cfg(target_os = "linux")]
+fn gemini_tab_options(state: &mut ViewState, ui: &mut egui::Ui, idle: bool) {
+    use crate::gemini_linux::tab;
+    ui.collapsing("Обычная вкладка Chrome", |ui| {
+        widgets::hint(ui, "Вкладка использует текущий аккаунт Chrome. Пока она открыта, выбранный маршрут действует для адресов Gemini во всём профиле. Строгая сетевая изоляция PAID доступна только в отдельном окне.");
+        let installed = tab::installed();
+        let label = if installed {
+            "Обновить и скопировать путь"
+        } else {
+            "Подготовить и скопировать путь"
+        };
+        if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
+            state.gemini_tab_message = Some(match tab::install() {
+                Ok(dir) => {
+                    let path = dir.display().to_string();
+                    ui.ctx().copy_text(path.clone());
+                    format!("Путь к папке скопирован\n{path}")
+                }
+                Err(e) => format!("Не удалось подготовить расширение. {e}"),
+            });
+        }
+        if let Some(message) = &state.gemini_tab_message {
+            widgets::hint(ui, message);
+        }
+        widgets::hint(ui, "В Chrome для Linux откройте chrome://extensions, включите режим разработчика и выберите «Загрузить распакованное расширение». Нажмите Ctrl+L и вставьте путь к папке. После обновления перезагрузите расширение.");
+        widgets::hint(ui, "Закрепите «AI Unlocker» на панели Chrome. Нажмите значок, чтобы открыть Gemini. Для смены режима закройте все открытые через него вкладки.");
+        if installed && ui.add_enabled(idle, egui::Button::new("Убрать подключение к Chrome")).clicked() {
+            state.gemini_tab_message = Some(match tab::remove() {
+                Ok(()) => "Связь с Chrome отключена. Удалите расширение на странице chrome://extensions.".into(),
+                Err(e) => format!("Не удалось убрать подключение. {e}"),
+            });
+        }
+    });
 }
 
 /// Debug builds can unfold network diagnostics on start.
@@ -1948,16 +2181,18 @@ fn network_facts(app: &App, ui: &mut egui::Ui, relay_uses_vpn: bool) {
     };
     let vpn = if !r.tunnel {
         "VPN не обнаружен.".to_string()
+    } else if r.physical_traffic {
+        "VPN включён. Активные соединения приложений через службу используют физический сетевой адаптер.".to_string()
     } else if r.vpn_exit.is_empty() {
-        "VPN включён — соединения службы с сервисами разблокировки идут мимо него.".to_string()
+        "VPN включён. Маршрут запросов приложений пока не определён.".to_string()
     } else if crate::upstream::region_is_blocked(&r.vpn_exit) {
         format!(
-            "VPN включён, выход: {} — там ошибка 400, поэтому соединения идут мимо него.",
+            "VPN включён, выход: {}. Для этого выхода обнаружена ошибка 400.",
             r.vpn_exit
         )
     } else {
         format!(
-            "VPN включён, выход: {} — используется как один из путей.",
+            "VPN включён, выход: {}. Это один из доступных маршрутов.",
             r.vpn_exit
         )
     };
@@ -2139,7 +2374,7 @@ fn providers_list(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn settings(app: &mut App, ui: &mut egui::Ui) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         let color = theme::palette(ui);
         section_title(ui, "Подключить устройство к действующей лицензии");
@@ -2302,11 +2537,22 @@ fn custom_dns_field(app: &mut App, ui: &mut egui::Ui) {
         ).labelled_by(label.id).on_hover_text(
             "Несколько адресов можно разделить пробелами. Примеры: 77.88.8.8, https://dns.example.com/dns-query, tls://dns.example.com.",
         );
+        if response.changed() {
+            app.main_view.custom_dns_saved = None;
+        }
         let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if widgets::command(ui, widgets::CHECK, "Сохранить", false, enabled).clicked() || (enabled && enter) {
+            app.main_view.custom_dns_saved = None;
             app.worker.send(Cmd::SetCustomDns(app.custom_dns_input.clone()));
         }
     });
+    if let Some(result) = &app.main_view.custom_dns_saved {
+        let (text, ink) = match result {
+            Ok(msg) => (msg.as_str(), colors.ok),
+            Err(err) => (err.as_str(), colors.bad),
+        };
+        ui.label(egui::RichText::new(text).size(12.5).color(ink));
+    }
 }
 
 fn cap_row(app: &mut App, ui: &mut egui::Ui, cap: Cap) {
@@ -2513,14 +2759,13 @@ fn log_keys(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn progress_message(app: &App) -> Option<&str> {
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(message) = app.paid_activation.progress_message() {
+        return Some(message);
+    }
     #[cfg(windows)]
-    {
-        if let Some(message) = app.paid_activation.progress_message() {
-            return Some(message);
-        }
-        if app.startup.applying() {
-            return Some("Применяем настройку автозапуска…");
-        }
+    if app.startup.applying() {
+        return Some("Применяем настройку автозапуска…");
     }
     if let Some(message) = app.app_update.progress() {
         return Some(message);
@@ -2581,6 +2826,10 @@ fn deactivation_dialog(app: &mut App, ctx: &egui::Context) {
         ui.set_max_width(420.0);
         section_title(ui, "Полная деактивация");
         ui.label("Antigravity будет закрыт. Патчи будут сняты, обход выключен, фоновые службы и данные анлокера удалены.");
+        #[cfg(windows)]
+        if crate::browser_web::root().is_dir() {
+            ui.label("Расширение AI Unlocker останется в браузере с выключенным маршрутом.");
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let confirm = widgets::command(ui, widgets::POWER, "Деактивировать", false, !app.is_busy()).clicked();
             let cancel = ui.button("Отмена").clicked();
@@ -3133,11 +3382,12 @@ mod panel_tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         };
         let mut app = App {
             screen: super::super::Screen::Main,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             paid_activation: super::super::paid_activation::PaidActivation::default(),
             #[cfg(debug_assertions)]
             store_test: None,
@@ -3234,6 +3484,7 @@ mod panel_tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         };
         let mut app = App {
@@ -3344,6 +3595,7 @@ mod panel_tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         };
         let mut paid_activation = super::super::paid_activation::PaidActivation::default();
@@ -3593,6 +3845,7 @@ mod panel_tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         };
         let main_view = ViewState::default();
@@ -3675,26 +3928,32 @@ mod panel_tests {
             })
         };
 
-        // Initial state: "Получить FREE", no manual "Активировать лицензию" button.
+        // Initial state: "Получить FREE", no code input field or manual button.
         let (out_init, init_texts, _, _) = run_overview(&mut app);
         let init_joined = init_texts.join("\n");
         assert!(bounds_in(&out_init, "Получить FREE").is_some(), "{init_joined}");
-        assert!(bounds_in(&out_init, "Отправить команду в ТГ").is_none(), "{init_joined}");
+        assert!(bounds_in(&out_init, "Открыть Telegram").is_none(), "{init_joined}");
         assert!(bounds_in(&out_init, "Открыть Витрину").is_some(), "{init_joined}");
+        assert!(
+            init_joined.contains("Откроется группа Telegram — вставьте команду и нажмите кнопку бота."),
+            "{init_joined}"
+        );
+        assert!(!init_joined.contains("вставьте код из ТГ"), "{init_joined}");
         assert!(!init_joined.contains("Подключить по коду"), "{init_joined}");
         assert!(!init_joined.contains("Активировать лицензию"), "{init_joined}");
         out_init.drop_without_applying_deltas();
 
-        // After command copy: "Отправить команду в ТГ" and feedback, still no manual button.
+        // After command copy: "Открыть Telegram" and instruction, still no input field or manual button.
         app.main_view.free_cmd_copied = true;
         let (out_copied, copied_texts, copied_bottom, copied_panel_bottom) = run_overview(&mut app);
         let copied_joined = copied_texts.join("\n");
-        let tg_btn = bounds_in(&out_copied, "Отправить команду в ТГ").expect("TG button");
+        let tg_btn = bounds_in(&out_copied, "Открыть Telegram").expect("TG button");
         assert!(bounds_in(&out_copied, "Получить FREE").is_none(), "{copied_joined}");
+        assert!(!copied_joined.contains("вставьте код из ТГ"), "{copied_joined}");
         assert!(!copied_joined.contains("Активировать лицензию"), "{copied_joined}");
         assert!(
             copied_joined.contains(
-                "Команда для активации лицензии скопирована. Отправьте её в Телеграм группу."
+                "Команда скопирована: вставьте и отправьте её в группе Telegram, затем нажмите кнопку в ответе бота — FREE активируется сам."
             ),
             "{copied_joined}"
         );
@@ -3826,6 +4085,7 @@ mod panel_tests {
             providers: Vec::new(),
             paid_apps: Vec::new(),
             paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
             relay_egress: None,
         };
         let mut main_view = ViewState::default();
@@ -3984,6 +4244,10 @@ mod panel_tests {
         assert!(reject_bot_command_if_present(&mut app));
         assert!(app.group_key_input.is_empty());
 
+        app.group_key_input = "/free+abcd1234".into();
+        assert!(reject_bot_command_if_present(&mut app));
+        assert!(app.group_key_input.is_empty());
+
         // Non-key clipboard text is ignored.
         assert!(!maybe_auto_activate_free_from_text(&mut app, "hello world"));
         assert!(worker_rx.try_recv().is_err());
@@ -4127,6 +4391,14 @@ mod panel_tests {
     }
 
     #[test]
+    fn migrating_browser_policies_preserves_selected_desktop_apps() {
+        use crate::paid::PaidApp::*;
+        let active = [CodexCli, Chrome, Edge, ClaudeDesktop, Firefox];
+        assert_eq!(without_legacy_browsers(&active), [CodexCli, ClaudeDesktop]);
+        assert!(without_legacy_browsers(&[Chrome]).is_empty());
+    }
+
+    #[test]
     fn toggling_gpt_drops_stale_missing_antigravity_desktop() {
         use crate::paid::{PaidApp, PaidAppStatus};
 
@@ -4160,6 +4432,7 @@ mod panel_tests {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let mut page = Page::Tariffs;
+        let mut icons = std::collections::HashMap::new();
         let output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -4174,7 +4447,7 @@ mod panel_tests {
                         .id_salt(("main-page", page))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            tariffs_page(ui, &mut page);
+                            tariffs_page(ui, &mut page, &mut icons);
                         });
                 });
             },
@@ -4190,5 +4463,7 @@ mod panel_tests {
         output.drop_without_applying_deltas();
         assert!(texts.iter().any(|t| t.contains("выделенные европейские серверы")));
         assert!(texts.iter().any(|t| t.contains("Полный доступ")));
+        assert!(texts.iter().any(|t| t.contains("Antigravity IDE")));
+        assert!(texts.iter().any(|t| t.contains("ChatGPT Desktop")));
     }
 }

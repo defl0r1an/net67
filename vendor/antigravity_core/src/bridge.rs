@@ -1,5 +1,5 @@
 //! Окно net67 получает снимки и отправляет команды; сетевые задачи остаются
-//! в проверенном движке 2.39.0, чтобы сохранить его встроенные маршруты.
+//! в проверенном движке 2.41.1, чтобы сохранить его встроенные маршруты.
 
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use crate::ops::{Cap, Cmd, Event, State, Status};
 
-const PAYLOAD_SHA: &str = "2b85caa67ffbdf3176a77cfea00efda4988cc8aa8cf6c8dd04625a35297fd2bc";
+const PAYLOAD_SHA: &str = "cd21a7fc2785ac1a370a6a7e8f651f00fe8b9f6d4be218a72a8274f851cc2e71";
 pub const CAPS: &[(&str, Cap)] = &[
     ("client_patch", Cap::ClientPatch), ("watchdog", Cap::Watchdog),
     ("dns", Cap::Dns), ("local_proxy", Cap::LocalProxy),
@@ -23,6 +23,11 @@ pub fn service_source() -> Result<PathBuf, String> {
     let bytes = std::fs::read(&path).map_err(|_| "Сетевой движок Antigravity отсутствует".to_string())?;
     if hex::encode(Sha256::digest(&bytes)) != PAYLOAD_SHA {
         return Err("Сетевой движок Antigravity повреждён: переустановите net67".into());
+    }
+    // Локальный режим для сетей, где оба контрольных DNS штатной службы недоступны.
+    // Движок разработчика остаётся основным и проверяется в обоих режимах.
+    if path.with_file_name("net67-quad9").is_file() {
+        return std::env::current_exe().map_err(|e| e.to_string());
     }
     Ok(path)
 }
@@ -140,8 +145,8 @@ pub fn run() {
                 Event::Completed(id, shutdown_verified) => output(json!({"event":"completed", "request_id":id,
                     "shutdown_verified":shutdown_verified})),
                 Event::Log(level, message) => output(json!({"event":"log", "level":format!("{level:?}"), "message":message})),
-                Event::ProxySaved(_, Err(error)) => output(json!({"event":"error","message":error})),
-                Event::ProxySaved(_, Ok(())) | Event::PaidRestartNeeded(_) | Event::Deactivated => {},
+                Event::CustomDnsSaved(Err(error)) | Event::ProxySaved(_, Err(error)) => output(json!({"event":"error","message":error})),
+                Event::CustomDnsSaved(Ok(_)) | Event::ProxySaved(_, Ok(())) | Event::PaidRestartNeeded(_) | Event::Deactivated => {},
                 Event::Busy(message) => output(json!({"event":"busy","message":message})),
                 Event::Status(s) => {
                     output(json!({"event":"status","status":status_json(&s)}));

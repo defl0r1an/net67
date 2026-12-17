@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod asar;
-#[cfg(test)]
-mod auth;
 mod background;
+#[cfg(windows)]
+mod browser_web;
 mod canary;
 mod dns;
 mod deactivate;
@@ -34,6 +34,8 @@ mod egress;
 mod elevate;
 mod endpoint;
 mod gate;
+#[cfg(target_os = "linux")]
+mod gemini_linux;
 pub mod group;
 mod group_key;
 mod gui { pub mod status; pub mod report; }
@@ -52,17 +54,26 @@ mod net;
 mod netif;
 mod ops;
 mod paid;
+#[cfg(target_os = "linux")]
+mod paid_linux;
+#[cfg(target_os = "linux")]
+mod paid_linux_entries;
+#[cfg(target_os = "linux")]
+mod paid_linux_sandbox;
 #[cfg(windows)]
 mod paid_firewall;
 #[cfg(windows)]
 mod paid_ide_hub;
 #[cfg(windows)]
 mod paid_windows;
+mod paid_wsl;
 mod patch_binary;
 mod patch_ide;
 mod portable_log;
 mod portcheck;
 mod proxy;
+#[cfg(windows)]
+mod relay_traffic;
 mod resolvers;
 mod routes;
 mod settings;
@@ -92,6 +103,19 @@ pub fn clean_input_path(input: &str) -> String {
     }
     s = s.trim();
     s = s.trim_matches('"').trim_matches('\'').trim();
+    #[cfg(not(target_os = "windows"))]
+    if let Some(rest) = s.strip_prefix("~/").or_else(|| (s == "~").then_some("")) {
+        if let Ok(home) = env::var("HOME") {
+            if !home.is_empty() {
+                let home = home.trim_end_matches('/');
+                return if rest.is_empty() {
+                    home.to_string()
+                } else {
+                    format!("{home}/{rest}")
+                };
+            }
+        }
+    }
     s.to_string()
 }
 
@@ -124,7 +148,10 @@ fn is_install_root(path: &Path) -> bool {
     // `is_file`, not `exists`: `%LOCALAPPDATA%\agy` is the CLI's *directory*, and
     // an `exists()` check there made the parent-walk treat `%LOCALAPPDATA%` itself
     // as an install root. A launcher/CLI is always a file.
-    if path.join("agy.exe").is_file() || path.join("agy").is_file() {
+    if path.join("agy.exe").is_file()
+        || path.join("agy").is_file()
+        || path.join(".agy-agunlocker-original").is_file()
+    {
         return true;
     }
     if path.join("Antigravity.exe").is_file()
@@ -180,6 +207,7 @@ pub fn resolve_install_root(raw: &Path) -> Option<PathBuf> {
         "Antigravity IDE",
         "Antigravity",
         "agy",
+        "bin",
         "Programs\\Antigravity IDE",
         "Programs\\Antigravity",
         "resources",
@@ -255,6 +283,8 @@ fn standard_install_candidates() -> Vec<PathBuf> {
         let h = PathBuf::from(&home);
         v.push(h.join(".local/share/Antigravity"));
         v.push(h.join(".local/share/Antigravity IDE"));
+        v.push(h.join(".local/share/antigravity"));
+        v.push(h.join(".local/share/antigravity-ide"));
         v.push(h.join("Antigravity"));
         v.push(h.join("Antigravity IDE"));
         // The `agy` CLI: measured at `~/.local/bin/agy` on a real install, so its
@@ -265,6 +295,7 @@ fn standard_install_candidates() -> Vec<PathBuf> {
         v.push(h.join(".agy"));
         v.push(h.join(".local/share/agy/bin"));
         v.push(h.join(".gemini/bin"));
+        v.push(h.join(".gemini/antigravity-cli/bin"));
     }
     // macOS: `.app` bundles in /Applications and ~/Applications; the install
     // root is the bundle's `Contents` (S80).
@@ -285,6 +316,7 @@ fn find_agy_dir() -> Option<PathBuf> {
     }
     dirs.push(PathBuf::from(format!("{}/.local/bin", home)));
     dirs.push(PathBuf::from(format!("{}/.agy/bin", home)));
+    dirs.push(PathBuf::from(format!("{}/.gemini/antigravity-cli/bin", home)));
     dirs.push(PathBuf::from("/usr/local/bin"));
     dirs.push(PathBuf::from("/usr/bin"));
     // Never a snap dir: `/snap/bin/agy` is a read-only wrapper, not the real
@@ -621,6 +653,12 @@ fn is_gemini_bin(install: &Path) -> bool {
 }
 
 pub fn install_label(install: &Path) -> &'static str {
+    #[cfg(windows)]
+    if paid_wsl::is_wsl_path(install)
+        && (install.join("agy").is_file() || install.join(".agy-agunlocker-original").is_file())
+    {
+        return "Antigravity CLI (WSL)";
+    }
     if is_gemini_bin(install) && vscode_extension_installed() {
         "Antigravity для VS Code"
     } else if install.join("agy.exe").is_file() || install.join("agy").is_file() {
@@ -636,4 +674,31 @@ pub fn install_label(install: &Path) -> &'static str {
 }
 
 
-fn main() { bridge::run(); }
+fn main() {
+    if env::args().any(|a| a == background::FORWARDER_FLAG) {
+        dns_forwarder::detach_console();
+        watchdog::start();
+        if let Err(e) = dns_forwarder::run() {
+            dns_forwarder::log_fatal(&e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if env::args().any(|a| a == background::WATCHDOG_FLAG) {
+        dns_forwarder::detach_console();
+        watchdog::run_forever();
+        return;
+    }
+
+    if env::args().any(|a| a == background::PROXY_FLAG) {
+        dns_forwarder::detach_console();
+        if let Err(e) = dns_forwarder::run_proxy_service() {
+            dns_forwarder::log_fatal(&e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    bridge::run();
+}

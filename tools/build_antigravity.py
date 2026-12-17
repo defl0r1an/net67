@@ -12,9 +12,9 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "2.39.0"
-SOURCE_COMMIT = "fcf5f2f62e7448ac67f4c98d99cc45601ed3c239"
-PAYLOAD_SHA = "2b85caa67ffbdf3176a77cfea00efda4988cc8aa8cf6c8dd04625a35297fd2bc"
+VERSION = "2.41.1"
+SOURCE_COMMIT = "6b211f7355d3372b8ca9549bb1399b1daa0ab8f1"
+PAYLOAD_SHA = "cd21a7fc2785ac1a370a6a7e8f651f00fe8b9f6d4be218a72a8274f851cc2e71"
 INSTALLER_URL = f"https://github.com/confeden/Antigravity/releases/download/v{VERSION}/AI_Unlocker_setup-{VERSION}.exe"
 
 

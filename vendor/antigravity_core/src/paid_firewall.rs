@@ -23,10 +23,18 @@ use windows_sys::Win32::Security::{
     FreeSid, GetTokenInformation, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::System::Rpc::{UuidCreate, RPC_C_AUTHN_WINNT};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 const SUBLAYER: GUID = GUID::from_u128(0xb6a70f2c_6585_47d5_96cd_eae6d3941303);
 const LOOPBACK: u32 = u32::from_be_bytes([127, 0, 0, 1]);
+// RFC 1918 private IPv4 ranges allowed for corporate MCP / LAN / OpenVPN endpoints.
+const PRIVATE_IPV4_SUBNETS: [(u32, u32); 3] = [
+    (u32::from_be_bytes([10, 0, 0, 0]), 0xFF00_0000),
+    (u32::from_be_bytes([172, 16, 0, 0]), 0xFFF0_0000),
+    (u32::from_be_bytes([192, 168, 0, 0]), 0xFFFF_0000),
+];
 // FWPM_CONDITION_ALE_PACKAGE_FAMILY_NAME from fwpmu.h; not exported in windows-sys 0.61.
 const FAMILY_NAME: GUID = GUID::from_u128(0x81bc78fb_f28d_4886_a604_6acc261f261b);
 const MAX_GUARD_FILTERS: u32 = 65_536;
@@ -67,8 +75,21 @@ fn sddl(descriptor: &str) -> Result<(LocalAllocation, u32), String> {
 }
 
 pub(super) fn current_sid() -> Result<String, String> {
+    sid_for_handle(unsafe { GetCurrentProcess() })
+}
+
+pub(super) fn process_sid(pid: u32) -> Result<String, String> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    sid_for_handle(process.as_raw_handle())
+}
+
+fn sid_for_handle(process: HANDLE) -> Result<String, String> {
     let mut handle = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) } == 0 {
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut handle) } == 0 {
         return Err(io::Error::last_os_error().to_string());
     }
     let token = unsafe { OwnedHandle::from_raw_handle(handle) };
@@ -346,6 +367,22 @@ impl Engine {
         action: FWP_ACTION_TYPE,
         key: GUID,
     ) -> Result<(), String> {
+        let acl = self
+            .generation
+            .as_ref()
+            .map_or(null_mut(), |batch| batch.reader_acl.0);
+        self.add_filter_with_acl(self.sublayer, layer, conditions, action, key, acl)
+    }
+
+    fn add_filter_with_acl(
+        &self,
+        sublayer: GUID,
+        layer: GUID,
+        conditions: &mut [FWPM_FILTER_CONDITION0],
+        action: FWP_ACTION_TYPE,
+        key: GUID,
+        acl: *mut c_void,
+    ) -> Result<(), String> {
         let name: Vec<u16> = "AI Unlocker PAID".encode_utf16().chain([0]).collect();
         let filter = FWPM_FILTER0 {
             filterKey: key,
@@ -363,7 +400,7 @@ impl Engine {
                 0
             },
             layerKey: layer,
-            subLayerKey: self.sublayer,
+            subLayerKey: sublayer,
             numFilterConditions: conditions.len() as u32,
             filterCondition: conditions.as_mut_ptr(),
             // Listen exceptions are soft permits at a higher weight in this
@@ -382,10 +419,6 @@ impl Engine {
             },
             ..Default::default()
         };
-        let acl = self
-            .generation
-            .as_ref()
-            .map_or(null_mut(), |batch| batch.reader_acl.0);
         let status = unsafe { FwpmFilterAdd0(self.session.0, &filter, acl, null_mut()) };
         if status == FWP_E_ALREADY_EXISTS as u32 && guid_value(&key) == guid_value(&CHATGPT_OWNER) {
             return Err(
@@ -440,9 +473,34 @@ impl Engine {
         port: u16,
         ipc_port: Option<u16>,
         allow_loopback_ports: bool,
+        allow_private_lan: bool,
     ) -> Result<(), String> {
         // Independent blocks express the inverse of one allowed tuple. No
         // permit filter overrides a different policy (for example, a VPN kill switch).
+        if allow_private_lan {
+            let tcp = condition(
+                FWPM_CONDITION_IP_PROTOCOL,
+                FWP_MATCH_EQUAL,
+                FWP_UINT8,
+                FWP_CONDITION_VALUE0_0 { uint8: 6 },
+            );
+            for (addr, mask) in PRIVATE_IPV4_SUBNETS {
+                let mut addr_mask = FWP_V4_ADDR_AND_MASK { addr, mask };
+                let lan = condition(
+                    FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    FWP_MATCH_EQUAL,
+                    FWP_V4_ADDR_MASK,
+                    FWP_CONDITION_VALUE0_0 {
+                        v4AddrMask: &mut addr_mask,
+                    },
+                );
+                self.filter(
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                    &mut [identity, tcp, lan],
+                    FWP_ACTION_PERMIT,
+                )?;
+            }
+        }
         let remote = condition(
             FWPM_CONDITION_IP_REMOTE_ADDRESS,
             FWP_MATCH_NOT_EQUAL,
@@ -560,7 +618,9 @@ impl Engine {
             }
         }
         if candidates.is_empty() {
-            return Err("Windows не поддерживает фильтрацию по семейству MSIX на всех слоях WFP. PAID для ChatGPT Desktop недоступен.".into());
+            return Err(
+                "Windows не поддерживает фильтрацию по семейству MSIX на всех слоях WFP.".into(),
+            );
         }
         Ok(candidates)
     }
@@ -575,13 +635,19 @@ impl Engine {
         name: &str,
         field: FamilyField,
         port: u16,
+        ipc_port: Option<u16>,
     ) -> Result<(), String> {
         Self::with_family_conditions(name, field, |identity| {
-            self.allow_only_proxy(identity, port, None, false)
+            self.allow_only_proxy(identity, port, ipc_port, false, false)
         })
     }
 
-    fn allow_service_sid(&self, sid: &str, port: u16) -> Result<(), String> {
+    fn allow_service_sid(
+        &self,
+        sid: &str,
+        port: u16,
+        ipc_port: Option<u16>,
+    ) -> Result<(), String> {
         let parts: Vec<_> = sid
             .strip_prefix("S-1-5-80-")
             .unwrap_or("")
@@ -605,7 +671,8 @@ impl Engine {
                 FWP_CONDITION_VALUE0_0 { sd: &mut blob },
             ),
             port,
-            None,
+            ipc_port,
+            false,
             false,
         )
     }
@@ -686,6 +753,28 @@ fn free<T>(data: *mut T) {
     }
 }
 
+fn decode_app_id_blob(blob: *const FWP_BYTE_BLOB) -> Option<String> {
+    if blob.is_null() {
+        return None;
+    }
+    let blob = unsafe { &*blob };
+    if blob.data.is_null() || blob.size < 2 || blob.size % 2 != 0 {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(blob.data, blob.size as usize) };
+    let mut units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect();
+    while units.last() == Some(&0) {
+        units.pop();
+    }
+    if units.is_empty() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&units).to_ascii_lowercase())
+}
+
 struct AppId(*mut FWP_BYTE_BLOB);
 
 impl AppId {
@@ -699,6 +788,10 @@ impl AppId {
         Ok(Self(blob))
     }
 
+    fn to_string_lossy(&self) -> Option<String> {
+        decode_app_id_blob(self.0)
+    }
+
     fn condition(&self, match_type: FWP_MATCH_TYPE) -> FWPM_FILTER_CONDITION0 {
         condition(
             FWPM_CONDITION_ALE_APP_ID,
@@ -707,6 +800,12 @@ impl AppId {
             FWP_CONDITION_VALUE0_0 { byteBlob: self.0 },
         )
     }
+}
+
+pub(super) fn app_id_string(path: &Path) -> Result<String, String> {
+    AppId::from_path(path)?
+        .to_string_lossy()
+        .ok_or_else(|| format!("Пустой или некорректный WFP App ID для {}", path.display()))
 }
 
 impl Drop for AppId {
@@ -790,6 +889,7 @@ pub(super) struct DesktopExtraProxy<'a> {
 pub(super) struct ChatGptGuard<'a> {
     pub programs: &'a [PathBuf],
     pub packages: &'a [&'a str],
+    pub ipc_port: Option<u16>,
 }
 
 fn valid_family(name: &str) -> bool {
@@ -803,12 +903,12 @@ fn valid_family(name: &str) -> bool {
 pub(super) const FAMILY_PROBE_FLAG: &str = "--chatgpt-family-probe";
 
 fn probe_local_connect(source_port: u16, paid_port: u16) -> Result<i32, String> {
+    use socket2::{Domain, Protocol, Socket, Type};
     use std::net::{Ipv4Addr, SocketAddr};
     use std::time::Duration;
-    use socket2::{Domain, Protocol, Socket, Type};
 
-    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
-        .map_err(|e| e.to_string())?;
+    let socket =
+        Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).map_err(|e| e.to_string())?;
     socket
         .set_linger(Some(Duration::ZERO))
         .map_err(|e| e.to_string())?;
@@ -968,7 +1068,12 @@ fn prove_family_filter(
             "$s=[Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork,[Net.Sockets.SocketType]::Stream,[Net.Sockets.ProtocolType]::Tcp); try {{ $s.ExclusiveAddressUse=$true; $s.LingerState=[Net.Sockets.LingerOption]::new($true,0); $s.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,{source_port})); $c=0; try {{ $s.Connect([Net.IPAddress]::Loopback,{paid_port}) }} catch {{ $c=$_.Exception.GetBaseException().NativeErrorCode }}; Write-Output $c }} finally {{ $s.Dispose() }}"
         );
         crate::utils::powershell_within(&ctrl, std::time::Duration::from_secs(15))
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<i32>().ok())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+            })
             .ok_or("Не удалось выполнить контрольную проверку фильтра семейства MSIX.")?
     };
     if control != 0 {
@@ -982,7 +1087,102 @@ fn prove_family_filter(
     Ok(services)
 }
 
+fn format_chatgpt_service_sid_error(stderr: &str) -> String {
+    if stderr.contains("has no supported LocalSystem service SID") {
+        "Служба ChatGPT Desktop настроена нестандартно и не поддерживается. Сначала перезагрузите ПК и попробуйте включить PAID снова (если ошибка повторится — переустановите ChatGPT Desktop).".into()
+    } else {
+        "Не удалось определить SID службы ChatGPT Desktop — служба не синхронизирована с Windows (обычно после обновления или удаления ChatGPT Desktop). Сначала перезагрузите ПК и попробуйте включить PAID снова.".into()
+    }
+}
+
+/// Service SIDs of `CodexSandboxService.<package name>` without a package
+/// probe. Same checks as the probe script: LocalSystem with a service SID.
+fn chatgpt_service_sids(families: &[&str]) -> Result<Vec<String>, String> {
+    if !families.iter().all(|name| valid_family(name)) {
+        return Err("Недопустимое имя семейства MSIX".into());
+    }
+    let ps_families = families
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        r#"$ErrorActionPreference='Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+try {{
+    foreach ($family in @({ps_families})) {{
+        $serviceName = 'CodexSandboxService.' + $family.Split('_')[0]
+        $serviceKey = Join-Path 'HKLM:\SYSTEM\CurrentControlSet\Services' $serviceName
+        if (Test-Path -LiteralPath $serviceKey) {{
+            $service = Get-ItemProperty -LiteralPath $serviceKey
+            if ($service.ObjectName -ne 'LocalSystem' -or $service.ServiceSidType -notin @(1, 3)) {{
+                throw "$serviceName has no supported LocalSystem service SID."
+            }}
+            try {{
+                $account = [Security.Principal.NTAccount]::new('NT SERVICE', $serviceName)
+                $sid = $account.Translate([Security.Principal.SecurityIdentifier]).Value
+            }} catch {{
+                $sha = [Security.Cryptography.SHA1CryptoServiceProvider]::new()
+                try {{
+                    $hash = $sha.ComputeHash([Text.Encoding]::Unicode.GetBytes($serviceName.ToUpperInvariant()))
+                }} finally {{
+                    $sha.Dispose()
+                }}
+                $sid = 'S-1-5-80-' + ((0..4 | ForEach-Object {{ [BitConverter]::ToUInt32($hash, $_ * 4) }}) -join '-')
+            }}
+            Write-Output "service-sid=$sid"
+        }}
+    }}
+}} catch {{
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}}"#
+    );
+    let result = crate::utils::powershell_within(&script, std::time::Duration::from_secs(30))
+        .ok_or("Истекло время поиска службы ChatGPT Desktop. Сначала перезагрузите ПК и попробуйте включить PAID снова.")?;
+    if !result.status.success() {
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let stderr = stderr.trim();
+        crate::dns_forwarder::log_proxy(&format!(
+            "ChatGPT Desktop service SID lookup failed: {stderr}"
+        ));
+        return Err(format_chatgpt_service_sid_error(stderr));
+    }
+    let mut sids: Vec<String> = String::from_utf8_lossy(&result.stdout)
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("service-sid="))
+        .map(str::to_owned)
+        .collect();
+    sids.sort();
+    sids.dedup();
+    Ok(sids)
+}
+
+/// The proven family field and service SIDs. `None` for the field means this
+/// Windows (typically Windows 10) confirmed neither ALE_PACKAGE_FAMILY_NAME
+/// nor WIN://SYSAPPID; the guard then rests on the package's App IDs, its
+/// AppContainer SID and the sandbox service SID, which cover every image the
+/// package ships but not a system binary (cmd.exe, powershell.exe) launched
+/// with the package token.
 fn select_family_filter(
+    guard: &Engine,
+    families: &[&str],
+    paid_port: u16,
+) -> Result<(Option<FamilyField>, Vec<String>), String> {
+    match prove_any_family_filter(guard, families, paid_port) {
+        Ok((field, services)) => Ok((Some(field), services)),
+        Err(err) => {
+            let services = chatgpt_service_sids(families)?;
+            crate::dns_forwarder::log_proxy(&format!(
+                "ChatGPT Desktop: WFP family filter unavailable ({err}). Guard uses package EXE App IDs, package SID and {} service SID(s); system binaries started with the package token are not covered.",
+                services.len()
+            ));
+            Ok((None, services))
+        }
+    }
+}
+
+fn prove_any_family_filter(
     guard: &Engine,
     families: &[&str],
     paid_port: u16,
@@ -1055,7 +1255,8 @@ pub(super) fn install(
         })
         .collect::<Result<_, String>>()?;
     let engine = Engine::open(SUBLAYER, true)?;
-    let guard = engine.chatgpt_layer(&current_sid()?, chatgpt.is_some())?;
+    let sid = current_sid()?;
+    let guard = engine.chatgpt_layer(&sid, chatgpt.is_some())?;
     let verified = chatgpt
         .as_ref()
         .map(|targets| select_family_filter(&guard, targets.packages, port))
@@ -1071,17 +1272,26 @@ pub(super) fn install(
             }
             guard.add_sublayer()?;
             for name in targets.packages {
-                guard.allow_package_family(name, family_field, port)?;
-                guard.allow_only_proxy(PackageSid::from_name(name)?.condition(), port, None, false)?;
+                if let Some(field) = family_field {
+                    guard.allow_package_family(name, field, port, targets.ipc_port)?;
+                }
+                guard.allow_only_proxy(
+                    PackageSid::from_name(name)?.condition(),
+                    port,
+                    targets.ipc_port,
+                    false,
+                    false,
+                )?;
             }
             for sid in &services {
-                guard.allow_service_sid(sid, port)?;
+                guard.allow_service_sid(sid, port, targets.ipc_port)?;
             }
             for path in targets.programs {
                 guard.allow_only_proxy(
                     AppId::from_path(path)?.condition(FWP_MATCH_EQUAL),
                     port,
-                    None,
+                    targets.ipc_port,
+                    false,
                     false,
                 )?;
             }
@@ -1096,12 +1306,13 @@ pub(super) fn install(
                 port,
                 *second_port,
                 *allow_loopback,
+                true,
             )?;
         }
 
         for package in packages {
             let sid = PackageSid::from_name(package)?;
-            engine.allow_only_proxy(sid.condition(), port, None, false)?;
+            engine.allow_only_proxy(sid.condition(), port, None, false, true)?;
         }
 
         engine.reserve_listener(&relay_owners, port)?;
@@ -1119,6 +1330,157 @@ pub(super) fn install(
         Ok(())
     })?;
     Ok(receipt)
+}
+
+pub(super) fn refresh_listener_owners(relay: &Path, ports: &[u16]) -> Result<bool, String> {
+    if ports.is_empty() {
+        return Ok(false);
+    }
+    let desired = AppId::from_path(relay)?;
+    let desired_id = desired
+        .to_string_lossy()
+        .ok_or_else(|| format!("Пустой или некорректный WFP App ID для {}", relay.display()))?;
+    let engine = Engine::open(SUBLAYER, true)?;
+    let sid = current_sid()?;
+    let guard_key = guard_sublayer(&sid);
+
+    let mut enumeration = null_mut();
+    check(
+        unsafe { FwpmFilterCreateEnumHandle0(engine.session.0, null(), &mut enumeration) },
+        "FwpmFilterCreateEnumHandle0",
+    )?;
+    let stale_result = collect_stale_listener_filters(
+        engine.session.0,
+        enumeration,
+        &guard_key,
+        ports,
+        &desired_id,
+    );
+    let close_result = check(
+        unsafe { FwpmFilterDestroyEnumHandle0(engine.session.0, enumeration) },
+        "FwpmFilterDestroyEnumHandle0",
+    );
+    let stale = stale_result?;
+    close_result?;
+    if stale.is_empty() {
+        return Ok(false);
+    }
+
+    let any_guard = stale.iter().any(|item| item.is_guard);
+    let guard_sd = if any_guard {
+        let acl = format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{FWPM_ACTRL_READ:x};;;{sid})");
+        Some(sddl(&acl)?.0)
+    } else {
+        None
+    };
+    let guard_acl = guard_sd.as_ref().map_or(null_mut(), |sd| sd.0);
+
+    engine.transaction(|| {
+        for item in &stale {
+            check(
+                unsafe { FwpmFilterDeleteByKey0(engine.session.0, &item.filter_key) },
+                "FwpmFilterDeleteByKey0",
+            )?;
+            let acl = if item.is_guard { guard_acl } else { null_mut() };
+            engine.add_filter_with_acl(
+                item.sublayer_key,
+                item.layer_key,
+                &mut [
+                    desired.condition(FWP_MATCH_EQUAL),
+                    port_condition(FWPM_CONDITION_IP_LOCAL_PORT, FWP_MATCH_EQUAL, item.port),
+                ],
+                FWP_ACTION_PERMIT,
+                item.filter_key,
+                acl,
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(true)
+}
+
+struct StaleListenerFilter {
+    filter_key: GUID,
+    sublayer_key: GUID,
+    layer_key: GUID,
+    port: u16,
+    is_guard: bool,
+}
+
+fn collect_stale_listener_filters(
+    session: HANDLE,
+    enumeration: HANDLE,
+    guard_key: &GUID,
+    ports: &[u16],
+    desired_id: &str,
+) -> Result<Vec<StaleListenerFilter>, String> {
+    let mut stale = Vec::new();
+    let sublayer_val = guid_value(&SUBLAYER);
+    let guard_val = guid_value(guard_key);
+    let v4_val = guid_value(&FWPM_LAYER_ALE_AUTH_LISTEN_V4);
+    let v6_val = guid_value(&FWPM_LAYER_ALE_AUTH_LISTEN_V6);
+    let port_field = guid_value(&FWPM_CONDITION_IP_LOCAL_PORT);
+    let app_field = guid_value(&FWPM_CONDITION_ALE_APP_ID);
+
+    loop {
+        let mut entries = null_mut();
+        let mut count = 0;
+        check(
+            unsafe { FwpmFilterEnum0(session, enumeration, 128, &mut entries, &mut count) },
+            "FwpmFilterEnum0",
+        )?;
+        for index in 0..count {
+            let entry = unsafe { &**entries.add(index as usize) };
+            let entry_sublayer = guid_value(&entry.subLayerKey);
+            let is_guard = entry_sublayer == guard_val;
+            if entry_sublayer != sublayer_val && !is_guard {
+                continue;
+            }
+            let entry_layer = guid_value(&entry.layerKey);
+            if entry_layer != v4_val && entry_layer != v6_val {
+                continue;
+            }
+            if entry.action.r#type != FWP_ACTION_PERMIT
+                || entry.numFilterConditions == 0
+                || entry.filterCondition.is_null()
+            {
+                continue;
+            }
+            let conds = unsafe {
+                std::slice::from_raw_parts(entry.filterCondition, entry.numFilterConditions as usize)
+            };
+            let matched_port = conds.iter().find_map(|c| {
+                (guid_value(&c.fieldKey) == port_field
+                    && c.matchType == FWP_MATCH_EQUAL
+                    && c.conditionValue.r#type == FWP_UINT16)
+                    .then(|| unsafe { c.conditionValue.Anonymous.uint16 })
+                    .filter(|p| ports.contains(p))
+            });
+            let Some(port) = matched_port else {
+                continue;
+            };
+            let app_id = conds.iter().find_map(|c| {
+                (guid_value(&c.fieldKey) == app_field
+                    && c.matchType == FWP_MATCH_EQUAL
+                    && c.conditionValue.r#type == FWP_BYTE_BLOB_TYPE)
+                    .then(|| decode_app_id_blob(unsafe { c.conditionValue.Anonymous.byteBlob }))
+                    .flatten()
+            });
+            if app_id.is_some_and(|existing| existing != desired_id) {
+                stale.push(StaleListenerFilter {
+                    filter_key: entry.filterKey,
+                    sublayer_key: entry.subLayerKey,
+                    layer_key: entry.layerKey,
+                    port,
+                    is_guard,
+                });
+            }
+        }
+        free(entries);
+        if count < 128 {
+            return Ok(stale);
+        }
+    }
 }
 
 pub(super) fn remove() -> Result<(), String> {
@@ -1174,6 +1536,18 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream, UdpSocket};
     use std::time::Duration;
+
+    #[test]
+    fn private_ipv4_subnets_cover_rfc1918() {
+        assert_eq!(
+            PRIVATE_IPV4_SUBNETS,
+            [
+                (0x0A00_0000, 0xFF00_0000),
+                (0xAC10_0000, 0xFFF0_0000),
+                (0xC0A8_0000, 0xFFFF_0000),
+            ]
+        );
+    }
 
     struct Fixture(GUID);
 
@@ -1231,6 +1605,60 @@ mod tests {
         let resolved = canonical_win32_exe(&exe).unwrap();
         assert!(resolved.is_file());
         assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+    }
+
+    #[test]
+    fn app_id_string_resolves_current_exe() {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
+        let app_id = app_id_string(&exe).unwrap();
+        assert!(app_id.starts_with(r"\device\"), "unexpected App ID: {app_id}");
+        assert!(!app_id.ends_with('\0'), "trailing NUL in App ID: {app_id}");
+        assert!(app_id.ends_with(&name), "expected {name} suffix in {app_id}");
+    }
+
+    #[test]
+    fn chatgpt_service_sid_error_recommends_reboot() {
+        for raw in [
+            "IdentityNotMappedException",
+            "",
+            "CodexSandboxService.OpenAI.Codex has no supported LocalSystem service SID.",
+        ] {
+            let msg = format_chatgpt_service_sid_error(raw);
+            assert!(msg.contains("перезагрузите ПК"), "{raw} => {msg}");
+            assert!(msg.contains("PAID"), "{raw} => {msg}");
+            assert!(!msg.contains("IdentityNotMappedException"), "{raw} => {msg}");
+            assert!(!msg.to_lowercase().contains("платный"), "{raw} => {msg}");
+        }
+    }
+
+    #[test]
+    fn chatgpt_service_sids_handles_missing_family() {
+        let sids = chatgpt_service_sids(&["AIUnlocker.NonExistent_0000000000000"]).unwrap();
+        assert!(sids.is_empty(), "expected no SIDs, got {sids:?}");
+    }
+
+    #[test]
+    fn service_sid_sha1_fallback_matches_windows() {
+        let script = r#"$serviceName = 'CodexSandboxService.OpenAI.Codex'
+$sha = [Security.Cryptography.SHA1CryptoServiceProvider]::new()
+try {
+    $hash = $sha.ComputeHash([Text.Encoding]::Unicode.GetBytes($serviceName.ToUpperInvariant()))
+} finally {
+    $sha.Dispose()
+}
+Write-Output ('S-1-5-80-' + ((0..4 | ForEach-Object { [BitConverter]::ToUInt32($hash, $_ * 4) }) -join '-'))"#;
+        let out = crate::utils::powershell_within(script, std::time::Duration::from_secs(15))
+            .expect("powershell_within timed out");
+        assert!(
+            out.status.success(),
+            "powershell failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "S-1-5-80-962688170-1743086823-1891847376-3789296431-3491434164"
+        );
     }
 
     #[test]
@@ -1305,7 +1733,7 @@ mod tests {
         engine
             .transaction(|| {
                 engine.add_sublayer()?;
-                engine.allow_package_family(&family, engine.family_field()?, allowed_port)
+                engine.allow_package_family(&family, engine.family_field()?, allowed_port, None)
             })
             .unwrap();
         assert_eq!(probe(allowed_port), Some(0));
@@ -1360,9 +1788,10 @@ mod tests {
                     allowed_addr.port(),
                     Some(ipc_addr.port()),
                     false,
+                    false,
                 )?;
                 let sid = PackageSid::from_name("AIUnlocker.Test_0000000000000")?;
-                engine.allow_only_proxy(sid.condition(), allowed_addr.port(), None, false)?;
+                engine.allow_only_proxy(sid.condition(), allowed_addr.port(), None, false, false)?;
                 engine.reserve_listener(&[own], allowed_addr.port())
             })
             .unwrap();

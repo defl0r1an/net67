@@ -274,7 +274,7 @@ impl App {
                 }
                 Event::Status(s) => self.status = Some(*s),
                 Event::Busy(what) => self.busy = what,
-                Event::ProxySaved(_, _) => {}
+                Event::ProxySaved(_, _) | Event::CustomDnsSaved(_) => {}
                 Event::PaidRestartNeeded(list) => {
                     if let Some(status) = &mut self.status {
                         status.paid_restart_needed = list;
@@ -612,6 +612,7 @@ impl App {
                 crate::utils::open_url_as_user(status::GOOGLE_ONE_URL);
             }
             Action::FixPaidRestart => self.worker.send(Cmd::FixPaidRestart),
+            Action::SwitchDesktopFromWsl => self.worker.send(Cmd::SwitchDesktopFromWsl),
         }
     }
 
@@ -964,8 +965,9 @@ impl App {
             None => 3,
         }
         .min(area.height / 3);
+        let vpn_notice = status::vpn_traffic_notice(&self.gate);
         let vpn_h = if facts.as_ref().is_some_and(|f| f.relay_uses_vpn) {
-            wrapped_height(status::VPN_TRAFFIC_NOTICE, area.width)
+            wrapped_height(&vpn_notice, area.width)
         } else {
             0
         };
@@ -986,7 +988,7 @@ impl App {
         self.draw_card(f, card, headline.as_ref());
         if vpn_h != 0 {
             f.render_widget(
-                Paragraph::new(status::VPN_TRAFFIC_NOTICE)
+                Paragraph::new(vpn_notice.as_ref())
                     .style(Style::new().fg(Color::Yellow))
                     .wrap(Wrap { trim: true }),
                 vpn,
