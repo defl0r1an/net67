@@ -108,7 +108,7 @@ pub struct Settings {
     /// («свой DNS»): raced with the others, every answer judged against the
     /// reference resolver, so a server that does not substitute the gate hosts
     /// costs nothing. Empty means the slot is unused.
-    #[serde(default)]
+    #[serde(default = "default_custom_dns")]
     pub custom_dns: String,
 
     /// Whether every enabled provider may answer, or only the first one.
@@ -173,7 +173,7 @@ impl Default for Settings {
             group_proxy: false,
             debug_route: String::new(),
             disabled_providers: Vec::new(),
-            custom_dns: String::new(),
+            custom_dns: default_custom_dns(),
             rotate_providers: true,
             provider_order: Vec::new(),
             vpn_detect: true,
@@ -184,6 +184,11 @@ impl Default for Settings {
             theme: ThemeMode::System,
         }
     }
+}
+
+fn default_custom_dns() -> String {
+    // Сетевой процесс берёт резервный вход из существующего поля своего DNS.
+    "https://cf.dns-ai.ru/dns-query".into()
 }
 
 impl Settings {
@@ -544,8 +549,11 @@ mod tests {
 
     #[test]
     fn legacy_dns_pool_uses_dns_ai_if_no_custom_server_remains() {
-        let legacy = parse(r#"{"disabled_providers":["dns-ai.ru"]}"#).unwrap();
+        let legacy = parse(r#"{"disabled_providers":["dns-ai.ru"],"custom_dns":""}"#).unwrap();
         assert!(legacy.provider_enabled("dns-ai.ru"));
+        assert!(legacy.custom_dns.is_empty());
+        let fresh = parse("{}").unwrap();
+        assert_eq!(fresh.custom_dns, "https://cf.dns-ai.ru/dns-query");
         let custom = parse(r#"{"disabled_providers":["dns-ai.ru"],"custom_dns":"192.0.2.53"}"#).unwrap();
         assert!(!custom.provider_enabled("dns-ai.ru"));
     }

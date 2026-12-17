@@ -1,10 +1,11 @@
-// Таблица опций поставляемого winws2, коммит db5b73439e5aea6c9022907262a7b137130f6acd.
-// https://raw.githubusercontent.com/zapret-discordyoutube/zapret2-fork/db5b73439e5aea6c9022907262a7b137130f6acd/nfq2/nfqws.c
+// Таблица опций поставляемого winws2, коммит 6f1382e63e9fcad8621249dfb8d960280d24fa34.
+// https://raw.githubusercontent.com/zapret-discordyoutube/zapret2-fork/6f1382e63e9fcad8621249dfb8d960280d24fa34/nfq2/nfqws.c
 static const struct option long_options[] = {
 	[IDX_DEBUG] = {"debug", optional_argument, 0, 0},
 	[IDX_DRY_RUN] = {"dry-run", no_argument, 0, 0},
 	[IDX_INTERCEPT] = {"intercept", optional_argument, 0, 0},
 	[IDX_INTERPRETER] = {"interpreter", no_argument, 0, 0},
+	[IDX_LUA_MODS] = {"lua-mods", required_argument, 0, 0},
 	[IDX_FUZZ] = {"fuzz", required_argument, 0, 0},
 	[IDX_VERSION] = {"version", no_argument, 0, 0},
 	[IDX_COMMENT] = {"comment", optional_argument, 0, 0},
@@ -64,9 +65,14 @@ static const struct option long_options[] = {
 	[IDX_FILTER_ICMP] = {"filter-icmp", required_argument, 0, 0},
 	[IDX_FILTER_IPP] = {"filter-ipp", required_argument, 0, 0},
 	[IDX_FILTER_L7] = {"filter-l7", required_argument, 0, 0},
-#ifdef HAS_FILTER_SSID
+#if HAS_FILTER_SSID == 1
 	[IDX_FILTER_SSID] = {"filter-ssid", required_argument, 0, 0},
 	[IDX_FILTER_SSID_NEG] = {"filter-ssid-neg", optional_argument, 0, 0},
+#endif
+#if HAS_APPLIST == 1
+	[IDX_FILTER_APPLIST] = {"filter-applist", required_argument, 0, 0},
+	[IDX_FILTER_APPLIST_NEG] = {"filter-applist-neg", optional_argument, 0, 0},
+	[IDX_FILTER_APP_STATUS] = {"filter-app-status", required_argument, 0, 0},
 #endif
 #ifdef __linux__
 	[IDX_FILTER_MARK] = {"filter-mark", required_argument, 0, 0},
@@ -107,5 +113,10 @@ static const struct option long_options[] = {
 	[IDX_NLM_FILTER_NEG] = {"nlm-filter-neg", optional_argument, 0, 0},
 	[IDX_NLM_LIST] = {"nlm-list", optional_argument, 0, 0},
 #endif
+
+#if HAS_APPLIST == 1
+	[IDX_APPLIST] = {"applist", required_argument, 0, 0},
+#endif
+
 	[IDX_LAST] = {NULL, 0, NULL, 0},
 };

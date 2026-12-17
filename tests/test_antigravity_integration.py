@@ -598,7 +598,11 @@ os._exit(0)
             snapshots = [event["status"] for event in events if event.get("event") == "status"]
             self.assertTrue(snapshots, result.stdout.decode("utf-8", "replace"))
             self.assertIn("bypass", snapshots[0]["caps"])
-            self.assertEqual(snapshots[0]["providers"], [{"name": "dns-ai.ru", "enabled": True}])
+            self.assertEqual(snapshots[0]["custom_dns"], "https://cf.dns-ai.ru/dns-query")
+            self.assertEqual(snapshots[0]["providers"], [
+                {"name": "dns-ai.ru", "enabled": True},
+                {"name": "свой DNS", "enabled": True},
+            ])
             self.assertFalse(snapshots[0]["caps"]["group_proxy"]["on"])
             self.assertEqual([event["request_id"] for event in events if event.get("event") == "completed"], [11])
             self.assertFalse((Path(temporary) / "AGUnlocker/settings.json").exists())

@@ -356,7 +356,7 @@ class AntigravityPage(BasePage):
         self.providers_layout = QVBoxLayout(self.providers_host)
         self.providers_layout.setContentsMargins(0, 0, 0, 0)
         dns_layout.addWidget(StrongBodyLabel("DNS-серверы", dns))
-        dns_layout.addWidget(CaptionLabel("Сторонние DNS для выбора маршрута Antigravity.", dns))
+        dns_layout.addWidget(CaptionLabel("Сторонние DNS для маршрута Antigravity. Запасной вход DNS-AI можно указать в поле ниже.", dns))
         dns_layout.addWidget(self.providers_host)
         self.custom_dns = LineEdit(dns)
         self.custom_dns.setPlaceholderText("Свой DNS (IP, DoH или DoT)")
@@ -365,6 +365,8 @@ class AntigravityPage(BasePage):
         custom_row.addWidget(self.custom_dns, 1)
         custom_row.addWidget(self._button("Сохранить DNS", lambda: self._send("custom_dns", value=self.custom_dns.text())))
         dns_layout.addLayout(custom_row)
+        backup = self._button("Использовать запасной DNS-AI", self._use_backup_dns)
+        dns_layout.addWidget(backup, 0, Qt.AlignmentFlag.AlignLeft)
         order = QHBoxLayout()
         self.first_provider = ComboBox(self.advanced_card)
         set_control_accessibility(self.first_provider, name="Первый DNS-сервер")
@@ -786,6 +788,12 @@ PrimaryPushButton[antigravityStop="true"]:disabled {{color: {tokens.fg_muted}; b
                 self._engine_disable_completed(event.get("shutdown_verified"))
         elif kind == "report":
             self._accept_report(str(event.get("text", "")))
+
+    def _use_backup_dns(self):
+        url = "https://cf.dns-ai.ru/dns-query"
+        previous = self.custom_dns.text().strip()
+        if self._send("custom_dns", value=f"{url} {previous}".strip()):
+            self.custom_dns.clearFocus()
 
     def _render_providers(self, providers):
         names = [str(p.get("name", "")) for p in providers]
