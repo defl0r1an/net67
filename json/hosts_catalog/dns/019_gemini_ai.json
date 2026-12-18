@@ -880,6 +880,26 @@
         "malw_dns": "62.133.62.97",
         "malw_dns_v2": "45.95.233.23"
       }
+    },
+    {
+      "host": "cloudcode-pa.googleapis.com",
+      "optional": true,
+      "ips": {}
+    },
+    {
+      "host": "aicode.googleapis.com",
+      "optional": true,
+      "ips": {}
+    },
+    {
+      "host": "antigravity.google",
+      "optional": true,
+      "ips": {}
+    },
+    {
+      "host": "gemini.gstatic.com",
+      "optional": true,
+      "ips": {}
     }
   ]
 }

@@ -24,12 +24,14 @@ from hosts.commands import (
     set_smart_addresses_enabled,
     smart_addresses_enabled,
     smart_check_applied,
+    update_catalog,
     write_hosts_file,
 )
 from hosts.geo_sites import GeoSites, load_geo_services_for_site_list, load_geo_sites
 from hosts.state import HostsCommandResult, HostsState
 
 __all__ = [
+    "update_catalog",
     "GeoSites",
     "load_geo_services_for_site_list",
     "load_geo_sites",

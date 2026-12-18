@@ -508,6 +508,21 @@ def set_smart_addresses_enabled(enabled: bool) -> bool:
     return bool(set_hosts_smart_addresses(bool(enabled)))
 
 
+def update_catalog() -> HostsCommandResult:
+    from cryptography.exceptions import InvalidSignature
+    from requests.exceptions import RequestException
+    from hosts.catalog_update import update
+
+    try:
+        return update()
+    except InvalidSignature as exc:
+        raise RuntimeError("Подпись каталога не прошла проверку. Сохранён прежний каталог.") from exc
+    except RequestException as exc:
+        raise RuntimeError("Не удалось скачать каталог с GitHub. Повторите позже.") from exc
+    except Exception as exc:
+        raise RuntimeError(f"Каталог не обновлён. {exc}") from exc
+
+
 def smart_check_applied(*, why, recheck=None) -> HostsCommandResult:
     """Умная проверка без человека у кнопки: проверить адреса и, если надо, переписать блок.
 
@@ -518,17 +533,28 @@ def smart_check_applied(*, why, recheck=None) -> HostsCommandResult:
     """
     if not smart_addresses_enabled():
         return HostsCommandResult(success=True, message="умная проверка адресов выключена", changed=False)
+    from utils.probe_gate import Why
+    from config.runtime_layout import PACKAGED_RUNTIME
+    catalog_changed = False
+    if why == Why.SCHEDULE and PACKAGED_RUNTIME:
+        from log.log import log
+        try:
+            catalog_result = update_catalog()
+            catalog_changed = catalog_result.changed
+            log(catalog_result.message, "INFO")
+        except Exception as exc:
+            log(f"Hosts: {exc}. Проверяем имеющиеся адреса.", "WARNING")
     report = check_addresses(None, why=why, recheck=None if recheck is None else set(recheck))
     completed = report is not None and report.network
     if report is None or not bool(getattr(report, "changed", False)):
         return HostsCommandResult(
-            success=True, message=describe_address_check(report) if report else "", changed=False, completed=completed,
+            success=True, message=describe_address_check(report) if report else "", changed=catalog_changed, completed=completed,
         )
     result = refresh_applied_selection()
     note = describe_address_check(report)
     return HostsCommandResult(
         success=bool(result.success), message=note or result.message,
-        changed=bool(result.changed), completed=completed and bool(result.success),
+        changed=catalog_changed or bool(result.changed), completed=completed and bool(result.success),
     )
 
 
@@ -596,10 +622,6 @@ def _check_addresses(selection: dict[str, str] | None, *, why, recheck, should_s
     text = describe_address_check(report)
     log(f"Hosts, проверка адресов: проверено {report.checked}, изменилось: {report.changed}. {text}".strip(), "INFO")
     return report
-
-
-
-
 
 
 def _settle_overlay_after_refresh(*, write_failed: bool) -> None:

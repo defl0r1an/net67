@@ -299,7 +299,16 @@ class HostsPage(BasePage):
         self.address_check_button = PushButton(FluentIcon.SYNC, "Обновить адреса", self.content)
         self.address_check_button.clicked.connect(self._check_addresses)
         set_control_accessibility(self.address_check_button, name="Обновить адреса сервисов", description="Проверяет адреса включённых сервисов и обновляет только записи net67 в hosts.")
-        self.add_widget(self.address_check_button)
+        buttons = QWidget(self.content)
+        row = QHBoxLayout(buttons)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self.address_check_button)
+        self.catalog_button = PushButton(FluentIcon.DOWNLOAD, "Обновить каталог", buttons)
+        self.catalog_button.setToolTip("Скачать подписанный каталог с GitHub и обновить записи net67 в hosts")
+        self.catalog_button.clicked.connect(self._update_catalog)
+        row.addWidget(self.catalog_button)
+        row.addStretch()
+        self.add_widget(buttons)
         self.address_check_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.address_check_status = CaptionLabel("", self.content)
         self.address_check_status.hide()
@@ -311,7 +320,7 @@ class HostsPage(BasePage):
             # Подробности — в подсказке.
             self._tr(
                 "page.hosts.smart_addresses.description",
-                "Ставит первым рабочий адрес: раз в 6 часов и после включения сервиса",
+                "Раз в 6 часов обновляет каталог с GitHub и проверяет адреса",
             ),
             parent=self.content,
         )
@@ -319,7 +328,7 @@ class HostsPage(BasePage):
             self.smart_addresses_toggle,
             self._tr(
                 "page.hosts.smart_addresses.tooltip",
-                "Раз в шесть часов программа сама проверяет первый адрес каждого включённого сервиса "
+                "Раз в шесть часов программа обновляет каталог с GitHub, проверяет первый адрес каждого включённого сервиса "
                 "и, если он не отвечает, ставит первым рабочий. После включения сервиса сразу "
                 "проверяет его адреса. Меняет только записи net67, ваши строки в hosts не трогает.",
             )
@@ -1180,11 +1189,35 @@ class HostsPage(BasePage):
 
 
 
+    def _update_catalog(self) -> None:
+        if self._address_runtime.is_running() or self._address_runtime.is_queued():
+            return
+        self.catalog_button.setEnabled(False)
+        self.address_check_button.setEnabled(False)
+        self.catalog_button.setText("Проверяем каталог…")
+        self.address_check_status.hide()
+        self._address_runtime.start_qthread_worker(
+            worker_factory=lambda request_id: self._hosts.create_catalog_update_worker(request_id, self),
+            on_loaded=self._on_catalog_result,
+            on_failed=self._on_catalog_result,
+            on_finished=self._on_address_worker_finished,
+        )
+
+    def _on_catalog_result(self, request_id: int, result) -> None:
+        if not self._address_runtime.is_current(request_id, cleanup_in_progress=self._cleanup_in_progress):
+            return
+        self.address_check_status.setText(getattr(result, "message", str(result)))
+        self.address_check_status.show()
+        if getattr(result, "changed", False):
+            self._probe_results.clear()
+            self._request_snapshot()
+
     def _check_addresses(self) -> None:
         if self._address_runtime.is_running() or self._address_runtime.is_queued():
             self._address_runtime.stop(blocking=False)
             return
         self.address_check_button.setText("Отменить проверку адресов")
+        self.catalog_button.setEnabled(False)
         self._address_runtime.start_qthread_worker(
             worker_factory=lambda request_id: self._hosts.create_address_check_worker(request_id, self),
             on_loaded=self._on_addresses_checked,
@@ -1206,6 +1239,9 @@ class HostsPage(BasePage):
     def _on_address_worker_finished(self, _worker) -> None:
         if not self._cleanup_in_progress:
             self.address_check_button.setText("Обновить адреса")
+            self.address_check_button.setEnabled(True)
+            self.catalog_button.setEnabled(True)
+            self.catalog_button.setText("Обновить каталог")
 
     def _on_addresses_failed(self, request_id: int, error: str) -> None:
         if self._address_runtime.is_current(request_id, cleanup_in_progress=self._cleanup_in_progress):

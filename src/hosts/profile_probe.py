@@ -441,6 +441,9 @@ def probe_service(
     }
     live = opened or wanted
     results = tuple(_summarize(profile, by_profile[profile], live, main) for profile in profile_ids)
+    if not is_cancelled():
+        from hosts.proxy_domains import remember_profile_probe
+        remember_profile_probe(str(service_name), results)
     return ServiceProbe(str(service_name), results, rank_profiles(results), tuple(sample), len(all_domains))
 
 

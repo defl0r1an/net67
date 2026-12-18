@@ -1,5 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto eol=lf
+/catalog/hosts-v1.signed binary
 
 # Windows scripts often expect CRLF
 *.bat text eol=crlf

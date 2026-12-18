@@ -945,29 +945,6 @@
       }
     },
     {
-      "host": "d.docs.live.net",
-      "ips": {
-        "xbox_dns": "150.171.22.11",
-        "xbox_dns_old": "45.155.204.190",
-        "comss_dns": "150.171.22.11",
-        "malw_dns": "150.171.23.11",
-        "malw_dns_v2": "45.95.233.23"
-      }
-    },
-    {
-      "host": "mobile.events.data.microsoft.com",
-      "ips": {
-        "xbox_dns": "20.42.65.84",
-        "xbox_dns_old": "45.155.204.190",
-        "comss_dns": [
-          "4.150.223.99",
-          "20.184.175.22"
-        ],
-        "malw_dns": "52.168.117.169",
-        "malw_dns_v2": "45.95.233.23"
-      }
-    },
-    {
       "host": "oaistatic.com",
       "ips": {
         "xbox_dns": [
@@ -982,6 +959,11 @@
         "malw_dns": "62.133.62.97",
         "malw_dns_v2": "45.95.233.23"
       }
+    },
+    {
+      "host": "setup.auth.openai.com",
+      "optional": true,
+      "ips": {}
     }
   ]
 }

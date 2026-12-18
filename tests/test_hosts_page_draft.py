@@ -376,6 +376,22 @@ class HostsPageTests(unittest.TestCase):
         callback = self.write_callbacks[-1]["on_loaded"]
         callback(len(self.write_callbacks), SimpleNamespace(success=success, snapshot=snapshot, message=message))
 
+    def test_catalog_update_is_separate_from_address_check(self) -> None:
+        page = self._page(_manual_snapshot())
+        runtime = page._address_runtime
+        with patch.object(runtime, "start_qthread_worker") as start, patch.object(runtime, "is_current", return_value=True):
+            page.catalog_button.click()
+            self.assertFalse(page.address_check_button.isEnabled())
+            self.assertFalse(page.catalog_button.isEnabled())
+            callbacks = start.call_args.kwargs
+            callbacks["on_loaded"](1, SimpleNamespace(changed=True, message="Каталог обновлён"))
+            callbacks["on_finished"](None)
+            self.assertTrue(page.address_check_button.isEnabled())
+            self.assertTrue(page.catalog_button.isEnabled())
+            self.assertEqual(page.address_check_status.text(), "Каталог обновлён")
+            page._request_snapshot.assert_called()
+            self.assertFalse(self.writes)
+
     def test_click_on_tile_writes_hosts_right_away(self) -> None:
         page = self._page(_manual_snapshot())
 

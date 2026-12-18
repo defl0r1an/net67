@@ -37,6 +37,7 @@ class HostsFeature:
     load_geo_sites: Callable
     load_geo_services_for_site_list: Callable
     load_geo_services_for_name: Callable
+    create_catalog_update_worker: Callable | None = None
 
 
 def build_hosts_feature() -> HostsFeature:
@@ -189,6 +190,9 @@ def build_hosts_feature() -> HostsFeature:
         create_file_text_worker=_create_file_text_worker,
         create_file_save_worker=_create_file_save_worker,
         create_address_check_worker=_create_address_check_worker,
+        create_catalog_update_worker=lambda request_id, parent=None: _call_worker(
+            request_id, _public().update_catalog, name="catalog_update", parent=parent
+        ),
         create_profile_probe_worker=_create_profile_probe_worker,
         create_smart_addresses_load_worker=_create_smart_addresses_load_worker,
         create_smart_addresses_save_worker=_create_smart_addresses_save_worker,

@@ -742,6 +742,17 @@ def _select_catalog_path() -> tuple[Path, list[Path], bool]:
     return candidates[0], candidates, False
 
 
+def _downloaded_catalog(path: Path) -> str:
+    if path != _get_app_root() / "json" / _CATALOG_DIR_NAME:
+        return ""
+    from hosts.catalog_update import current
+    try:
+        return current(_get_app_root())[1]
+    except (OSError, ValueError) as exc:
+        _log(f"Не удалось прочитать версию каталога, используется встроенный: {exc}", "WARNING")
+        return ""
+
+
 def _load_catalog() -> HostsCatalog:
     global _CACHE, _CACHE_TEXT, _CACHE_SIG, _CACHE_PATH, _CACHE_PROFILE_INDEX, _MISSING_CATALOG_LOGGED
 
@@ -780,7 +791,11 @@ def _load_catalog() -> HostsCatalog:
             return _CACHE
 
         try:
-            if path.exists() and path.is_dir():
+            downloaded = _downloaded_catalog(path)
+            if downloaded:
+                text = downloaded
+                sig = _get_path_sig(path)
+            elif path.exists() and path.is_dir():
                 data, sig = _load_split_catalog_data_with_sig(path)
                 text = json.dumps(data, ensure_ascii=False, sort_keys=True)
             else:
@@ -917,6 +932,25 @@ def _get_complete_profile_rows(cat: HostsCatalog, service_name: str, profile_id:
     return out
 
 
+_recent_failures: dict[str, tuple[float, set[str]]] = {}
+
+
+def catalog_updated() -> None:
+    global _OVERLAY_REVISION
+    with _CACHE_LOCK:
+        _OVERLAY_REVISION += 1
+        _recent_failures.clear()
+
+
+def remember_profile_probe(service: str, results) -> None:
+    # При общей потере связи нельзя делать выводы об отдельных профилях.
+    if any(item.works for item in results):
+        with _CACHE_LOCK:
+            _recent_failures[service.casefold()] = (
+                time.monotonic() + 6 * 3600, {item.profile_id for item in results if not item.works}
+            )
+
+
 def prefer_measured_profiles(service_name: str, available) -> list[str]:
     """Профили, из которых программа выбирает сама, без человека.
 
@@ -929,8 +963,13 @@ def prefer_measured_profiles(service_name: str, available) -> list[str]:
     проверенный. Если проверенных нет — прежний список.
     """
     profiles = [str(p) for p in (available or ())]
+    key = str(service_name or "").strip().casefold()
+    with _CACHE_LOCK:
+        deadline, failed = _recent_failures.get(key, (0, set()))
+    if deadline > time.monotonic():
+        profiles = [p for p in profiles if p not in failed] or profiles
     try:
-        avoid = _load_catalog().not_default_profiles.get(str(service_name or "").strip().casefold())
+        avoid = _load_catalog().not_default_profiles.get(key)
     except Exception:
         avoid = None
     if not avoid:
@@ -1224,6 +1263,9 @@ QUICK_SERVICES = [
 
 def load_shipped_catalog() -> HostsCatalog:
     path, _candidates, _exists = _select_catalog_path()
+    downloaded = _downloaded_catalog(path)
+    if downloaded:
+        return _parse_hosts_catalog_json(downloaded)
     if path.is_dir():
         data, _signature = _load_split_catalog_data_with_sig(path)
         return _parse_hosts_catalog_json(json.dumps(data, ensure_ascii=False))
