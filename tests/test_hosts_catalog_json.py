@@ -24,6 +24,17 @@ class HostsCatalogJsonTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.proxy_domains.invalidate_hosts_catalog_cache()
 
+    def test_soundcloud_uses_net67_for_the_player_and_audio(self):
+        p = self.proxy_domains
+        cat = p.load_shipped_catalog()
+        self.assertEqual(cat.service_categories["soundcloud"], "other")
+        self.assertEqual(p._get_service_available_dns_profiles_from_catalog(cat, "SoundCloud"), ["net67_dns"])
+        rows = dict(p._get_complete_profile_rows(cat, "SoundCloud", "net67_dns"))
+        for domain in ("soundcloud.com", "api-widget.soundcloud.com", "w.soundcloud.com",
+                       "playback.media-streaming.soundcloud.cloud", "cf-media.sndcdn.com"):
+            self.assertEqual(rows[domain], "138.124.29.69")
+        self.assertNotIn("cdn.cookielaw.org", rows)
+
     def test_codex_domains_do_not_disable_other_chatgpt_profiles(self):
         p = self.proxy_domains
         cat = p.load_shipped_catalog()

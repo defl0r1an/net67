@@ -1,0 +1,132 @@
+{
+  "name": "SoundCloud",
+  "category": "other",
+  "icon": "fa5b.soundcloud",
+  "icon_color": "#FF5500",
+  "sort_order": 132,
+  "main": [
+    "soundcloud.com"
+  ],
+  "domains": [
+    {
+      "host": "soundcloud.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "www.soundcloud.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "m.soundcloud.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "on.soundcloud.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "secure.soundcloud.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "api.soundcloud.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "api-v2.soundcloud.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "feeds.soundcloud.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "w.soundcloud.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "mobi.soundcloud.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "a-v2.sndcdn.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "style.sndcdn.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "widget.sndcdn.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "i1.sndcdn.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "i2.sndcdn.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "wave.sndcdn.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "cf-media.sndcdn.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "cf-hls-media.sndcdn.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "playback.media-streaming.soundcloud.cloud",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    },
+    {
+      "host": "api-widget.soundcloud.com",
+      "ips": {
+        "net67_dns": "138.124.29.69"
+      }
+    }
+  ]
+}
