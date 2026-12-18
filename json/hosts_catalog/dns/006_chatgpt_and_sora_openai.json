@@ -9,6 +9,16 @@
   ],
   "domains": [
     {
+      "host": "codex-cloud-backend.chatgpt.com",
+      "optional": true,
+      "ips": {}
+    },
+    {
+      "host": "codex-cloud-environments.chatgpt.com",
+      "optional": true,
+      "ips": {}
+    },
+    {
       "host": "ab.chatgpt.com",
       "ips": {
         "xbox_dns": [

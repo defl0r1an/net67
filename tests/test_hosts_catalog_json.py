@@ -24,6 +24,20 @@ class HostsCatalogJsonTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.proxy_domains.invalidate_hosts_catalog_cache()
 
+    def test_codex_domains_do_not_disable_other_chatgpt_profiles(self):
+        p = self.proxy_domains
+        cat = p.load_shipped_catalog()
+        service = "ChatGPT & Sora (OpenAI)"
+        maps = p._build_services_profile_index(cat)["profile_domain_maps_by_service"][service]
+        for profile in ("comss_dns", "astracat", "geohide", "dns_ai", "net67_dns"):
+            rows = dict(p._get_complete_profile_rows(cat, service, profile))
+            self.assertIn("chatgpt.com", rows)
+            self.assertIn(profile, maps)
+            for host in ("codex-cloud-backend.chatgpt.com", "codex-cloud-environments.chatgpt.com"):
+                self.assertEqual(rows.get(host), maps[profile].get(host))
+                if profile in ("net67_dns", "dns_ai"):
+                    self.assertIn(host, rows)
+
     def test_shipped_dns_profiles_contain_only_public_addresses(self) -> None:
         from ipaddress import ip_address
 

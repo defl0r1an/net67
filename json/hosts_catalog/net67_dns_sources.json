@@ -3286,6 +3286,14 @@
       ],
       "net67_dns": "138.124.29.69"
     },
+    "codex-cloud-backend.chatgpt.com": {
+      "dns_ai": "31.31.207.68",
+      "net67_dns": "138.124.29.69"
+    },
+    "codex-cloud-environments.chatgpt.com": {
+      "dns_ai": "31.31.207.68",
+      "net67_dns": "138.124.29.69"
+    },
     "comments.blog.jetbrains.com": {
       "astracat": "34.78.67.165",
       "dns_ai": "34.78.67.165",

@@ -65,6 +65,7 @@ class HostsCatalog:
     service_name_by_id: dict[str, str] = field(default_factory=dict)
     catalog_version: str = "json"
     content_sha256: str = ""
+    optional_domains: dict[str, set[str]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         import hashlib
@@ -74,7 +75,10 @@ class HostsCatalog:
         object.__setattr__(self, "service_id_by_name", ids)
         object.__setattr__(self, "service_name_by_id", self.service_name_by_id or {value: key for key, value in ids.items()})
         if not self.content_sha256:
-            payload = json.dumps([self.dns_profiles, self.service_entries], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            parts = [self.dns_profiles, self.service_entries]
+            if self.optional_domains:
+                parts.append({k: sorted(v) for k, v in self.optional_domains.items()})
+            payload = json.dumps(parts, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             object.__setattr__(self, "content_sha256", hashlib.sha256(payload.encode("utf-8")).hexdigest())
 
 
@@ -284,6 +288,7 @@ def _parse_hosts_catalog_json(text: str) -> HostsCatalog:
 
     services: dict[str, dict[str, list[str]]] = {}
     service_entries: dict[str, list[tuple[str, list[str]]]] = {}
+    optional_domains: dict[str, set[str]] = {}
     service_order: list[str] = []
     service_modes: dict[str, str] = {}
     service_categories: dict[str, str] = {}
@@ -353,6 +358,9 @@ def _parse_hosts_catalog_json(text: str) -> HostsCatalog:
             if not host or not isinstance(raw_ips, dict):
                 continue
 
+            # Дополнительные узлы Codex поддерживают не все профили ChatGPT.
+            if raw_domain.get("optional") is True:
+                optional_domains.setdefault(service_name, set()).add(host.casefold())
             values_by_profile: dict[str, list[str]] = {}
             for profile_id in profiles:
                 if profile_id in {_HOSTS_PROFILE_ID, _LEGACY_DIRECT_PROFILE_ID}:
@@ -389,6 +397,7 @@ def _parse_hosts_catalog_json(text: str) -> HostsCatalog:
         service_order=service_order,
         service_modes=service_modes,
         service_categories=service_categories,
+        optional_domains=optional_domains,
         service_icons=service_icons,
         service_main_domains=service_main_domains,
         service_titles=service_titles,
@@ -902,7 +911,8 @@ def _get_complete_profile_rows(cat: HostsCatalog, service_name: str, profile_id:
         out.append((domain, ips[profile_index]))
         covered_domains.add(domain.casefold())
 
-    if not required_domains or covered_domains != required_domains:
+    required_domains = required_domains.difference(cat.optional_domains.get(service_name, ()))
+    if not required_domains or not required_domains.issubset(covered_domains):
         return []
     return out
 
@@ -1046,7 +1056,7 @@ def _build_services_profile_index(cat: HostsCatalog) -> dict[str, object]:
             domain_names.append(domain)
         domain_names_by_service[service_name] = domain_names
 
-        required_domains = set(seen_domains)
+        required_domains = seen_domains.difference(cat.optional_domains.get(service_name, ()))
         rows_by_profile: dict[str, list[tuple[str, str]]] = {profile_id: [] for profile_id in profiles}
         covered_by_profile: dict[str, set[str]] = {profile_id: set() for profile_id in profiles}
         for domain, ips in entries:
@@ -1067,7 +1077,7 @@ def _build_services_profile_index(cat: HostsCatalog) -> dict[str, object]:
         available: list[str] = []
         for profile_id in profiles:
             rows = rows_by_profile.get(profile_id, [])
-            if not required_domains or covered_by_profile.get(profile_id, set()) != required_domains:
+            if not required_domains or not required_domains.issubset(covered_by_profile[profile_id]):
                 continue
             available.append(profile_id)
             domain_map: dict[str, str] = {}
