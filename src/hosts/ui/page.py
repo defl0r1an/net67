@@ -304,7 +304,7 @@ class HostsPage(BasePage):
         row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(self.address_check_button)
         self.catalog_button = PushButton(FluentIcon.DOWNLOAD, "Обновить каталог", buttons)
-        self.catalog_button.setToolTip("Скачать подписанный каталог с GitHub и обновить записи net67 в hosts")
+        set_tooltip(self.catalog_button, "Скачать подписанный каталог с GitHub и обновить записи net67 в hosts")
         self.catalog_button.clicked.connect(self._update_catalog)
         row.addWidget(self.catalog_button)
         row.addStretch()
