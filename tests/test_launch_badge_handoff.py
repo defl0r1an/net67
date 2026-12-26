@@ -20,6 +20,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from PyQt6.QtCore import QRectF, Qt  # noqa: E402
+from PyQt6.QtTest import QSignalSpy  # noqa: E402
 from PyQt6.QtWidgets import (  # noqa: E402
     QApplication,
     QHBoxLayout,
@@ -209,13 +210,24 @@ class HandoffTests(unittest.TestCase):
 
     def test_reversal_continues_from_the_value_on_screen(self) -> None:
         window, _badge, motion = self._bind("spring")
+        # Пропущенный из-за нагрузки кадр не должен менять точку разворота.
+        clock = self.enterContext(patch.object(handoff, "time"))
+        clock.monotonic.return_value = 10.0
+
+        def next_frame() -> None:
+            clock.monotonic.return_value += 0.02
+            self.assertTrue(QSignalSpy(motion._timer.timeout).wait(3000))
+
         window.stackedWidget.setCurrentWidget(window.other)
-        _wait(0.12)
+        QApplication.processEvents()
+        for _ in range(6):
+            next_frame()
         before = motion._spring.value
         self.assertGreater(before, 0.05)
         self.assertLess(before, 0.98)
         window.stackedWidget.setCurrentWidget(window.page)
-        _wait(0.02)
+        QApplication.processEvents()
+        next_frame()
         # Ни скачка к концу, ни возврата к началу: пружина развернулась
         # с той точки, где снимок был на экране.
         self.assertLess(abs(motion._spring.value - before), 0.12)

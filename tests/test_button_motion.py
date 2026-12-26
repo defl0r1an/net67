@@ -15,6 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QPointF, Qt, qInstallMessageHandler
 from PyQt6.QtGui import QMouseEvent
+from PyQt6.QtTest import QSignalSpy
 from PyQt6.QtWidgets import QApplication, QPushButton, QVBoxLayout, QWidget
 
 import ui.button_motion as motion_module
@@ -213,15 +214,25 @@ class ButtonMotionTests(unittest.TestCase):
             mock.patch.object(sys, "excepthook", lambda _kind, error, _tb: errors.append(error)),
         ):
             self._press(self.host.findChild(QPushButton))
-            _wait(0.05)
+            # Сборка мусора может идти дольше всей анимации. Не держим
+            # обёртку кнопки и проверяем кадры по обе стороны от сборки.
+            ripple = self.host.findChild(motion_module._ButtonMotion)._ripple
+            self.assertEqual(ripple.state(), motion_module.QVariantAnimation.State.Running)
+            ripple.pause()
+            ripple.setCurrentTime(50)
+            del ripple
             gc.collect()
-            _wait(0.1)
 
-            self.assertEqual(errors, [])
             found = self.host.findChild(QPushButton)
+            ripple = button_motion(found)._ripple
+            self.assertEqual(ripple.state(), motion_module.QVariantAnimation.State.Paused)
+            ripple.setCurrentTime(150)
+            self.assertEqual(errors, [])
             self.assertTrue(button_motion(found).ripple_active())
+            ended = QSignalSpy(ripple.finished)
+            ripple.resume()
             self._release(found)
-            _wait(motion_module.RIPPLE_DURATION_MS / 1000 + 0.1)
+            self.assertTrue(ended.wait(3000))
             self.assertFalse(button_motion(found).ripple_active())
             self.assertEqual(errors, [])
         self.assertEqual(len(found.findChildren(motion_module._ButtonMotion)), 1)

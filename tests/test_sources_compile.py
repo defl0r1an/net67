@@ -17,6 +17,11 @@ from pathlib import Path
 PROJECT_SRC = Path(__file__).resolve().parents[1] / "src"
 
 
+def _source_text(path: Path) -> str:
+    # Шаг сборки GitHub пишет UTF-8 с BOM. Как и Python, снимаем метку только в начале.
+    return path.read_text(encoding="utf-8-sig")
+
+
 def _sources() -> list[Path]:
     return [
         path
@@ -31,7 +36,7 @@ class SourcesCompileTests(unittest.TestCase):
 
         for path in _sources():
             try:
-                ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+                ast.parse(_source_text(path), filename=str(path))
             except SyntaxError as error:
                 relative = path.relative_to(PROJECT_SRC)
                 broken.append(f"{relative}:{error.lineno}: {error.msg}")
@@ -43,7 +48,7 @@ class SourcesCompileTests(unittest.TestCase):
         offenders: list[str] = []
 
         for path in _sources():
-            lines = path.read_text(encoding="utf-8").splitlines()
+            lines = _source_text(path).splitlines()
             future_at = next(
                 (
                     number

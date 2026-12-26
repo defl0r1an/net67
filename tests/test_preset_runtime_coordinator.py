@@ -601,8 +601,10 @@ class PresetRuntimeCoordinatorTests(unittest.TestCase):
 
             coordinator.setup_active_preset_file_watcher()
 
-            # Сам вызов путь не ищет — этим занят фоновый поток.
-            self.assertEqual(resolver_threads, [])
+            # Фоновый поток может успеть найти путь до возврата из setup.
+            # Важно, что GUI не ищет его сам и применит результат через событие.
+            self.assertNotIn(gui_thread, resolver_threads)
+            self.assertIsNone(coordinator._active_preset_file_watcher)
             self.assertTrue(
                 self._process_events_until(
                     lambda: coordinator._active_preset_file_watcher is not None,

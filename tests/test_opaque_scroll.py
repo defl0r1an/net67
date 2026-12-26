@@ -181,6 +181,12 @@ class StripedBackgroundTests(_Case):
 
 
 class DrawingTests(_Case):
+    def setUp(self) -> None:
+        super().setUp()
+        # Сравнение пикселей может занять дольше паузы между шагами. Завершение
+        # по таймеру проверяют ActivationTests, здесь нужны кадры одной прокрутки.
+        self.scroll._idle.blockSignals(True)
+
     def _count_tiles(self, steps) -> int:
         drawn: list[int] = []
         delegate = self.view.itemDelegate()
@@ -205,6 +211,10 @@ class DrawingTests(_Case):
 
     @staticmethod
     def _worst_difference(first: QImage, second: QImage, area) -> int:
+        # Большинство кадров совпадает целиком. В этом случае Qt сравнит
+        # их за один вызов, без двух QColor на каждый пиксель в Python.
+        if first.copy(area) == second.copy(area):
+            return 0
         worst = 0
         for y in range(area.top(), area.bottom() + 1):
             for x in range(area.left(), area.right() + 1):
