@@ -126,6 +126,7 @@ class UserPresetsPageBase(BasePage):
         create_preset_folder_action_worker,
         create_preset_storage_action_worker,
         create_preset_remote_sync_worker=None,
+        prepare_native_preset=None,
         load_preset_folder_state,
         open_preset_raw_editor,
         notify=None,
@@ -149,6 +150,7 @@ class UserPresetsPageBase(BasePage):
         self._create_preset_folder_action_worker_fn = create_preset_folder_action_worker
         self._create_preset_storage_action_worker_fn = create_preset_storage_action_worker
         self._create_preset_remote_sync_worker_fn = create_preset_remote_sync_worker
+        self._prepare_native_preset = prepare_native_preset
         self._load_preset_folder_state_fn = load_preset_folder_state
         self._open_preset_raw_editor_callback = open_preset_raw_editor
         self._notify = notify
@@ -591,6 +593,7 @@ class UserPresetsPageBase(BasePage):
             fluent_icon=FluentIcon,
             get_cached_qta_pixmap_fn=get_cached_qta_pixmap,
             on_create_clicked=self._on_create_clicked,
+            on_native_clicked=self._on_native_clicked if callable(self._prepare_native_preset) else None,
             on_import_clicked=self._on_import_clicked,
             on_open_folder_clicked=self._open_presets_folder,
             on_reset_all_presets_clicked=self._on_reset_all_presets_clicked,
@@ -607,6 +610,7 @@ class UserPresetsPageBase(BasePage):
             ui_language=self._ui_language,
         )
         self._toolbar_layout = shell.toolbar_layout
+        self.native_btn = getattr(shell, "native_btn", None)
         self.create_btn = shell.create_btn
         self.import_btn = shell.import_btn
         self.open_folder_btn = shell.open_folder_btn
@@ -1013,6 +1017,13 @@ class UserPresetsPageBase(BasePage):
 
     def _on_preset_edit_action_worker_finished(self, worker) -> None:
         self._schedule_next_preset_write_action_after_finish("_preset_edit_action_request_id", worker)
+
+    def _on_native_clicked(self):
+        from presets.ui.native_selection import NativeSelectionDialog
+
+        dialog = NativeSelectionDialog(self.window(), prepare=self._prepare_native_preset)
+        if dialog.exec() and dialog.file_name:
+            self._on_activate_preset(dialog.file_name)
 
     def _on_create_clicked(self):
         self._show_inline_action_create()

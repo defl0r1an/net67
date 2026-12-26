@@ -177,8 +177,8 @@ def _complete_lua_desync(value_prefix: str, value_start: int, analysis, context_
     loaded = (context_analysis or analysis).loaded_lua_files
     if not colon_positions:
         items = []
-        for spec in sorted(LUA_FUNCTIONS, key=lambda s: (not any(f.lower() in loaded for f in s.files), s.name)):
-            available = any(f.lower() in loaded for f in spec.files)
+        for spec in sorted(LUA_FUNCTIONS, key=lambda s: (bool(s.files) and not any(f.lower() in loaded for f in s.files), s.name)):
+            available = not spec.files or any(f.lower() in loaded for f in spec.files)
             detail = spec.summary if available else f"{spec.summary} · нужен --lua-init=@lua/{spec.files[0]}"
             items.append(CompletionItem(spec.name, spec.name, detail, "function"))
         return value_start, value_prefix, items

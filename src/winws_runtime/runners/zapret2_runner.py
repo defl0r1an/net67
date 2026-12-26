@@ -17,7 +17,7 @@ from collections.abc import Callable
 from typing import Optional, TypeVar
 
 from log.log import log
-from settings.mode import ENGINE_WINWS2, ZAPRET2_MODE
+from settings.mode import ENGINE_WINWS2, EXE_NAME_WINWS2, ZAPRET2_MODE
 
 from .runner_base import StrategyRunnerBase, _PROCESS_STOP_TIMEOUT_SECONDS
 from .spawn_failure import (
@@ -26,9 +26,11 @@ from .spawn_failure import (
     is_silent_exit,
 )
 from .preset_runner_support import (
+    DRY_RUN_TIMEOUT_S,
     PreparedPresetArtifact,
     PresetRunnerState,
     PresetRunnerStateMachine,
+    dry_run_timeout_text,
     launch_args_from_preset_text,
     preset_cache_key,
     at_config_files_exist,
@@ -37,7 +39,8 @@ from .preset_runner_support import (
     prune_at_config_cache,
     remember_cache_entry,
 )
-from .constants import CREATE_NO_WINDOW
+from .constants import ENGINE_CREATION_FLAGS
+from winws_runtime.health.engine_crash import report_check_crash
 
 
 #: ``--writable=<папка>`` в тексте пресета: значение без пробелов или в кавычках.
@@ -73,6 +76,7 @@ def ensure_writable_dirs(text: str, work_dir: str) -> list[str]:
     return made
 from winws_runtime.health.process_health_check import (
     diagnose_startup_error,
+    diagnosis_sentence,
     diagnose_winws_exit,
     format_winws_exit_diagnosis,
 )
@@ -146,6 +150,7 @@ class Winws2StrategyRunner(StrategyRunnerBase):
         self._operation_lock = threading.RLock()
         self._runner_state = PresetRunnerStateMachine()
         self._diagnostic_preset = None
+        self._native_monitor = None
         self._last_spawn_exit_code: Optional[int] = None
         self._last_spawn_stderr: str = ""
         # The spawned winws2 keeps writing stdout/stderr to this file for its
@@ -505,13 +510,14 @@ class Winws2StrategyRunner(StrategyRunnerBase):
         if not text:
             log(f"{ENGINE_WINWS2} не оставил стартового вывода", "WARNING")
             return
-        truncated = text[:_STARTUP_OUTPUT_LOG_LIMIT]
-        suffix = " […]" if len(text) > _STARTUP_OUTPUT_LOG_LIMIT else ""
-        log(
-            f"{ENGINE_WINWS2} startup output ({len(text)} B): "
-            f"{truncated.replace(chr(10), ' | ')}{suffix}",
-            "WARNING",
-        )
+        if len(text) > _STARTUP_OUTPUT_LOG_LIMIT:
+            # версия движка стоит в начале, а причина отказа — в конце: у пресета с десятками списков до неё 5 КБ,
+            # и в отчётах 2026-12-22 её не было
+            head = _STARTUP_OUTPUT_LOG_LIMIT // 4
+            text_kept = f"{text[:head]} […] {text[-(_STARTUP_OUTPUT_LOG_LIMIT - head):]}"
+        else:
+            text_kept = text
+        log(f"{ENGINE_WINWS2} startup output ({len(text)} B): {text_kept.replace(chr(10), ' | ')}", "WARNING")
 
     def _publish_silent_exit_error(self, exit_code, *, lifetime_seconds: float | None = None) -> None:
         """Диагноз молчаливого отказа: только то, что удалось проверить."""
@@ -546,11 +552,17 @@ class Winws2StrategyRunner(StrategyRunnerBase):
                 f"exact={diagnosis.cause_is_exact} | auto_fix={diagnosis.auto_fix}",
                 "INFO",
             )
+            self._log_driver_facts(output)
             return
+
+        from winws_runtime.health.post_mortem import closed_at_start_message
 
         list_failure = explain_list_registration_failure(output)
         summary = self._summarize_startup_output(output)
-        if list_failure:
+        closed = closed_at_start_message(exit_code, output)
+        if closed:
+            self._set_last_error(f"{ENGINE_WINWS2}: {closed}", notify=False)
+        elif list_failure:
             self._set_last_error(f"{ENGINE_WINWS2} не запустился: {list_failure}", notify=False)
         elif summary:
             self._set_last_error(
@@ -584,7 +596,8 @@ class Winws2StrategyRunner(StrategyRunnerBase):
             if cache_key is not None:
                 with self._state_lock:
                     cached = self._prepared_preset_cache.get(cache_key)
-                if cached is not None and self._launch_args_files_exist(cached.launch_args):
+                if (cached is not None and "net67:native-selection:" not in cached.normalized_text
+                        and self._launch_args_files_exist(cached.launch_args)):
                     return cached
 
             try:
@@ -593,6 +606,11 @@ class Winws2StrategyRunner(StrategyRunnerBase):
                 return PreparedPresetArtifact(p, cache_key, "", tuple(), False, f"Preset файл не найден: {p}")
 
             try:
+                if "net67:native-selection:" in source_content:
+                    from orchestra.public import is_native_config, prepare_data
+
+                    if is_native_config(source_content):
+                        prepare_data(self.work_dir)
                 normalized_text = self._prepare_preset_text_for_launch(source_content)
                 missing = self._collect_missing_preset_references_from_text(normalized_text)
                 validation_ok = not missing
@@ -667,6 +685,7 @@ class Winws2StrategyRunner(StrategyRunnerBase):
 
             stopped = stop_process(process, timeout=_PROCESS_STOP_TIMEOUT_SECONDS)
             if stopped:
+                self._stop_native_monitor()
                 log(f"Process stopped for preset switch, exit confirmed (PID: {pid})", "SUCCESS")
             else:
                 log(
@@ -879,27 +898,22 @@ class Winws2StrategyRunner(StrategyRunnerBase):
                     stderr=subprocess.PIPE,
                     stdin=subprocess.DEVNULL,
                     startupinfo=self._create_startup_info(),
-                    creationflags=CREATE_NO_WINDOW,
+                    creationflags=ENGINE_CREATION_FLAGS,
                     cwd=self.work_dir,
-                    timeout=6.0,
+                    timeout=DRY_RUN_TIMEOUT_S,
                     check=False,
                 )
             except subprocess.TimeoutExpired:
-                message = (
-                    "Проверка пресета через winws2 не завершилась за 6 секунд. "
-                    "Процесс проверки завис — перезапустите программу и повторите запуск"
-                )
-                self._last_spawn_exit_code = 124
-                self._last_spawn_stderr = message
-                log(message, "WARNING")
-                self._set_last_error(message, notify=False)
-                return False
+                log(dry_run_timeout_text(ENGINE_WINWS2), "WARNING")
+                return True
             except Exception as exc:
                 message = f"Preset dry-run failed: {exc}"
                 self._last_spawn_exit_code = None
                 self._last_spawn_stderr = message
                 log(message, "WARNING")
-                self._set_last_error(message, notify=False)
+                diagnosis = diagnose_startup_error(exc, self.winws_exe, only_checking=True)
+                log(diagnosis, "WARNING")
+                self._set_last_error(f"{EXE_NAME_WINWS2} не запустился. {diagnosis_sentence(diagnosis)}", notify=False)
                 return False
 
             output = "\n".join(
@@ -927,6 +941,7 @@ class Winws2StrategyRunner(StrategyRunnerBase):
                 continue
             break
 
+        report_check_crash(EXE_NAME_WINWS2, self._last_spawn_exit_code)
         output_summary = self._summarize_startup_output(output)
         # Аргументы и cwd в лог обязательно. Когда winws2 не понимает путь
         # к @config, он печатает только свой баннер версии — по такому
@@ -1047,6 +1062,21 @@ class Winws2StrategyRunner(StrategyRunnerBase):
         except Exception:
             pass
 
+    def _stop_native_monitor(self) -> None:
+        monitor = getattr(self, "_native_monitor", None)
+        if monitor is not None:
+            self._native_monitor = None
+            monitor.stop()
+
+    def _on_watched_process_exit(self, process) -> None:
+        # При бесшовной смене старый процесс уходит, когда новый уже работает.
+        # Поздний выход старого не должен отключить наблюдение за новым.
+        with self._operation_guard():
+            if process is not self.running_process:
+                return
+            self._stop_native_monitor()
+        super()._on_watched_process_exit(process)
+
     def _spawn_process_locked(
         self,
         artifact: PreparedPresetArtifact,
@@ -1090,6 +1120,7 @@ class Winws2StrategyRunner(StrategyRunnerBase):
         ):
             return False
 
+        pending_monitor = None
         try:
             startup_output_path = self._startup_output_path_for_artifact(artifact)
             self._last_startup_output_path = startup_output_path
@@ -1112,14 +1143,23 @@ class Winws2StrategyRunner(StrategyRunnerBase):
                 reason="preset_switch_start" if preset_switch else "start_from_preset",
             )
             spawned_at = time.monotonic()
+            native = False
             try:
+                text = getattr(artifact, "normalized_text", "") or ""
+                if "net67:native-selection:" in text:
+                    from orchestra.public import NativeMonitor, is_native_config
+
+                    native = is_native_config(text)
+                    if native and getattr(self, "_native_monitor", None) is None:
+                        pending_monitor = NativeMonitor(self.work_dir)
+                        pending_monitor.start()
                 self.running_process = subprocess.Popen(
                     cmd,
                     stdout=startup_stdout,
                     stderr=startup_stderr,
                     stdin=subprocess.DEVNULL,
                     startupinfo=self._create_startup_info(),
-                    creationflags=CREATE_NO_WINDOW,
+                    creationflags=ENGINE_CREATION_FLAGS,
                     cwd=self.work_dir
                 )
             finally:
@@ -1167,6 +1207,10 @@ class Winws2StrategyRunner(StrategyRunnerBase):
                     log(f"Preset switch successful (PID: {self.running_process.pid})", "SUCCESS")
                 else:
                     log(f"Strategy '{strategy_name}' started from preset (PID: {self.running_process.pid})", "SUCCESS")
+                if pending_monitor is not None:
+                    self._native_monitor, pending_monitor = pending_monitor, None
+                elif not native:
+                    self._stop_native_monitor()
                 self._start_process_exit_watcher(self.running_process)
                 return True
 
@@ -1233,14 +1277,14 @@ class Winws2StrategyRunner(StrategyRunnerBase):
             for line in diagnosis.split('\n'):
                 log(line, "WARNING")
             try:
-                self._set_last_error(diagnosis.split("\n")[0].strip(), notify=False)
+                self._set_last_error(diagnosis_sentence(diagnosis), notify=False)
             except Exception:
                 self._set_last_error(None, notify=False)
             self._set_runner_state_locked(
                 PresetRunnerState.FAILED,
                 preset_path=artifact.preset_path,
                 strategy_name=strategy_name,
-                error=diagnosis.split("\n")[0].strip(),
+                error=diagnosis_sentence(diagnosis),
                 reason="spawn_exception",
                 publish_failure=False,
             )
@@ -1252,6 +1296,10 @@ class Winws2StrategyRunner(StrategyRunnerBase):
             if not preset_switch:
                 self._preset_file_path = None
             return False
+        finally:
+            # При отказе передачи управления наблюдение за старым движком остаётся.
+            if pending_monitor is not None:
+                pending_monitor.stop()
 
     def switch_preset_file_fast(self, preset_path: str, strategy_name: str = "Preset", *, is_current=None) -> bool:
         """Fast path for switching running preset mode without full start pipeline."""
@@ -1675,7 +1723,8 @@ class Winws2StrategyRunner(StrategyRunnerBase):
         )
 
     def stop_background_watchers(self) -> None:
-        return None
+        with self._operation_guard():
+            self._stop_native_monitor()
 
     def stop(self, *, cleanup_services: bool = True) -> bool:
         with self._operation_guard():
@@ -1689,6 +1738,8 @@ class Winws2StrategyRunner(StrategyRunnerBase):
                 )
             self._preset_file_path = None
             success = super().stop(cleanup_services=cleanup_services)
+            if success:
+                self._stop_native_monitor()
             self._set_runner_state_locked(
                 PresetRunnerState.IDLE,
                 reason="public_stop_completed",

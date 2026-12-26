@@ -72,7 +72,7 @@ _INLINE_OPTION_SPLIT_RE = re.compile(r"(?<=\S)\s+(?=--)")
 _STRATEGY_TAG_RE = re.compile(r":strategy=\d+", re.IGNORECASE)
 # Оркестраторы, которые сами выбирают среди инстансов с меткой :strategy=N.
 _CIRCULAR_LUA_DESYNC_RE = re.compile(
-    r"(?<!\S)--lua-desync=(?:circular|shadow_probe)(?::\S*)?(?=\s|$)", re.IGNORECASE
+    r"(?<!\S)--lua-desync=(?:circular|shadow_probe|orchestra)(?::\S*)?(?=\s|$)", re.IGNORECASE
 )
 
 

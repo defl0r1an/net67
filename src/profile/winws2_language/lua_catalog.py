@@ -142,6 +142,7 @@ LUA_ARGS: dict[str, LuaArgSpec] = {
         _a("wsize", "Размер TCP-окна.", "int"),
         _a("scale", "Множитель TCP-окна (window scale).", "int"),
         _a("forced_cutoff", "Типы данных, после которых функция перестаёт работать.", "payload"),
+        _a("cutoff", "wssize_fixer прекращает менять окно после этой позиции, например n4 или s1.", "text"),
         _a("open", "wssize_ramp: сколько байт ответа сервера подтвердить, прежде чем открыть окно (по умолчанию 1).", "int"),
         _a("sni_snt", "Имя сервера для клона ClientHello.", "text"),
         _a("sni_snt_new", "Новое имя сервера для клона ClientHello.", "text"),
@@ -170,7 +171,8 @@ LUA_ARGS: dict[str, LuaArgSpec] = {
         _a("hostkey", "Функция, которая выбирает ключ сайта для запоминания стратегии.", "callback",
            _HOSTKEY_CALLBACKS),
         _a("key", "Имя общего хранилища стратегий.", "text"),
-        _a("strategy", "Номер стратегии внутри circular (1, 2, 3…).", "int"),
+        _a("strategy", "Номер стратегии внутри группы автоподбора.", "int"),
+        _a("stier", "Приоритет стратегии в группе автоподбора.", "int"),
         _a("final", "Последняя стратегия circular: на ней перебор останавливается.", "flag"),
         _a("maxseq", "Детектор: смотреть только до этой относительной позиции.", "int"),
         _a("retrans", "Детектор: сколько повторов считать неудачей.", "int"),
@@ -197,6 +199,13 @@ LUA_ARGS: dict[str, LuaArgSpec] = {
         _a("stall_out", "Детектор: сколько исходящих без ответа считать зависанием.", "int"),
         _a("udp_fail_out", "Детектор UDP: отправлено не меньше стольких пакетов.", "int"),
         _a("udp_fail_in", "Детектор UDP: получено не больше стольких пакетов.", "int"),
+        # встроенный оркестратор (всё решает движок на C)
+        _a("events", "Оркестратор: файл или канал, куда движок пишет события (JSON-строки).", "text"),
+        _a("db", "Оркестратор: файл SQLite, где движок хранит выученное. Папка — только для него.", "text"),
+        _a("lock_successes", "Оркестратор: сколько успехов подряд закрепляют стратегию за сайтом.", "int"),
+        _a("skip_pass", "Оркестратор: файл сайтов, где стратегия pass не выбирается.", "text"),
+        _a("success_bytes", "Оркестратор: сколько байт ответа считать успехом (по умолчанию 2048).", "int"),
+        _a("tcp_out", "Оркестратор: сколько исходящих TCP-пакетов без ответа считать неудачей.", "int"),
         _a("iff", "Функция-условие.", "callback", _COND_CALLBACKS),
         _a("neg", "Обратить условие.", "flag"),
         _a("instances", "Сколько следующих инстансов затрагивает условие.", "int"),
@@ -327,7 +336,7 @@ STD_SET_TITLES: dict[str, str] = {
 
 # Метки, которые читают оркестраторы (circular, per_instance_condition) у
 # ЧУЖИХ инстансов: у любой функции это не ошибка.
-ORCHESTRATOR_LABELS: frozenset[str] = frozenset({"strategy", "final", "cond", "cond_neg"})
+ORCHESTRATOR_LABELS: frozenset[str] = frozenset({"strategy", "stier", "final", "cond", "cond_neg"})
 
 _ALL = ("dir", "payload", "fooling", "ip_id", "rawsend", "reconstruct", "ipfrag")
 _NOFRAG = ("dir", "payload", "fooling", "ip_id", "rawsend", "reconstruct")
@@ -390,6 +399,9 @@ LUA_FUNCTIONS: tuple[LuaFunctionSpec, ...] = (
     _f("wsize", _ANTIDPI, "Изменить размер TCP-окна в SYN+ACK.", ("wsize", "scale"), strict=True),
     _f("wssize", _ANTIDPI, "Изменить размер TCP-окна в исходящих пакетах до первых данных.",
        ("wsize", "scale", "forced_cutoff"), ("dir",), strict=True),
+    _f("wssize_fixer", _ANTIDPI,
+       "Уменьшить окно TCP в начале соединения и вернуть обычный размер после указанной позиции. Нужен --wf-tcp-empty=1.",
+       ("wsize", "scale", "forced_cutoff", "cutoff"), ("dir",), strict=True),
     _f("tls_client_hello_clone", _ANTIDPI, "Сохранить клон TLS ClientHello в фейк blob.",
        ("blob", "fallback", "sni_snt", "sni_snt_new", "sni_del_ext", "sni_del", "sni_first", "sni_last"),
        strict=True),
@@ -584,6 +596,11 @@ LUA_FUNCTIONS: tuple[LuaFunctionSpec, ...] = (
        ("strategy", "hostkey", "failure_detector", "success_detector", "key", "unlock_fails", "fails", "time",
         "stall_out", "udp_fail_out", "udp_fail_in", "nld")),
     _f("circular_with_preload", ("strategy-stats.lua",), "circular с загрузкой сохранённой стратегии.", ("key",)),
+    # ------------------------------------------------------------- orchestra
+    # Встроенный оркестратор winws2: функция в Lua пустая (задаётся строкой --lua-init), всё делает движок на C.
+    _f("orchestra", (), "Встроенный оркестратор: движок сам выбирает стратегию для каждого соединения.",
+       ("key", "events", "db", "nld", "lock_successes", "unlock_fails", "skip_pass", "success_bytes", "tcp_out",
+        "retrans", "udp_out", "udp_in")),
 )
 
 LUA_FUNCTIONS_BY_NAME: dict[str, LuaFunctionSpec] = {spec.name: spec for spec in LUA_FUNCTIONS}

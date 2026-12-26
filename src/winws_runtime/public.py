@@ -22,7 +22,7 @@ from winws_runtime.runtime.commands import (
     shutdown_runtime_sync,
     switch_presets_async,
 )
-from winws_runtime.runners.constants import CREATE_NO_WINDOW, STARTF_USESHOWWINDOW, SW_HIDE
+from winws_runtime.runners.constants import CREATE_NO_WINDOW, ENGINE_CREATION_FLAGS, STARTF_USESHOWWINDOW, SW_HIDE
 
 
 def at_config_launch_arg(config_path: str, work_dir: str) -> str:
@@ -30,6 +30,19 @@ def at_config_launch_arg(config_path: str, work_dir: str) -> str:
     from winws_runtime.runners.preset_runner_support import at_config_launch_arg as _at_config_launch_arg
 
     return _at_config_launch_arg(config_path, work_dir)
+
+
+def selection_engine_busy() -> bool:
+    """Редактировать обучение можно только между запусками своей копии."""
+    from winws_runtime.runtime.process_probe import get_canonical_winws_process_pids
+    from winws_runtime.runners.runner_factory import get_current_runner
+
+    runner = get_current_runner()
+    if runner is not None:
+        snapshot = runner.get_runner_state_snapshot()
+        if str(getattr(getattr(snapshot, "state", None), "value", "")) in {"starting", "running", "stopping"}:
+            return True
+    return bool(get_canonical_winws_process_pids())
 
 
 def get_running_preset():
@@ -51,6 +64,7 @@ __all__ = [
     "LaunchRuntimeService",
     "LaunchRuntimeSnapshot",
     "CREATE_NO_WINDOW",
+    "ENGINE_CREATION_FLAGS",
     "STARTF_USESHOWWINDOW",
     "SW_HIDE",
     "at_config_launch_arg",

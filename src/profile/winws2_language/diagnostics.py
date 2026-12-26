@@ -424,7 +424,7 @@ def _check_lua_desync(c: _Collector, option: ParsedOption, context: LanguageCont
                   f"Функции «{call.function}» нет в подключённых lua-файлах — стратегия не сработает.{hint}",
                   fixes)
         return
-    if not any(name.lower() in loaded_files for name in spec.files):
+    if spec.files and not any(name.lower() in loaded_files for name in spec.files):
         if lua_known or c.analysis.fragment:
             severity = SEVERITY_ERROR if not c.analysis.fragment or context.preset_text is not None else SEVERITY_HINT
             fixes = () if c.analysis.fragment else (_lua_init_insert_fix(c, spec.files[0]),)

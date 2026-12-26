@@ -115,7 +115,7 @@ class UserPresetsAccessibilityTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._app = QApplication.instance() or QApplication([])
 
-    def _build_widgets(self, *, on_preset_list_action=None):
+    def _build_widgets(self, *, on_preset_list_action=None, on_native_clicked=None):
         parent = _PageHost()
         widgets = build_user_presets_page_shell(
             parent=parent,
@@ -134,6 +134,7 @@ class UserPresetsAccessibilityTests(unittest.TestCase):
             # инструмент. Аргумент остался в тесте и ронял его не на
             # ошибке, а на своей устарелости.
             on_create_clicked=lambda: None,
+            on_native_clicked=on_native_clicked,
             on_import_clicked=lambda: None,
             on_open_folder_clicked=lambda: None,
             on_reset_all_presets_clicked=lambda: None,
@@ -157,6 +158,14 @@ class UserPresetsAccessibilityTests(unittest.TestCase):
         parent.show()
         self.addCleanup(parent.deleteLater)
         return parent
+
+    def test_native_selection_toolbar_action(self) -> None:
+        calls = []
+        parent, widgets = self._build_widgets(on_native_clicked=lambda: calls.append(1))
+        self.assertIn("Автоподбор", widgets.native_btn.accessibleName())
+        widgets.native_btn.click()
+        self.assertEqual(calls, [1])
+        parent.deleteLater()
 
     def test_toolbar_controls_have_screen_reader_text(self) -> None:
         _parent, widgets = self._build_widgets()

@@ -45,7 +45,8 @@ def _describe_function(name: str) -> str:
         return f"{name} — функция не из поставляемых lua-файлов."
     own = ", ".join(spec.args) if spec.args else "нет"
     std = ", ".join(STD_SET_TITLES.get(s, s) for s in spec.std)
-    text = f"{spec.name} — {spec.summary}\nФайл: lua/{spec.files[0]}\nАргументы: {own}"
+    source = f"Файл: lua/{spec.files[0]}" if spec.files else "Встроено в winws2"
+    text = f"{spec.name} — {spec.summary}\n{source}\nАргументы: {own}"
     if std:
         text += f"\nСтандартные наборы: {std}"
     return text

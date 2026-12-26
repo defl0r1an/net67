@@ -776,6 +776,12 @@ class PresetsFeature:
             parent=parent,
         )
 
+    def prepare_native_preset(self, *, mode: str = "off", programs=()) -> str:
+        from config.runtime_layout import APPLICATION_PATHS
+        from presets.native_selection import prepare_native_preset
+
+        return prepare_native_preset(self._preset_services(), APPLICATION_PATHS.root, mode=mode, programs=programs)
+
     def create_preset_activate_worker(
         self,
         request_id: int,

@@ -50,7 +50,7 @@ class Winws2LuaCatalogTests(unittest.TestCase):
         for spec in LUA_FUNCTIONS:
             with self.subTest(function=spec.name):
                 self.assertTrue(spec.summary.strip())
-                self.assertTrue(spec.files)
+                self.assertTrue(spec.files or spec.name == "orchestra")
                 for name in function_arg_names(spec):
                     self.assertIn(name, LUA_ARGS)
 
@@ -79,7 +79,14 @@ class Winws2LuaCatalogTests(unittest.TestCase):
 
         functions = desync_functions(LUA_DIR)
         extra = [spec.name for spec in LUA_FUNCTIONS if spec.name not in functions]
-        self.assertEqual(extra, [])
+        self.assertEqual(extra, ["orchestra"])
+        native = next(spec for spec in LUA_FUNCTIONS if spec.name == "orchestra")
+        self.assertEqual(native.files, ())
+
+    def test_hover_handles_a_builtin_without_a_lua_file(self) -> None:
+        from profile.winws2_language.hover import _describe_function
+
+        self.assertIn("Встроено в winws2", _describe_function("orchestra"))
 
 
 if __name__ == "__main__":
