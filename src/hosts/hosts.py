@@ -245,9 +245,12 @@ def _insert_managed_hosts_block(
         return
 
     if insert_at is None:
+        from hosts.hosts_blocks import ROLE_MARKER, classify_hosts_line
+
         insert_at = len(new_lines)
         for index, line in enumerate(new_lines):
-            if _parse_hosts_mapping_line(line) is not None:
+            # Иначе наш блок может вклиниться между заголовком и строками другого владельца.
+            if classify_hosts_line(line)[1] == ROLE_MARKER or _parse_hosts_mapping_line(line) is not None:
                 insert_at = index
                 break
     insert_at = max(0, min(insert_at, len(new_lines)))

@@ -41,7 +41,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from blockcheck.scan_models import StrategyProbeResult, StrategyScanReport
+from blockcheck.scan_models import QUIC_CUT, QUIC_FREE, StrategyProbeResult, StrategyScanReport
 from blockcheck.strategy_search import verdict as rules
 from blockcheck.strategy_search.ordering import Candidate, batch_for_mode, family_siblings, order_candidates
 from blockcheck.strategy_search.probe_profile import (
@@ -110,9 +110,10 @@ STEP_STRATEGIES = "strategies"
 class ScanFatal(Exception):
     """Подбор дальше не имеет смысла; текст — объяснение для пользователя."""
 
-    def __init__(self, message: str, kind: str = STOP_OTHER) -> None:
+    def __init__(self, message: str, kind: str = STOP_OTHER, *, hosts: tuple[str, ...] = ()) -> None:
         super().__init__(message)
         self.kind = kind
+        self.hosts = hosts
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +181,8 @@ class SearchEnvironment(Protocol):
     def probe_window(self, address: str) -> bool | None: ...
     def server_window(self, address: str) -> int | None: ...
     def video_siblings(self, host: str) -> list[str]: ...
+    def site_addresses(self, host: str) -> list[str]: ...
+    def verify_site_address(self, address: str, host: str) -> bool: ...
     def reply_window_among(self, addresses: Sequence[str]) -> list[str]: ...
     def cancel_probes(self) -> None: ...
 
@@ -352,59 +355,9 @@ class StrategySearch:
                 if not self._pass_control(report):
                     return self._finish(report, working, failed, started, cancelled=self.cancelled)
 
-            queue: deque[tuple[Candidate, bool]] = deque((candidate, False) for candidate in batch)
-            seen = {candidate.strategy_id for candidate in batch}
-            # Соседи могут менять порядок, но не расширять выбранный бюджет.
-            ordered = list(batch) if self._request.mode == "smart" else self._ordered_candidates
-            self._strategies_started = self._env.monotonic()
-            index = 0
-            while queue and not self.cancelled:
-                candidate, rechecked = queue.popleft()
-                self._events.strategy_started(candidate.name, index, len(batch), candidate.args)
-                self._events.phase(f"[{index + 1}/{len(batch)}] {candidate.name}")
-                self._stage(
-                    STEP_STRATEGIES,
-                    "running",
-                    f"Проверяем {index + 1} из {len(batch)}: {candidate.name}{self._time_left(index, len(batch))}",
-                )
-                run = self._test_strategy(candidate)
-                if self.cancelled and run.verdict == rules.VERDICT_CANCELLED:
-                    break
-                if run.network_lost:
-                    self._events.log("  Похоже, пропал интернет — жду и перепроверю эту стратегию")
-                    if not self._wait_for_network():
-                        raise ScanFatal("Во время подбора пропал интернет. Подбор остановлен.", STOP_NETWORK_LOST)
-                    if not rechecked:
-                        queue.appendleft((candidate, True))
-                        continue
-                result = self._make_result(candidate, run)
-                self._events.strategy_result(result)
-                self._log_result(index, len(batch), candidate, run)
-                if result.success:
-                    working.append(result)
-                    confirmed_ids.append(candidate.strategy_id)
-                    # Экспресс останавливается на первой подтверждённой: лучшую
-                    # из нескольких он не ищет, и в журнале так и сказано.
-                    if self._request.mode == "smart":
-                        self._events.log(
-                            f"  Экспресс: первая рабочая — {candidate.name}, остальные не проверяем"
-                        )
-                        index += 1
-                        break
-                else:
-                    failed.append(result)
-                    # Провал при пропавшей сети ничего не говорит о стратегии:
-                    # в историю на 14 дней он не идёт.
-                    if (run.verdict == rules.VERDICT_FAILED and not run.network_lost) or run.repeatable_crash:
-                        failed_ids.append(candidate.strategy_id)
-                if run.verdict in (rules.VERDICT_WORKING, rules.VERDICT_UNSTABLE) and not self._target.forced:
-                    batch = self._bring_siblings(candidate, ordered, batch, queue, seen)
-                if len(confirmed_ids) + len(failed_ids) >= HISTORY_FLUSH_EVERY:
-                    self._save_history(key, confirmed_ids, failed_ids)
-                index += 1
-                pause = self._env.strategy_pause_seconds()
-                if pause > 0 and queue:
-                    self._env.sleep(pause)
+            index = self._run_strategies(report, batch, key, working, failed, confirmed_ids, failed_ids)
+            if not self.cancelled and report.quic_state == QUIC_CUT and working:
+                index += self._quic_followup(report, working, failed, index)
             if not self.cancelled:
                 self._stage(STEP_STRATEGIES, "done", f"Проверено стратегий: {index}")
             return self._finish(report, working, failed, started, cancelled=self.cancelled)
@@ -415,6 +368,7 @@ class StrategySearch:
                 return self._finish(report, working, failed, started, cancelled=True)
             report.fatal_error = str(fatal)
             report.stop_kind = fatal.kind
+            report.hosts_suggestion = fatal.hosts
             if self._running_step:
                 self._stage(self._running_step, "failed", "")
             self._events.log(f"СТОП: {fatal}")
@@ -425,6 +379,110 @@ class StrategySearch:
             except Exception:
                 logger.exception("strategy search post-cleanup failed")
             self._save_history(key, confirmed_ids, failed_ids)
+
+    def _run_strategies(self, report, batch, key, working, failed, confirmed_ids, failed_ids, *, offset=0) -> int:
+        queue: deque[tuple[Candidate, bool]] = deque((candidate, False) for candidate in batch)
+        seen = {candidate.strategy_id for candidate in batch}
+        # Соседи могут менять порядок, но не расширять выбранный бюджет.
+        ordered = list(batch) if self._request.mode == "smart" else self._ordered_candidates
+        self._strategies_started = self._env.monotonic()
+        index = 0
+        while queue and not self.cancelled:
+            candidate, rechecked = queue.popleft()
+            self._events.strategy_started(candidate.name, offset + index, offset + len(batch), candidate.args)
+            self._events.phase(f"[{offset + index + 1}/{offset + len(batch)}] {candidate.name}")
+            self._stage(
+                STEP_STRATEGIES,
+                "running",
+                f"Проверяем {offset + index + 1} из {offset + len(batch)}: {candidate.name}{self._time_left(index, len(batch))}",
+            )
+            run = self._test_strategy(candidate)
+            if self.cancelled and run.verdict == rules.VERDICT_CANCELLED:
+                break
+            if run.network_lost:
+                self._events.log("  Похоже, пропал интернет — жду и перепроверю эту стратегию")
+                if not self._wait_for_network():
+                    raise ScanFatal("Во время подбора пропал интернет. Подбор остановлен.", STOP_NETWORK_LOST)
+                if not rechecked:
+                    queue.appendleft((candidate, True))
+                    continue
+            result = self._make_result(candidate, run)
+            self._events.strategy_result(result)
+            self._log_result(index, len(batch), candidate, run)
+            if result.success:
+                working.append(result)
+                confirmed_ids.append(candidate.strategy_id)
+                if (self._protocol == PROTOCOL_TCP_HTTPS and not self._target.forced
+                        and self._request.mode != "smart" and not report.quic_state and not self.cancelled):
+                    self._check_quic(report)
+                # Экспресс останавливается на первой подтверждённой: лучшую
+                # из нескольких он не ищет, и в журнале так и сказано.
+                if self._request.mode == "smart":
+                    self._events.log(
+                        f"  Экспресс: первая рабочая — {candidate.name}, остальные не проверяем"
+                    )
+                    index += 1
+                    break
+            else:
+                failed.append(result)
+                # Провал при пропавшей сети ничего не говорит о стратегии:
+                # в историю на 14 дней он не идёт.
+                if (run.verdict == rules.VERDICT_FAILED and not run.network_lost) or run.repeatable_crash:
+                    failed_ids.append(candidate.strategy_id)
+            if run.verdict in (rules.VERDICT_WORKING, rules.VERDICT_UNSTABLE) and not self._target.forced:
+                batch = self._bring_siblings(candidate, ordered, batch, queue, seen)
+            if len(confirmed_ids) + len(failed_ids) >= HISTORY_FLUSH_EVERY:
+                self._save_history(key, confirmed_ids, failed_ids)
+            index += 1
+            # При блокировке обоих протоколов оставляем часть общего лимита для QUIC.
+            # Без неё обычный режим по-прежнему проверяет всю выбранную пачку.
+            if (self._protocol == PROTOCOL_TCP_HTTPS and report.quic_state == QUIC_CUT and working
+                    and self._request.mode in ("quick", "standard")
+                    and (len(working) >= (3 if self._request.mode == "quick" else 5) or index * 3 >= 2 * len(batch))):
+                break
+            pause = self._env.strategy_pause_seconds()
+            if pause > 0 and queue:
+                self._env.sleep(pause)
+        return index
+
+    def _check_quic(self, report: StrategyScanReport) -> None:
+        address = next((ip for ip in self._target.addresses if ":" not in ip), "")
+        check = getattr(self._env, "quic_blocked_by_name", None)
+        if not address or not callable(check):
+            return
+        self._events.phase("Проверка QUIC")
+        try:
+            blocked = check(self._target.host, address)
+        except (OSError, TimeoutError):
+            return
+        if not self.cancelled:
+            report.quic_state = QUIC_CUT if blocked is True else QUIC_FREE
+
+    def _quic_followup(self, report, working, failed, offset: int) -> int:
+        from blockcheck.strategy_search.ordering import MODE_BATCH_SIZES
+
+        limit = MODE_BATCH_SIZES.get(self._request.mode)
+        if limit is not None and offset >= limit:
+            self._events.log("Достигнут предел проверки. На подбор для QUIC попыток не осталось.")
+            return 0
+        tcp_target, tcp_order = self._target, self._ordered_candidates
+        address = next(ip for ip in tcp_target.addresses if ":" not in ip)
+        self._protocol = PROTOCOL_QUIC
+        self._target = _Target(host=tcp_target.host, addresses=(address,))
+        key = self._history_key()
+        good: list[str] = []
+        bad: list[str] = []
+        try:
+            batch, total = self._select_batch(key)
+            report.total_available += total
+            if limit is not None:
+                batch = batch[:limit - offset]
+            self._events.log(f"TCP работает, а QUIC с именем сайта недоступен. Проверяем ещё {len(batch)} стратегий для QUIC.")
+            return self._run_strategies(report, batch, key, working, failed, good, bad, offset=offset)
+        finally:
+            self._save_history(key, good, bad)
+            self._protocol = PROTOCOL_TCP_HTTPS
+            self._target, self._ordered_candidates = tcp_target, tcp_order
 
     def _time_left(self, index: int, total: int) -> str:
         """« · осталось ≈ N мин» по среднему времени уже проверенных стратегий."""
@@ -1119,6 +1177,30 @@ class StrategySearch:
             extra = [*self._start_window_mode(windows, target_found), *extra]
         return extra
 
+    def _stop_if_address_closed(self, address: str) -> None:
+        host = self._target.host
+        resolve = getattr(self._env, "site_addresses", None)
+        verify = getattr(self._env, "verify_site_address", None)
+        if not callable(resolve) or not callable(verify):
+            return
+        try:
+            others = [ip for ip in resolve(host) if ip not in self._target.addresses]
+        except OSError:
+            return
+        for other in others[:4]:
+            if self.cancelled:
+                return
+            try:
+                if not verify(other, host):
+                    continue
+            except OSError:
+                continue
+            raise ScanFatal(
+                f"На {address} сайт не ответил. На другом адресе этого же сайта ({other}) "
+                f"HTTPS работает без обхода. Можно записать {host} в hosts на сутки.",
+                STOP_ADDRESS_BLOCK, hosts=(other, host, address),
+            )
+
     def _names_extra(self, ordered: list[Candidate], batch: list[Candidate], search, address: str, seconds: float) -> list[Candidate]:
         """Что дал поиск имён: в белом списке — варианты стратегий с найденными именами."""
         from blockcheck.strategy_search import sni_discovery
@@ -1141,6 +1223,8 @@ class StrategySearch:
         if not search.names:
             self._events.log(f"  Белый список имён: ни одно из {search.tried} проверенных не прошло ({seconds:.0f} с)")
             self._stage(STEP_NAMES, "done", "Белый список: разрешённых имён не нашли")
+            if not search.frozen and not search.unstable and not self.cancelled:
+                self._stop_if_address_closed(address)
             return []
         names = ", ".join(search.names)
         self._events.log(

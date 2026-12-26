@@ -10,6 +10,9 @@ from dataclasses import dataclass
 
 
 BLOCK_NET67 = "net67"
+BLOCK_ADDRESS_FALLBACK = "address_fallback"
+FALLBACK_BEGIN = "# >>> net67:address-fallback begin >>>"
+FALLBACK_END = "# <<< net67:address-fallback end <<<"
 BLOCK_TELEGRAM = "telegram"
 BLOCK_MAX = "max"
 BLOCK_STATE_MEDIA = "state_media"
@@ -19,6 +22,7 @@ BLOCK_ANTIGRAVITY = "antigravity"
 
 BLOCK_ORDER = (
     BLOCK_NET67,
+    BLOCK_ADDRESS_FALLBACK,
     BLOCK_TELEGRAM,
     BLOCK_MAX,
     BLOCK_STATE_MEDIA,
@@ -36,6 +40,7 @@ BLOCK_ORDER = (
 # считались бы строками пользователя, и «Применить» дописал бы второй
 # блок рядом со старым.
 _BEGIN_END_MARKERS = {
+    FALLBACK_BEGIN: (FALLBACK_END, BLOCK_ADDRESS_FALLBACK),
     "# AG_UNLOCKER_HOSTS_BEGIN": ("# AG_UNLOCKER_HOSTS_END", BLOCK_ANTIGRAVITY),
     "# >>> net67:hosts managed begin >>>": ("# <<< net67:hosts managed end <<<", BLOCK_NET67),
     "# >>> zapretgui:hosts managed begin >>>": ("# <<< zapretgui:hosts managed end <<<", BLOCK_NET67),

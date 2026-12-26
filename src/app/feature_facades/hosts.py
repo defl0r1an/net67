@@ -38,6 +38,7 @@ class HostsFeature:
     load_geo_services_for_site_list: Callable
     load_geo_services_for_name: Callable
     create_catalog_update_worker: Callable | None = None
+    refresh_temporary_addresses: Callable | None = None
 
 
 def build_hosts_feature() -> HostsFeature:
@@ -199,6 +200,7 @@ def build_hosts_feature() -> HostsFeature:
         create_smart_recheck_worker=_create_smart_recheck_worker,
         # Ходит в сеть и пишет hosts: звать только из фонового потока.
         smart_check_applied=lambda **kwargs: _public().smart_check_applied(**kwargs),
+        refresh_temporary_addresses=lambda **kwargs: _public().refresh_temporary_addresses(**kwargs),
         # Читает файл настроек: звать только из фонового потока.
         smart_addresses_enabled=lambda: _public().smart_addresses_enabled(),
         # Читает каталог hosts с диска: звать только из фонового потока.

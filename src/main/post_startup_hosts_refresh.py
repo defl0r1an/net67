@@ -54,6 +54,14 @@ def install_hosts_applied_selection_refresh(
         except Exception as exc:
             log(f"Умная проверка адресов hosts: настройка не прочитана: {exc}", "DEBUG")
             return
+        # У временных записей собственный срок. Даже с выключенными пробами
+        # просроченный адрес не должен оставаться в системном файле навсегда.
+        temporary = getattr(hosts_feature, "refresh_temporary_addresses", None)
+        if callable(temporary):
+            try:
+                temporary(check=enabled)
+            except Exception as exc:
+                log(f"Проверка запасных адресов hosts не удалась. {exc}", "WARNING")
         if not enabled:
             return
         try:

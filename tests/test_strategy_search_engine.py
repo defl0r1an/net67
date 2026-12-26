@@ -650,6 +650,31 @@ class StageEventTests(unittest.TestCase):
         self.assertIn(("network", "failed"), events.stages)
 
 
+class AddressFallbackTests(unittest.TestCase):
+    def test_suggests_only_a_verified_address_and_only_on_stable_results(self):
+        from unittest.mock import patch
+        from blockcheck.strategy_search.sni_discovery import FILTER_WHITE, NameSearch
+        from blockcheck.strategy_scan_page_plans import build_panel_outcome
+
+        for unstable, verified in ((False, True), (True, True), (False, False)):
+            with self.subTest(unstable=unstable, verified=verified):
+                env = FakeEnv(network=blocked_unless(), candidates=[cand("a")])
+                env.probe_hello = lambda *_: False
+                env.probe_window = lambda *_: False
+                env.server_window = lambda *_: 0
+                env.site_addresses = lambda *_: ["9.9.9.9"]
+                env.verify_site_address = lambda *_: verified
+                result = NameSearch(FILTER_WHITE, tried=5, unstable=unstable)
+                with patch("blockcheck.strategy_search.sni_discovery.discover", return_value=result):
+                    report, _ = run(env, target="site.example")
+                if verified and not unstable:
+                    self.assertEqual(report.total_tested, 0)
+                    self.assertEqual(report.hosts_suggestion[:2], ("9.9.9.9", "site.example"))
+                    self.assertEqual(build_panel_outcome(report, []).hosts_entry, report.hosts_suggestion)
+                else:
+                    self.assertFalse(report.hosts_suggestion)
+
+
 class BatchTests(unittest.TestCase):
     def test_whole_quick_batch_is_tested_even_after_finding_working(self) -> None:
         candidates = [cand(f"s{i}", f"f{i % 5}") for i in range(40)]
@@ -1202,6 +1227,47 @@ class QuicSearchTests(unittest.TestCase):
         self.assertIn("--filter-udp=443", result.apply_lines)
         self.assertIn("--payload=quic_initial", result.apply_lines)
         self.assertIn("--hostlist-domains=youtube.com", result.apply_lines)
+
+    def test_after_tcp_strategy_quic_cut_by_name_gets_its_own(self) -> None:
+        # Владелец 2026-12-20, вариант А: сайт закрыт по TCP, стратегия для TCP нашлась, а QUIC режут
+        # по имени — подбор продолжается для QUIC, и в итоге обе.
+        env = FakeEnv(
+            network=blocked_unless("tls"),
+            quic_cut_by_name=True,
+            quic=lambda running, n: OK if running == "qfake" else TIMEOUT,
+        )
+        env.load_candidates = lambda protocol: [cand("qfake"), cand("qdead")] if protocol == "udp_quic" else [cand("tls")]
+        report, events = run(env, target="www.youtube.com")
+
+        self.assertEqual(report.scan_protocol, "tcp_https")
+        self.assertEqual(report.quic_state, "cut")
+        found = {(r.strategy_id, r.scan_protocol) for r in report.working_strategies}
+        self.assertEqual(found, {("tls", "tcp_https"), ("qfake", "udp_quic")})
+        quic = next(r for r in report.working_strategies if r.scan_protocol == "udp_quic")
+        self.assertIn("--payload=quic_initial", quic.apply_lines)
+        self.assertTrue(any(key.startswith("udp_quic") for key, _ok, _bad in env.history_saves))
+
+    def test_after_tcp_strategy_free_quic_is_left_alone(self) -> None:
+        env = FakeEnv(network=blocked_unless("tls"), candidates=[cand("tls")], quic_cut_by_name=False)
+        report, _events = run(env, target="www.youtube.com")
+
+        self.assertEqual(report.quic_state, "free")
+        self.assertEqual([r.scan_protocol for r in report.working_strategies], ["tcp_https"])
+
+    def test_combined_tcp_and_quic_stay_within_the_mode_budget(self):
+        for mode, budget in (("quick", 30), ("standard", 80), ("smart", 5)):
+            with self.subTest(mode=mode):
+                env = FakeEnv(network=blocked_unless("x0"), quic_cut_by_name=True,
+                              candidates=[cand(f"x{i}") for i in range(100)], quic=lambda *args: TIMEOUT)
+                report, events = run(env, mode=mode)
+                self.assertLessEqual(report.total_tested, budget)
+                protocols = {r.scan_protocol for r in events.results}
+                if mode == "smart":
+                    self.assertEqual(protocols, {"tcp_https"})
+                    self.assertEqual(report.total_tested, 1)
+                else:
+                    self.assertEqual(protocols, {"tcp_https", "udp_quic"})
+                    self.assertEqual(report.total_tested, budget)
 
     def test_quic_that_works_leaves_the_usual_question(self) -> None:
         env = FakeEnv(network=lambda running, n: OK, candidates=[cand("tls")], quic_cut_by_name=False)

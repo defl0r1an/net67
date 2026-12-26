@@ -783,9 +783,11 @@ class BlockcheckPage(BasePage):
         self._results_card.setVisible(False)
         self._report_btn.setEnabled(False)
         self._set_support_footer_available(False)
+        scope = self._current_scope()
+        self._log_run(f"начата проверка ({scope})")
         start_blockcheck_page_run(
             blockcheck_feature=self._blockcheck,
-            scope=self._current_scope(),
+            scope=scope,
             user_domains=self._get_extra_domains(),
             parent=self,
             run_runtime=self._run_runtime,
@@ -811,7 +813,23 @@ class BlockcheckPage(BasePage):
             return
         self._report_lines.append(str(message or ""))
 
+    def _log_run(self, text: str) -> None:
+        running = getattr(self, "_bypass_is_running", None)
+        state = "состояние обхода неизвестно"
+        if callable(running):
+            try:
+                state = "обход включён" if running() else "обход выключен"
+            except Exception:
+                pass
+        paired = getattr(self, "_paired", None)
+        phase = f", парная проверка ({paired.phase})" if paired is not None and paired.active else ""
+        log(f"BlockCheck, {text}, {state}{phase}", "INFO")
+
     def _on_finished(self, report):
+        status = "остановлена" if report is None else "завершена"
+        if isinstance(report, dict) and report.get("failed"):
+            status = "завершилась с ошибкой"
+        self._log_run(f"проверка {status}")
         self._on_finished_core(report)
         self._paired_after(report)
 

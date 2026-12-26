@@ -19,6 +19,7 @@ class StrategyApplyWorker(QThread):
         scan_target: str,
         scan_protocol: str,
         apply_lines=(),
+        quic=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -28,6 +29,7 @@ class StrategyApplyWorker(QThread):
         self._strategy_name = str(strategy_name or "")
         self._scan_target = str(scan_target or "")
         self._scan_protocol = str(scan_protocol or "")
+        self._quic = quic
         self._apply_lines = tuple(str(line) for line in (apply_lines or ()))
 
     def run(self) -> None:
@@ -38,6 +40,7 @@ class StrategyApplyWorker(QThread):
                 scan_target=self._scan_target,
                 scan_protocol=self._scan_protocol,
                 apply_lines=self._apply_lines,
+                **({"quic": self._quic} if self._quic else {}),
             )
         except Exception as exc:
             log(f"StrategyApplyWorker: не удалось применить стратегию: {exc}", "WARNING")

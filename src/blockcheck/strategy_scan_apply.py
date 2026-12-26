@@ -365,6 +365,7 @@ def apply_profile_to_selected_preset(
     ready_strategy_lines: list[str],
     match_target: str = "",
     scan_protocol: str = "",
+    quic=None,
 ) -> tuple[str, str, tuple[str, ...]]:
     """Пишет найденную стратегию в выбранный пресет.
 
@@ -387,7 +388,28 @@ def apply_profile_to_selected_preset(
             match_target=match_target,
             scan_protocol=scan_protocol,
         )
-        planned, report = with_declared_blobs(planned, strategy_lines, load_catalog)
+        all_lines = list(strategy_lines)
+        if quic is not None:
+            from types import SimpleNamespace
+
+            # Оба протокола должны попасть в один и тот же пресет, даже если его
+            # успели сменить в окне. При ошибке второй стратегии не пишем и первую.
+            quic_lines, quic_args = quic
+            if scan_protocol != PROTOCOL_TCP_HTTPS or not quic_lines:
+                raise ValueError("Для совместного применения нужны профили HTTPS и QUIC")
+            planned, quic_operation, expect_quic = plan_selected_preset_strategy_apply(
+                planned, strategy_lines=list(quic_lines), ready_strategy_lines=quic_args.splitlines(),
+                match_target=match_target, scan_protocol=PROTOCOL_QUIC,
+            )
+            all_lines.extend(quic_lines)
+            expect_tcp = expect
+
+            def expect(stored):
+                # Новый профиль QUIC вставляется в начало и сдвигает индексы TCP на один.
+                shift = int(quic_operation == "created")
+                return expect_quic(stored) or expect_tcp(SimpleNamespace(profiles=stored.profiles[shift:]))
+
+        planned, report = with_declared_blobs(planned, all_lines, load_catalog)
         return planned, (operation, report), expect
 
     selected_file_name, (operation, report) = profile_feature.edit_selected_preset(ZAPRET2_MODE, _edit)
@@ -415,6 +437,7 @@ def apply_strategy(
     scan_target: str,
     scan_protocol: str,
     apply_lines,
+    quic=None,
 ) -> StrategyApplyResult:
     """Записать в выбранный пресет найденную стратегию.
 
@@ -449,11 +472,12 @@ def apply_strategy(
         ready_strategy_lines=str(strategy_args or "").splitlines(),
         match_target=target,
         scan_protocol=scan_protocol,
+        quic=quic,
     )
 
     return StrategyApplyResult(
         strategy_name=strategy_name,
-        applied_profile=applied_profile,
+        applied_profile=applied_profile + (" (TCP и QUIC)" if quic else ""),
         selected_file_name=selected_file_name,
         operation=operation,
         blob_warnings=blob_warnings,

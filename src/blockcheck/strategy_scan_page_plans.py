@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from blockcheck.strategy_search.probe_profile import PROTOCOL_STUN_VOICE, PROTOCOL_TCP_HTTPS, PROTOCOL_UDP_GAMES
+from blockcheck.strategy_search.probe_profile import PROTOCOL_QUIC, PROTOCOL_STUN_VOICE, PROTOCOL_TCP_HTTPS, PROTOCOL_UDP_GAMES
 from pathlib import Path
 
 from blockcheck.strategy_scan_state import (
@@ -389,9 +389,11 @@ def build_result_presentation(result, *, row_number: int) -> StrategyScanResultP
     forced = bool((getattr(result, "raw_data", None) or {}).get("forced"))
     can_apply = bool(result.success) and bool(getattr(result, "apply_lines", ())) and not forced
 
+    quic = str(getattr(result, "scan_protocol", "") or "") == PROTOCOL_QUIC
     return StrategyScanResultPresentation(
         number_text=str(int(row_number)),
-        strategy_name=result.strategy_name,
+        # подбор для сайта продолжается и для его QUIC: такие строки помечены, чтобы не спутать с TCP
+        strategy_name=result.strategy_name + (" · QUIC" if quic else ""),
         strategy_tooltip="".join(tip_parts),
         status_text=status_text,
         status_tone=status_tone,
@@ -405,6 +407,7 @@ def build_result_presentation(result, *, row_number: int) -> StrategyScanResultP
             "success": bool(result.success),
             "verdict": verdict,
             "time_ms": time_ms,
+            "protocol": str(getattr(result, "scan_protocol", "") or ""),
         },
     )
 
@@ -534,15 +537,93 @@ _STOP_TITLES = {
 }
 
 
+def _time_key(row: dict) -> float:
+    """Медиана ответа в мс; неизмеренная (0 или пусто) — после всех измеренных."""
+    try:
+        value = float(row.get("time_ms") or 0)
+    except (TypeError, ValueError):
+        value = 0.0
+    return value if value > 0 else 1e12
+
+
+def best_working_index(result_rows: list[dict], protocol: str | None = None) -> int:
+    """Какую из надёжных стратегий применять: самую быструю по медиане попыток. -1 — надёжных нет.
+
+    ``protocol`` — только среди стратегий этого протокола (у подбора для сайта рядом со стратегиями TCP
+    бывают стратегии QUIC: у каждого протокола своя лучшая).
+    """
+    working = [
+        (_time_key(row), index)
+        for index, row in enumerate(result_rows)
+        if row.get("success") and (protocol is None or _row_protocol(row) == protocol)
+    ]
+    return min(working)[1] if working else -1
+
+
+def _row_protocol(row: dict) -> str:
+    return str(row.get("protocol") or PROTOCOL_TCP_HTTPS)
+
+
+def best_per_protocol(result_rows: list[dict]) -> list[int]:
+    """Лучшая надёжная стратегия каждого протокола, QUIC первым: «Применить лучшую» пишет их все.
+
+    QUIC — первым, а стратегия сайта по TCP — последней: проверка «открывается ли сайт» после записи
+    и итоговое сообщение относятся к последней записанной.
+    """
+    protocols = list(dict.fromkeys(_row_protocol(row) for row in result_rows if row.get("success")))
+    protocols.sort(key=lambda protocol: protocol != PROTOCOL_QUIC)
+    return [index for index in (best_working_index(result_rows, protocol) for protocol in protocols) if index >= 0]
+
+
+def speed_comparison(result_rows: list[dict], best_index: int, *, limit: int = 3) -> str:
+    """«Остальные: «X» 240 мс, «Y» 410 мс» — насколько лучшая быстрее других надёжных (пусто, если сравнивать не с чем)."""
+    protocol = _row_protocol(result_rows[best_index]) if 0 <= best_index < len(result_rows) else None
+    others = sorted(
+        (
+            row
+            for index, row in enumerate(result_rows)
+            if row.get("success") and index != best_index and _time_key(row) < 1e12
+            and (protocol is None or _row_protocol(row) == protocol)
+        ),
+        key=_time_key,
+    )
+    if not others:
+        return ""
+    shown = ", ".join(f"«{row.get('name', '')}» {_time_key(row):.0f} мс" for row in others[:limit])
+    more = len(others) - limit
+    return "Остальные: " + shown + (f" и ещё {more}" if more > 0 else "")
+
+
+def quic_followup_text(report, result_rows: list[dict]) -> str:
+    """Что подбор узнал о QUIC сайта после стратегии для TCP (пусто — QUIC не проверялся или его не режут)."""
+    from blockcheck.scan_models import QUIC_CUT
+
+    if str(getattr(report, "quic_state", "") or "") != QUIC_CUT:
+        return ""
+    index = best_working_index(result_rows, PROTOCOL_QUIC)
+    if index < 0:
+        return (
+            ". Для QUIC (UDP 443) рабочая стратегия не найдена. Сайт можно открыть по TCP."
+        )
+    row = result_rows[index]
+    time_ms = float(row.get("time_ms") or 0)
+    return (
+        f". Для QUIC (UDP 443) — «{row.get('name', '')}»"
+        + (f", ответ за {time_ms:.0f} мс" if time_ms > 0 else "")
+        + " — «Применить лучшую» запишет обе"
+    )
+
+
 def build_panel_outcome(report, result_rows: list[dict]) -> StrategyScanPanelOutcome:
     """Что показать в панели итога: заголовок с улыбкой, точное объяснение, лучшая стратегия."""
     target = str(getattr(report, "target", "") or "")
     tested = int(getattr(report, "total_tested", 0) or 0)
     available = int(getattr(report, "total_available", 0) or 0)
+    main_protocol = str(getattr(report, "scan_protocol", "") or PROTOCOL_TCP_HTTPS)
     working = [
         (index, row)
         for index, row in enumerate(result_rows)
-        if row.get("success")
+        if row.get("success") and _row_protocol(row) == main_protocol
     ]
     fatal_error = str(getattr(report, "fatal_error", "") or "")
     stop_kind = str(getattr(report, "stop_kind", "") or "")
@@ -560,15 +641,17 @@ def build_panel_outcome(report, result_rows: list[dict]) -> StrategyScanPanelOut
             ),
         )
     if working:
-        best_index, best = min(working, key=lambda item: float(item[1].get("time_ms") or 1e9))
+        best_index = best_working_index(result_rows, main_protocol)
+        best = result_rows[best_index]
         count = len(working)
         noun = _plural(count, "надёжная стратегия", "надёжные стратегии", "надёжных стратегий")
         best_time = float(best.get("time_ms") or 0)
         best_text = f"Лучшая — «{best.get('name', '')}»" + (f", ответ за {best_time:.0f} мс" if best_time > 0 else "")
-        detail = (
-            "Получено по три успешных ответа; без обхода сайт закрыт. "
-            "«Применить лучшую» сохранит стратегию и проверит сайт через ваш пресет."
-        )
+        comparison = speed_comparison(result_rows, best_index)
+        if comparison:
+            best_text += f". {comparison}"
+        best_text += quic_followup_text(report, result_rows)
+        detail = "«Применить лучшую» сохранит результат в пресете и проверит подключение."
         verb = "Нашлась" if count % 10 == 1 and count % 100 != 11 else "Нашлось"
         return StrategyScanPanelOutcome(
             kind="found",
@@ -583,6 +666,7 @@ def build_panel_outcome(report, result_rows: list[dict]) -> StrategyScanPanelOut
             kind=stop_kind or "error",
             title=_STOP_TITLES.get(stop_kind, "Подбор остановлен"),
             detail=fatal_error,
+            hosts_entry=tuple(getattr(report, "hosts_suggestion", ()) or ()),
         )
     if getattr(report, "baseline_accessible", False):
         return StrategyScanPanelOutcome(

@@ -682,3 +682,8 @@ _ALIVE_CACHE_S = 600.0
 _PROBE_CACHE = {}
 _CHECK_LOCK = threading.RLock()
 _OVERLAY_BEFORE_REFRESH = None
+
+
+def refresh_temporary_addresses(*, check: bool) -> bool:
+    from hosts.address_fallback_block import refresh
+    return refresh(check=check)

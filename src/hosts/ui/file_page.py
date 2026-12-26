@@ -25,6 +25,7 @@ from app.ui_texts import tr as tr_catalog
 from hosts.hosts_blocks import (
     BLOCK_ANTIGRAVITY,
     BLOCK_ADOBE,
+    BLOCK_ADDRESS_FALLBACK,
     BLOCK_MAX,
     BLOCK_ORDER,
     BLOCK_STATE_MEDIA,
@@ -51,6 +52,7 @@ _OWNER_TITLES = {
     BLOCK_TELEGRAM: ("page.hosts_file.owner.telegram", "Telegram Proxy"),
     BLOCK_MAX: ("page.hosts_file.owner.max", "Блокировка MAX"),
     BLOCK_STATE_MEDIA: ("page.hosts_file.owner.state_media", "Блокировка госСМИ"),
+    BLOCK_ADDRESS_FALLBACK: ("page.hosts_file.owner.address_fallback", "Запасные адреса"),
     BLOCK_ADOBE: ("page.hosts_file.owner.adobe", "Adobe"),
     BLOCK_USER: ("page.hosts_file.owner.user", "Ваши строки"),
 }

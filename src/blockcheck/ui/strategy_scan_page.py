@@ -4,6 +4,7 @@ Can be used as a standalone page or embedded as a tab inside BlockCheck.
 Tests strategies one by one through winws2 + HTTPS probe.
 """
 
+from blockcheck.strategy_scan_page_plans import best_per_protocol
 from blockcheck.strategy_search.probe_profile import PROTOCOL_TCP_HTTPS, PROTOCOL_UDP_GAMES, PROTOCOL_HTTP80, PROTOCOL_QUIC
 import logging
 from collections import deque
@@ -126,6 +127,7 @@ class StrategyScanPage(BasePage):
         # Подробный лог подбора; показывается в отдельном окне по кнопке.
         self._log_lines: deque[str] = deque(maxlen=BLOCKCHECK_LOG_VIEW_MAX_LINES)
         self._result_objects: list = []
+        self._hosts_runtime = OneShotWorkerRuntime()
         self._scan_panel = None
         self._protocol_label = None
         self._mode_label = None
@@ -240,7 +242,9 @@ class StrategyScanPage(BasePage):
         self.add_widget(self._control_card)
 
         # ── Ход и итог, результаты ──
-        results_widgets = build_strategy_scan_results_section(on_apply_best=self._on_apply_best)
+        results_widgets = build_strategy_scan_results_section(
+            on_apply_best=self._on_apply_best, on_write_hosts=self._on_write_hosts
+        )
         self._scan_panel = results_widgets.panel
         self._progress_bar = results_widgets.progress_bar
         self._status_label = results_widgets.status_label
@@ -908,17 +912,49 @@ class StrategyScanPage(BasePage):
         self._scan_panel.set_phrases(strategy_phrases(args, self._ui_language))
 
     def _on_apply_best(self) -> None:
-        """«Применить лучшую» — самая быстрая из надёжных стратегий."""
-        working = [
-            (float(row.get("time_ms") or 1e9), index)
-            for index, row in enumerate(self._result_rows)
-            if row.get("success")
-        ]
-        if not working:
+        """«Применить лучшую» — те, что названы в итоге подбора: для сайта и, если подбор нашёл, для его QUIC."""
+        selected = [self._result_objects[index] for index in best_per_protocol(self._result_rows)
+                    if 0 <= index < len(self._result_objects)]
+        if len(selected) == 1:
+            self._on_apply_strategy(selected[0])
+        elif len(selected) == 2:
+            quic, tcp = selected
+            if (quic.scan_protocol == PROTOCOL_QUIC and tcp.scan_protocol == PROTOCOL_TCP_HTTPS
+                    and quic.target == tcp.target):
+                self._request_strategy_apply(tcp, quic=quic)
+
+    def _on_write_hosts(self) -> None:
+        from hosts.call_worker import HostsCallWorker
+
+        panel = self._scan_panel
+        entry = panel.hosts_entry
+        if len(entry) != 3 or self._cleanup_in_progress:
             return
-        _time, index = min(working)
-        if 0 <= index < len(self._result_objects):
-            self._on_apply_strategy(self._result_objects[index])
+        ip, host, bad = entry
+        panel.write_hosts_btn.setEnabled(False)
+
+        def write() -> bool:
+            from blockcheck.hosts_suggestion import write_working_address
+            return write_working_address(host, ip, bad)
+
+        def finished(request_id: int, ok: bool, error: str = "") -> None:
+            if not self._hosts_runtime.is_current(request_id, cleanup_in_progress=self._cleanup_in_progress):
+                return
+            if panel.hosts_entry != entry:
+                return
+            if ok:
+                panel.write_hosts_btn.setVisible(False)
+                panel.best_label.setText(f"{ip} {host} записан в hosts на сутки. Откройте сайт заново.")
+            else:
+                panel.write_hosts_btn.setEnabled(True)
+                InfoBarHelper.warning(self.window(), "Адрес не записан",
+                                      error or "Проверьте доступ к файлу hosts и существующие записи для этого сайта.")
+
+        self._hosts_runtime.start_qthread_worker(
+            worker_factory=lambda request_id: HostsCallWorker(request_id, write, name="temporary_address"),
+            on_loaded=finished,
+            on_failed=lambda request_id, error: finished(request_id, False, error),
+        )
 
     def _on_continue_question(self, reason: str) -> None:
         """Цель открывается без обхода: спросить, проверять ли всё равно."""
@@ -1254,7 +1290,7 @@ class StrategyScanPage(BasePage):
         self._request_strategy_apply(result)
 
     def create_strategy_apply_worker(
-        self, request_id: int, *, strategy_args: str, strategy_name: str, scan_target: str, scan_protocol: str, apply_lines=()
+        self, request_id: int, *, strategy_args: str, strategy_name: str, scan_target: str, scan_protocol: str, apply_lines=(), quic=None
     ):
         return self._blockcheck.create_strategy_apply_worker(
             request_id,
@@ -1263,10 +1299,11 @@ class StrategyScanPage(BasePage):
             scan_target=scan_target,
             scan_protocol=scan_protocol,
             apply_lines=tuple(apply_lines or ()),
+            quic=quic,
             parent=self,
         )
 
-    def _request_strategy_apply(self, result) -> None:
+    def _request_strategy_apply(self, result, *, quic=None) -> None:
         self._cancel_apply_check()
         # Цель и протокол — из самого результата: пока применение ждёт очереди,
         # на странице мог начаться подбор для другого сайта.
@@ -1277,6 +1314,8 @@ class StrategyScanPage(BasePage):
             "scan_protocol": str(getattr(result, "scan_protocol", "") or ""),
             "apply_lines": tuple(getattr(result, "apply_lines", ()) or ()),
         }
+        if quic is not None:
+            payload["quic"] = (tuple(quic.apply_lines), quic.strategy_args)
         probe_host = str((getattr(result, "raw_data", None) or {}).get("probe_host") or "")
         if probe_host:
             payload["probe_host"] = probe_host
@@ -1310,6 +1349,7 @@ class StrategyScanPage(BasePage):
                 scan_target=str(payload.get("scan_target") or ""),
                 scan_protocol=str(payload.get("scan_protocol") or ""),
                 apply_lines=tuple(payload.get("apply_lines") or ()),
+                **({"quic": payload["quic"]} if payload.get("quic") else {}),
             )
 
         def bind_worker(worker) -> None:
@@ -1702,6 +1742,8 @@ class StrategyScanPage(BasePage):
 
     def cleanup(self) -> None:
         self._cleanup_in_progress = True
+        self._hosts_runtime.stop(blocking=False, warning_prefix="strategy scan hosts worker")
+        self._hosts_runtime.cancel()
         self._cancel_apply_check()
         self._geo_sites_runtime.stop(
             blocking=False,

@@ -13,6 +13,7 @@ from PyQt6.QtGui import QColor, QFont, QTextCharFormat
 from hosts.hosts_blocks import (
     BLOCK_ANTIGRAVITY,
     BLOCK_ADOBE,
+    BLOCK_ADDRESS_FALLBACK,
     BLOCK_MAX,
     BLOCK_STATE_MEDIA,
     BLOCK_TELEGRAM,
@@ -34,6 +35,7 @@ _OWNER_COLORS: dict[str, tuple[str, str]] = {
     BLOCK_TELEGRAM: ("#8fa8ff", "#3451b2"),
     BLOCK_MAX: ("#ffab70", "#b54708"),
     BLOCK_STATE_MEDIA: ("#ff7a7a", "#c42b1c"),
+    BLOCK_ADDRESS_FALLBACK: ("#7fd8c8", "#0f766e"),
     BLOCK_ADOBE: ("#d08cff", "#8a3ab9"),
 }
 
@@ -59,7 +61,7 @@ class HostsSyntaxHighlighter(BaseSyntaxHighlighter):
         super()._rebuild_formats()
         theme = self.theme
         self._owner_formats: dict[tuple[str | None, str], QTextCharFormat] = {}
-        for kind in (BLOCK_NET67, BLOCK_TELEGRAM, BLOCK_MAX, BLOCK_STATE_MEDIA, BLOCK_ADOBE, BLOCK_USER, BLOCK_ANTIGRAVITY, None):
+        for kind in (BLOCK_NET67, BLOCK_ADDRESS_FALLBACK, BLOCK_TELEGRAM, BLOCK_MAX, BLOCK_STATE_MEDIA, BLOCK_ADOBE, BLOCK_USER, BLOCK_ANTIGRAVITY, None):
             color = owner_color(kind, theme)
             entry = QTextCharFormat()
             entry.setForeground(color)

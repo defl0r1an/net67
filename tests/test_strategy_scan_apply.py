@@ -81,6 +81,24 @@ def _apply(feature, root: str, *, fakes_catalog_loader=_fakes_catalog, **kwargs)
 
 
 class StrategyScanApplyTests(unittest.TestCase):
+    def test_best_pair_is_written_together_or_not_at_all(self):
+        from blockcheck.strategy_search.probe_profile import build_probe_profile
+
+        feature = _PresetFeature("--wf-tcp-out=443\n")
+        args = "--lua-desync=send:repeats=3"
+        lines = tuple(build_probe_profile("udp_quic", strategy_args=args, match_domain="example.org").apply_lines())
+        with TemporaryDirectory() as temp_dir:
+            with self.assertRaises(ValueError):
+                _apply(feature, temp_dir, scan_target="example.org", quic=((), args))
+            self.assertEqual(feature.save_count, 0)
+            for i in range(2):
+                _apply(feature, temp_dir, scan_target="example.org", strategy_args=f"--lua-desync=send:repeats={i+1}",
+                       quic=(lines, args))
+                self.assertEqual(feature.save_count, i + 1)
+                self.assertIn(f"--lua-desync=send:repeats={i+1}", feature.saved_text)
+                self.assertEqual(feature.saved_text.count(args), 1)
+                self.assertIn("--payload=quic_initial", feature.saved_text)
+
     def test_same_site_http_https_quic_profiles_coexist_and_reapply(self):
         from profile.parser import parse_preset_text
         from settings.mode import ENGINE_WINWS2

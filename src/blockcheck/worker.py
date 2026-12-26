@@ -12,6 +12,8 @@ from collections.abc import Callable
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from core.runtime.signal_gate import SignalGate
+
 logger = logging.getLogger(__name__)
 
 
@@ -76,6 +78,7 @@ class BlockcheckWorker(QObject):
         from utils.probe_gate import begin_user_run, end_user_run
 
         probe_run = begin_user_run("blockcheck")
+        gate = SignalGate(on_late=lambda: logger.info("BlockCheck отбросил поздний ответ завершённой проверки"))
         try:
             from diagnostics.engine import run_blockcheck
 
@@ -88,13 +91,14 @@ class BlockcheckWorker(QObject):
             report = run_blockcheck(
                 self._scope,
                 user_domains=self._user_domains,
-                emit=self._emit,
+                emit=gate.wrap(self._emit),
                 should_stop=self.is_cancelled,
                 geo_service_for=self._geo_service_lookup(),
                 check_dns_servers=self._check_dns_servers,
-                progress=self.progress.emit,
-                partial=self._on_partial,
+                progress=gate.wrap(self.progress.emit),
+                partial=gate.wrap(self._on_partial),
             )
+            gate.close()
             if isinstance(report, dict) and report.get("stopped"):
                 self._save_unfinished(stopped=True)
                 report = None
@@ -107,6 +111,7 @@ class BlockcheckWorker(QObject):
             self._save_unfinished(failed=True, error=str(e))
             report = {"failed": True, "error": str(e)}
         finally:
+            gate.close()
             try:
                 self._close_run_log_action(self._run_log_file)
             except Exception:

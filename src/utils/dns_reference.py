@@ -50,3 +50,31 @@ def reference_ask(cancel: SocketCancel, *, timeout_s: float = 4.0) -> Callable[[
         return last
 
     return ask
+
+
+def reference_addresses(host: str, *, timeout_s: float = 3.0, ipv6: bool = False, cancel: SocketCancel | None = None) -> list[str]:
+    """Адреса имени по ответам всех эталонов вместе: у CDN ответ зависит от сервера и места, и адресов
+    набирается несколько (другой адрес сайта, когда его адрес закрыт). ipv6 — и записи AAAA (закрытый адрес IPv6:
+    Google 2001:4860:… в журнале пользователя 2026-12-20, искать ему замену среди IPv4 бессмысленно)."""
+    from utils.dns_wire import TYPE_A, TYPE_AAAA
+
+    found: list[str] = []
+    for resolver in REFERENCE_RESOLVERS:
+        values = []
+        for rtype in (TYPE_A, TYPE_AAAA) if ipv6 else (TYPE_A,):
+            if cancel is not None and cancel.cancelled:
+                return []
+            try:
+                answer = query_doh(resolver.address, host, rtype, timeout_s=timeout_s, cancel=cancel)
+                values += answer.values(rtype) if answer is not None else []
+            except Exception:
+                pass
+        for value in values:
+            from ipaddress import ip_address
+            try:
+                address = ip_address(str(value))
+            except ValueError:
+                continue
+            if address.is_global and not address.is_multicast and "%" not in str(value) and str(address) not in found:
+                found.append(str(address))
+    return found
