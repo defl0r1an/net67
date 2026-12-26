@@ -148,3 +148,26 @@ def test_journal_preserves_filter_and_displays_newest_first(parent, tmp_path, mo
     assert dialog.search.text() == "voice.test" and dialog.model.rowCount() == 1
     assert not dialog.table.isHidden()
     dialog.reject()
+
+
+def test_only_a_manual_pin_offers_unpin(parent, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    chosen, learning = _sample().choices
+    pinned = replace(chosen, host="pinned.test", manual=True)
+    status = selection.NativeStatus(3, 2, (), (chosen, pinned, learning))
+    monkeypatch.setattr(selection, "read_status", lambda root: status)
+    dialog = NativeSelectionDialog(parent, root=tmp_path, is_running=lambda: False)
+    dialog.show()
+    _wait(lambda: not dialog._busy)
+    assert "Готовых решений — 2" in dialog.summary.text()
+    for row, (state, action) in enumerate((
+        ("Подобрана", "Закрепить"),
+        ("Вручную", "Открепить"),
+        ("Подбор", "Закрепить"),
+    )):
+        dialog.table.selectRow(row)
+        assert dialog.model.index(row, 3).data() == state
+        assert dialog.pin.text() == action
+        assert dialog.pin.accessibleName().startswith(action)
+    dialog.reject()

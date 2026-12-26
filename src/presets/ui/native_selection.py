@@ -55,7 +55,7 @@ class _Sites(QAbstractTableModel):
         if role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.AccessibleTextRole):
             return None
         item = self.rows[index.row()]
-        state = "Вручную" if item.manual else ("Закреплена" if item.locked else "Подбор")
+        state = "Вручную" if item.manual else ("Подобрана" if item.locked else "Подбор")
         if role == Qt.ItemDataRole.ToolTipRole and index.column() == 3:
             return f"Успешных соединений — {item.successes}. Неудачных — {item.failures}."
         host = item.host.removesuffix("#6") + (" (IPv6)" if item.host.endswith("#6") else "")
@@ -262,7 +262,7 @@ class NativeSelectionDialog(MessageBoxBase):
         elif not rows:
             text = "Для этого запроса сохранённых решений пока нет."
         else:
-            text = f"Показано {len(rows)} из {self._status.sites}  ·  Закреплено {self._status.locked}"
+            text = f"Показано {len(rows)} из {self._status.sites}  ·  Готовых решений — {self._status.locked}"
         history = self.history.isChecked()
         self.summary.setText("Последние события, новые вверху" if history else text)
         set_state_text(self.summary, self.summary.text())
