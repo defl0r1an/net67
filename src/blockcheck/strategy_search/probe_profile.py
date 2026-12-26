@@ -43,7 +43,8 @@ WINDOW_RANGES = ("--out-range=a", "--payload=all")
 # Имя профиля малого окна: по нему «Применить» находит и заменяет прежний такой профиль сайта,
 # даже если набор адресов с тех пор сменился (отбор трафика в подпись входит, имя — нет).
 WINDOW_PROFILE_NAME_PREFIX = SEARCH_WINDOW_PROFILE_PREFIX
-VOICE_PORT_FILTER = "443-65535"
+# Применение голосовой стратегии не должно возвращать служебные порты в фильтр пресета.
+VOICE_PORT_FILTER = "443-545,548-1899,1901-5352,5354,5356-65535"
 
 
 def games_port_filter(extra_ports: Sequence[int] = ()) -> str:

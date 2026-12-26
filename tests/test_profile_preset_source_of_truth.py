@@ -615,7 +615,7 @@ class BlockcheckApplyTests(unittest.TestCase):
 
         self.assertEqual(result.operation, "created")
         udp_lines = [line for line in store.text.splitlines() if line.startswith("--wf-udp-out=")]
-        self.assertEqual(udp_lines, ["--wf-udp-out=443,19294-19344,50000-50100,443-65535"])
+        self.assertEqual(udp_lines, ["--wf-udp-out=443,19294-19344,50000-50100,443-545,548-1899,1901-5352,5354,5356-65535"])
 
     def test_apply_to_multi_branch_profile_writes_one_union_payload(self) -> None:
         # Как выбор готовой стратегии на странице: у profile-а одна стратегия,

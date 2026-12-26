@@ -281,7 +281,7 @@ class ProbeProfileTests(unittest.TestCase):
 
     def test_voice_and_games_profiles(self) -> None:
         voice = build_probe_profile("stun_voice", strategy_args="--lua-desync=fake")
-        self.assertEqual(voice.preamble_lines, ("--wf-udp-out=443-65535",))
+        self.assertEqual(voice.preamble_lines, ("--wf-udp-out=443-545,548-1899,1901-5352,5354,5356-65535",))
         self.assertIn("--payload=stun,discord_ip_discovery", voice.filter_lines)
 
         games = build_probe_profile(
