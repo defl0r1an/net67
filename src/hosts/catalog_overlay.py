@@ -12,7 +12,8 @@
 
     {"catalog": "<content_sha256 каталога>",
      "checked_at": "<когда проверяли>",
-     "suspects": ["<адрес, не ответивший в прошлой проверке>", ...],
+     "suspects": ["<прямой адрес, не ответивший в прошлой проверке>", ...],
+     "relay_suspects": [["<service_id>", "<profile_id>", "<адрес посредника>"], ...],
      "services": {"<service_id>": {"<profile_id>": [["имя", "адрес"], ...]}}}
 
 Порядок строк важен: браузер Chrome из нескольких строк одного имени берёт
@@ -74,6 +75,14 @@ def clean_overlay(raw: object) -> dict:
         for item in (data.get("suspects") if isinstance(data.get("suspects"), list) else ())
         if _valid_ip(str(item).strip())
     ]
+    # Старые подозрения по IP без имени сервиса нельзя переносить на все сайты посредника.
+    relay_suspects = set()
+    for row in data.get("relay_suspects") if isinstance(data.get("relay_suspects"), list) else ():
+        if not isinstance(row, (list, tuple)) or len(row) != 3 or not all(isinstance(s, str) for s in row):
+            continue
+        service, profile, address = (s.strip() for s in row)
+        if service and profile and _valid_ip(address):
+            relay_suspects.add((service, profile, address.lower()))
     # Копилка: адреса, которые программа сама нашла и проверила, — запас сверх каталога.
     pool: dict[str, dict[str, list[str]]] = {}
     for service_id, hosts in (data.get("pool") if isinstance(data.get("pool"), dict) else {}).items():
@@ -94,6 +103,7 @@ def clean_overlay(raw: object) -> dict:
         "catalog": str(data.get("catalog") or ""),
         "checked_at": str(data.get("checked_at") or ""),
         "suspects": sorted(set(suspects)),
+        "relay_suspects": [list(row) for row in sorted(relay_suspects)],
         "services": services,
         "pool": pool,
     }

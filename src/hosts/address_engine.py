@@ -64,6 +64,7 @@ hosts и сверка при запуске. Сеть сюда приходит 
 from __future__ import annotations
 
 import threading
+from collections import Counter
 from collections.abc import Callable, Collection
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -187,6 +188,7 @@ class _Plan:
     profile_id: str
     hosts: dict[str, list[str]]
     passport: Passport | None
+    main: tuple[str, ...] = ()
 
     def key(self, host: str, address: str) -> tuple[str, str, str, str]:
         # Посредник и сервер с нейтральным именем отвечают за все имена сервиса разом:
@@ -209,6 +211,31 @@ class _Plan:
         if self.passport is None or _is_v6(address):
             return ""
         return self.passport.front
+
+    def _priority(self, host: str) -> tuple:
+        # У Deezer первым в каталоге идёт aaa.deezer.com с чужим сертификатом.
+        # Порядок записи в hosts менять нельзя, для пробы важнее основной сайт.
+        if host in self.main:
+            return (0, self.main.index(host))
+        return (1, host.removeprefix("www.").count("."), not host.startswith("www."), len(host))
+
+    def add_probe(self, units: dict, host: str, address: str) -> tuple[str, str, str, str]:
+        key = self.key(host, address)
+        current = units.get(key)
+        if current is None or (
+            self.profile_id != HOSTS_PROFILE_ID and self._priority(host) < self._priority(current[1])
+        ):
+            units[key] = (address, host, self.front_for(address))
+        return key
+
+    def alternatives(self, host: str, address: str) -> list[str]:
+        # У некоторых сайтов в каталоге несколько равноправных имён. Исчезнувшая
+        # короткая ссылка вроде w-x.co не доказывает, что не работает весь сервис.
+        if self.profile_id == HOSTS_PROFILE_ID:
+            return []
+        names = self.main or self.hosts
+        same = (name for name in names if name != host and address in self.hosts.get(name, ()))
+        return sorted(same, key=self._priority)
 
 
 def check_selection(
@@ -246,23 +273,25 @@ def check_selection(
     """
     before = clean_overlay(previous)
     same_catalog = before["catalog"] == catalog.content_sha256
+    relay_before = {tuple(row) for row in before["relay_suspects"]} if same_catalog else set()
     relay_set = {str(address).strip().lower() for address in relays}
     plans: list[_Plan] = []
     carried: dict[tuple[str, str], list[list[str]]] = {}
-    selected = 0
+    selected: set[tuple[str, str]] = set()
     for service_name, profile_id in (selection or {}).items():
         service_id = catalog.service_id_by_name.get(service_name, "")
         rows = _profile_rows(catalog, service_name, profile_id) if service_id and profile_id else []
         if not rows:
             continue
-        selected += 1
+        selected.add((service_id, profile_id))
         if recheck is not None and service_name not in recheck:
             kept = before["services"].get(service_id, {}).get(profile_id) if same_catalog else None
             if kept:
                 carried[(service_id, profile_id)] = [list(row) for row in kept]
             continue
         passport = PASSPORTS.get(service_id) if profile_id == HOSTS_PROFILE_ID else None
-        plans.append(_Plan(service_id, service_name, profile_id, _by_host(rows), passport))
+        main = catalog.service_main_domains.get(service_name, ())
+        plans.append(_Plan(service_id, service_name, profile_id, _by_host(rows), passport, main))
     if not selected:
         return None, EngineReport()
     strict = why == Why.USER
@@ -304,12 +333,15 @@ def check_selection(
                     addresses = plan.hosts.get(host, [])
                 first = next((address for address in addresses if _checked(plan, plan.hosts.get(host, addresses), address)), "")
                 if first:
-                    key = plan.key(host, first)
-                    firsts.setdefault(key, (first, host, plan.front_for(first)))
+                    key = plan.add_probe(firsts, host, first)
                     owner.setdefault(key, plan.service_id)
                     if left_out:
                         revive.add(key)
-        light = _probe_all(firsts, probe)
+        light = _probe_all(firsts, probe, plans=plans)
+        # Успешная плановая проверка разрывает цепочку неудач, даже когда в файле нечего менять.
+        for (service, profile, _, ip), result in light.items():
+            if result.verdict == ALIVE:
+                relay_before.discard((service, profile, ip))
         troubled = {owner[key] for key, found in light.items() if found.verdict == DEAD and key not in revive}
         troubled.update(owner[key] for key in revive if key in light and light[key].verdict == ALIVE)
         # Сервер профиля отдаёт посредник, которого в hosts нет: тоже беда, даже если старый ещё отвечает.
@@ -327,7 +359,10 @@ def check_selection(
                 troubled.add(plan.service_id)
         if not troubled:
             # Браузер получает живой адрес: менять нечего, искать незачем.
-            return None, EngineReport(checked=len(light), checked_at=before["checked_at"])
+            report = EngineReport(checked=len(light), checked_at=before["checked_at"])
+            if same_catalog and len(relay_before) != len(before["relay_suspects"]):
+                return {**before, "relay_suspects": [list(row) for row in sorted(relay_before)]}, report
+            return None, report
         if not any(found.verdict in (ALIVE, UNKNOWN) for found in light.values()) and not network_ok():
             return None, EngineReport(network=False, checked=len(light))
         # Сигнал беды: полная проверка — только сервисам, у которых первый адрес не ответил.
@@ -345,8 +380,8 @@ def check_selection(
         for host, addresses in plan.hosts.items():
             for address in addresses:
                 if _checked(plan, addresses, address):
-                    units.setdefault(plan.key(host, address), (address, host, plan.front_for(address)))
-    verdicts = _probe_all(units, probe)
+                    plan.add_probe(units, host, address)
+    verdicts = _probe_all(units, probe, plans=plans)
     # Есть ли интернет, спрашивается, только когда не ответил вообще никто: отдельная проверка
     # связи стоит секунды, а хоть один ответ (даже «соединился, но молчит») и так всё доказывает.
     if units and not any(found.verdict in (ALIVE, UNKNOWN) for found in verdicts.values()) and not network_ok():
@@ -417,7 +452,7 @@ def check_selection(
         for address in extra:
             key = plan.key(host, address)
             if key not in verdicts:
-                found_units.setdefault(key, (address, host, plan.front_for(address)))
+                plan.add_probe(found_units, host, address)
     verdicts.update(_probe_all(found_units, probe))
 
     remembered = {
@@ -426,6 +461,10 @@ def check_selection(
         for profile_id, rows in profiles.items()
     } if same_catalog else {}
     suspects_before = set(before["suspects"]) if same_catalog else set()
+    # У одного VPS десятки сервисов. Молчание Gemini ничего не говорит об ответе ChatGPT.
+    # У только что заподозренного посредника может ещё не быть ни одной изменённой строки.
+    untouched = selected - {(plan.service_id, plan.profile_id) for plan in plans}
+    relay_after = {row for row in relay_before if row[:2] in untouched}
     # Подозрение с адресов, которые сейчас не проверялись, не снимается.
     suspects_after: set[str] = {address for rows in carried.values() for _host, address in rows if address in suspects_before}
     services: dict[str, dict[str, list[list[str]]]] = {}
@@ -505,10 +544,10 @@ def check_selection(
                 for address in addresses:
                     probed = verdicts.get(plan.key(host, address))
                     if address in relay_set and address not in doomed and probed is not None and probed.verdict == UNKNOWN:
-                        if address in suspects_before:
+                        suspect = (plan.service_id, plan.profile_id, address)
+                        relay_after.add(suspect)
+                        if suspect in relay_before:
                             doomed.append(address)
-                        else:
-                            doubted.append(address)
             if full:
                 # Адрес IPv4 считается мёртвым, только когда рядом отвечает другой IPv4. Не ответил ни
                 # один — значит, слепа проба (ей мешает обход, антивирус, сбой связи), а не умерли все
@@ -589,6 +628,7 @@ def check_selection(
             "catalog": catalog.content_sha256,
             "checked_at": checked_at,
             "suspects": sorted(suspects_after),
+            "relay_suspects": sorted(relay_after),
             "services": services,
             "pool": pool_after,
         }
@@ -679,7 +719,7 @@ def _ask_profile_servers(
     return result, released
 
 
-def _probe_all(
+def _probe_batch(
     units: dict[tuple[str, str, str, str], tuple[str, str, str]],
     probe: Callable[[str, str, str], Probe],
 ) -> dict[tuple[str, str, str, str], Probe]:
@@ -703,6 +743,42 @@ def _probe_all(
                 verdicts[key] = future.result()
             except Exception:
                 verdicts[key] = Probe(UNKNOWN, reason="проба не выполнилась")
+    return verdicts
+
+
+def _probe_all(
+    units: dict[tuple[str, str, str, str], tuple[str, str, str]],
+    probe: Callable[[str, str, str], Probe],
+    *,
+    plans: Collection[_Plan] = (),
+) -> dict[tuple[str, str, str, str], Probe]:
+    verdicts = _probe_batch(units, probe)
+    # Дополнительные пробы уместны при сбое отдельного имени. При общем сбое
+    # соединения с посредником не умножаем нагрузку ещё на сотни подключений.
+    if not plans:
+        return verdicts
+    unknown = Counter(key[3] for key, result in verdicts.items() if result.verdict == UNKNOWN)
+    answered = {key[0] for key, result in verdicts.items() if result.verdict == ALIVE}
+    by_service = {plan.service_id: plan for plan in plans}
+    alternatives = {}
+    for key, result in verdicts.items():
+        if result.verdict != UNKNOWN or key[0] in answered or unknown[key[3]] > MAX_PER_ADDRESS:
+            continue
+        address, host, _front = units[key]
+        names = by_service[key[0]].alternatives(host, address)
+        if names:
+            alternatives[key] = names
+    for index in range(2):
+        extra = {
+            key: (key[3], names[index], "")
+            for key, names in alternatives.items()
+            if verdicts[key].verdict == UNKNOWN and index < len(names)
+        }
+        if not extra:
+            break
+        for key, alternative in _probe_batch(extra, probe).items():
+            if alternative.verdict == ALIVE:
+                verdicts[key] = alternative
     return verdicts
 
 

@@ -177,7 +177,7 @@ def default_hosts() -> dict[str, Any]:
     return {
         "active_domains": [],
         "selection": {},
-        "engine": {"catalog": "", "checked_at": "", "suspects": [], "services": {}, "pool": {}},
+        "engine": {"catalog": "", "checked_at": "", "suspects": [], "relay_suspects": [], "services": {}, "pool": {}},
         # Умная проверка адресов (плановая, раз в шесть часов, и после
         # включения плитки). Выключена: программа сама ходит по адресам и
         # переписывает hosts, на рабочих компьютерах это решает человек.

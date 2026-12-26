@@ -189,12 +189,16 @@ def pick_probe_domains(domains: Iterable[str], main: Iterable[str] = ()) -> list
 
 
 def reach_ip(ip: str, *, timeout: float = CONNECT_TIMEOUT) -> bool:
-    """Отвечает ли сам адрес на 443 — одно соединение на адрес, а не на пару."""
-    try:
-        with socket.create_connection((ip, 443), timeout=timeout):
-            return True
-    except OSError:
-        return False
+    """Один потерянный запрос к общему IP не должен отключать проверку всех имён профиля."""
+    for limit in (timeout, min(timeout, 1.0)):
+        try:
+            with socket.create_connection((ip, 443), timeout=limit):
+                return True
+        except TimeoutError:
+            continue
+        except OSError:
+            return False
+    return False
 
 
 def _read_response(tls) -> bytes:
@@ -370,6 +374,8 @@ def probe_service(
     profile_ids = [str(profile) for profile in profiles]
     rows = {profile: list(rows_for(profile) or ()) for profile in profile_ids}
     all_domains = pick_sample_domains((domain for items in rows.values() for domain, _ip in items), limit=1_000_000)
+    # Список главных сайтов может прийти как одноразовый итератор. Он нужен и для оценки результата.
+    main_domains = tuple(main_domains)
     sample = pick_probe_domains(all_domains, main=main_domains)
     wanted = set(sample)
     main = tuple(domain for domain in dict.fromkeys(str(d or "").strip().lower() for d in main_domains) if domain in wanted)
@@ -412,11 +418,19 @@ def probe_service(
 
     def check_pair(pair: tuple[str, str]) -> tuple[tuple[str, str], tuple[str, int | None]]:
         ip, domain = pair
-        if is_cancelled() or not alive.get(ip):
-            result: tuple[str, int | None] = (VERDICT_DEAD, None)
-        else:
-            with per_ip[ip]:
-                result = prober(ip, domain)
+        result: tuple[str, int | None] = (VERDICT_DEAD, None)
+        if alive.get(ip):
+            # Один случайный обрыв на главном сайте перечёркивает весь профиль.
+            # Отказ сайта и ошибку сертификата повторным запросом не исправить.
+            for _ in range(2 if domain in main else 1):
+                if is_cancelled():
+                    break
+                with per_ip[ip]:
+                    if is_cancelled():
+                        break
+                    result = prober(ip, domain)
+                if result[0] not in (VERDICT_RESET, VERDICT_NOHTTP):
+                    break
         step()
         return pair, result
 

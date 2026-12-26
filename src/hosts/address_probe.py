@@ -26,9 +26,10 @@ import ssl
 import statistics
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 
-__all__ = ["ALIVE", "DEAD", "UNKNOWN", "Probe", "check_address", "sweep"]
+__all__ = ["ALIVE", "DEAD", "UNKNOWN", "Probe", "RelayMeasurements", "check_address", "sweep"]
 
 ALIVE = "alive"
 DEAD = "dead"
@@ -168,12 +169,27 @@ def sweep(addresses: list[str]) -> dict[str, float]:
     return {ip: ms for ip, ms in zip(unique, timings) if ms is not None}
 
 
-def _alive(ip: str, total_ms: float, connect_ms: float) -> Probe:
-    middle, lost, samples = _quality(ip, connect_ms)
+class RelayMeasurements:
+    """Замеры TCP общие только на время одной проверки. Сертификат проверяем для каждого сайта."""
+
+    def __init__(self, relays: Iterable[str]):
+        self._locks = {ip: threading.Lock() for ip in relays}
+        self._measured: dict[str, tuple[float, int, int]] = {}
+
+    def measure(self, ip: str, connect_ms: float) -> tuple[float, int, int]:
+        # Шесть повторов на каждую из ста плиток сами создавали всплеск подключений к одному IP.
+        with self._locks[ip]:
+            if ip not in self._measured:
+                self._measured[ip] = _quality(ip, connect_ms)
+            return self._measured[ip]
+
+
+def _alive(ip: str, total_ms: float, connect_ms: float, measurements: RelayMeasurements | None) -> Probe:
+    middle, lost, samples = (measurements.measure if measurements else _quality)(ip, connect_ms)
     return Probe(ALIVE, total_ms, connect_ms=middle, lost=lost, samples=samples)
 
 
-def check_address(ip: str, host: str, *, front: str = "") -> Probe:
+def check_address(ip: str, host: str, *, front: str = "", measurements: RelayMeasurements | None = None) -> Probe:
     """Проба одного адреса для имени ``host``. ``front`` — нейтральное имя владельца, если оно известно."""
     started = time.perf_counter()
     sock, outcome = _connect(ip)
@@ -190,7 +206,7 @@ def check_address(ip: str, host: str, *, front: str = "") -> Probe:
         with _verified_context().wrap_socket(sock, server_hostname=hello_name) as tls:
             if not front:
                 # Сертификат проверен для самого имени сервиса: адрес его и отдаёт.
-                return _alive(ip, (time.perf_counter() - started) * 1000.0, connect_ms)
+                return _alive(ip, (time.perf_counter() - started) * 1000.0, connect_ms, measurements)
             tls.sendall(f"HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii", "ignore"))
             head = b""
             while b"\r\n\r\n" not in head and len(head) < 16384:
@@ -199,7 +215,7 @@ def check_address(ip: str, host: str, *, front: str = "") -> Probe:
                     break
                 head += chunk
             if _serves(host, head):
-                return _alive(ip, (time.perf_counter() - started) * 1000.0, connect_ms)
+                return _alive(ip, (time.perf_counter() - started) * 1000.0, connect_ms, measurements)
             return Probe(DEAD, reason="адрес занят другим сервисом")
     except ssl.SSLCertVerificationError:
         return Probe(DEAD, reason="чужой сертификат")

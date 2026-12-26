@@ -860,6 +860,11 @@ def _normalize_hosts_engine(data: object) -> dict[str, Any]:
         "catalog": as_clean_str(raw.get("catalog")),
         "checked_at": as_clean_str(raw.get("checked_at")),
         "suspects": unique_str_list(raw.get("suspects")),
+        "relay_suspects": [
+            [item.strip() for item in row]
+            for row in (raw.get("relay_suspects") if isinstance(raw.get("relay_suspects"), list) else ())
+            if isinstance(row, (list, tuple)) and len(row) == 3 and all(isinstance(s, str) and s.strip() for s in row)
+        ],
         "services": services,
         "pool": pool,
     }

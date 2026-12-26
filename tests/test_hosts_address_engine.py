@@ -383,6 +383,88 @@ class EngineTests(unittest.TestCase):
         second, report, _asked = _check(catalog, {"Tailscale": "relay"}, silent, relays=relays, strict=False, previous=first)
         self.assertEqual(_rows(second, "dns.ts", "relay"), [("controlplane.tailscale.com", LEFT_OUT)])
 
+    def test_tls_failure_on_shared_ip_is_counted_for_the_same_service_only(self) -> None:
+        catalog = _catalog(
+            dns_chat=("Chat", "relay", [("chat.example", "5.5.5.1")]),
+            dns_music=("Music", "relay", [("music.example", "5.5.5.1")]),
+        )
+        selected = {"Chat": "relay", "Music": "relay"}
+
+        def check(service, old, verdict=UNKNOWN):
+            return _check(
+                catalog, selected, {"5.5.5.1": Probe(verdict)}, strict=False,
+                relays={"5.5.5.1"}, previous=old, recheck={service},
+            )[:2]
+
+        first, _ = check("Chat", {"catalog": SHA, "suspects": ["5.5.5.1"]})
+        self.assertEqual(first["services"], {})
+        second, report = check("Music", first)
+        self.assertEqual(report.dropped, {})
+        third, report = check("Chat", second)
+        self.assertEqual(set(report.dropped), {"Chat"})
+        self.assertEqual(_rows(third, "dns.chat", "relay"), [("chat.example", LEFT_OUT)])
+        fourth, _ = check("Chat", third)
+        self.assertEqual(fourth["services"], third["services"])
+        restored, _ = check("Chat", fourth, ALIVE)
+        self.assertEqual(restored["services"], {})
+        _, report = check("Chat", restored)
+        self.assertFalse(report.dropped)
+
+    def test_relay_prefers_its_main_site_without_reordering_the_catalog(self) -> None:
+        catalog = _catalog(dns_chat=("Chat", "relay", [
+            ("dead.chat.example", "5.5.5.1"), ("chat.example", "5.5.5.1"), ("api.chat.example", "5.5.5.2"),
+        ]))
+        catalog.service_main_domains["Chat"] = ("chat.example",)
+        for why in (Why.USER, Why.SCHEDULE):
+            live = {"5.5.5.1": Probe(ALIVE), "5.5.5.2": Probe(ALIVE)}
+            overlay, _, asked = _check(catalog, {"Chat": "relay"}, live, relays=set(live), why=why)
+            self.assertCountEqual(asked, [("5.5.5.1", "chat.example", ""), ("5.5.5.2", "api.chat.example", "")])
+            self.assertFalse(overlay and overlay["services"])
+
+    def test_without_main_site_prefers_web_address_over_first_technical_subdomain(self) -> None:
+        catalog = _catalog(dns_music=("Music", "relay", [
+            ("aaa.music.example", "5.5.5.1"), ("www.music.example", "5.5.5.1"), ("music.example", "5.5.5.1"),
+        ]))
+        overlay, _, asked = _check(catalog, {"Music": "relay"}, {"5.5.5.1": Probe(ALIVE)}, relays={"5.5.5.1"})
+        self.assertEqual(asked, [("5.5.5.1", "www.music.example", "")])
+        self.assertEqual(overlay["services"], {})
+
+    def test_dead_short_link_cannot_remove_a_working_alias_but_a_required_site_stays_required(self) -> None:
+        catalog = _catalog(dns_weather=("Weather", "relay", [
+            ("w.example", "5.5.5.1"), ("weather.example", "5.5.5.1"), ("unrelated.example", "5.5.5.2"),
+        ]))
+        asked = []
+
+        def check(address, host, front):
+            asked.append((address, host))
+            return Probe(ALIVE if host == "weather.example" else UNKNOWN)
+
+        def run():
+            return engine.check_selection(
+                {"Weather": "relay"}, catalog=catalog, previous=None, probe=check,
+                resolve=lambda *_: [], network_ok=lambda: True, ipv6=False, why=Why.USER, relays={"5.5.5.1"},
+            )[0]
+
+        self.assertFalse(run()["relay_suspects"])
+        self.assertEqual(asked, [("5.5.5.1", "w.example"), ("5.5.5.1", "weather.example")])
+        catalog.service_main_domains["Weather"] = ("w.example",)
+        asked.clear()
+        self.assertTrue(run()["relay_suspects"])
+        self.assertEqual(asked, [("5.5.5.1", "w.example")])
+
+    def test_common_outage_does_not_multiply_connections_to_an_unresponsive_ip(self) -> None:
+        services = {
+            f"service_{i}": (str(i), "relay", [(f"{i}.example", "5.5.5.1"), (f"cdn.{i}.example", "5.5.5.1")])
+            for i in range(104)
+        }
+        selected = {name: profile for name, profile, _ in services.values()}
+        overlay, report, asked = _check(
+            _catalog(**services), selected, {}, previous={"catalog": SHA, "suspects": ["5.5.5.1"]}, relays={"5.5.5.1"},
+        )
+        self.assertEqual(len(asked), 104)
+        self.assertFalse(report.dropped)
+        self.assertFalse(overlay["services"])
+
     def test_dns_profile_rows_that_are_not_relays_are_left_alone(self) -> None:
         """В профиле DNS рядом с посредником лежат обычные адреса сайтов (почта, внутренние серверы):
         на стенде 2026-10-13 их пробы дали сотню ложных «мёртв»."""
@@ -843,6 +925,19 @@ class ProfileServerTests(unittest.TestCase):
 class ScheduledCheckTests(unittest.TestCase):
     """Плановая проверка без повода трогает только то, чем пользуется браузер (utils.probe_gate)."""
 
+    def test_scheduled_success_clears_a_previous_timeout_without_rewriting_hosts(self) -> None:
+        catalog = _catalog(dns_chat=("Chat", "relay", [("chat.example", "5.5.5.1")]))
+        args = (catalog, {"Chat": "relay"})
+        first, _, _ = _check(*args, {}, relays={"5.5.5.1"})
+        restored, report, asked = _check(
+            *args, {"5.5.5.1": Probe(ALIVE)}, relays={"5.5.5.1"}, previous=first, why=Why.SCHEDULE,
+        )
+        self.assertFalse(restored["relay_suspects"])
+        self.assertFalse(report.changed)
+        self.assertEqual(len(asked), 1)
+        _, report, _ = _check(*args, {}, relays={"5.5.5.1"}, previous=restored)
+        self.assertFalse(report.dropped)
+
     def test_living_first_addresses_end_the_check_without_any_search(self) -> None:
         swept: list[list[str]] = []
         verdicts = {"1.1.1.1": Probe(ALIVE, 10.0), "1.1.1.2": Probe(ALIVE, 5.0), "1.1.1.3": Probe(ALIVE, 5.0)}
@@ -971,6 +1066,21 @@ class UnreachableSignalTests(unittest.TestCase):
             checked.assert_called_once_with(why=Why.SIGNAL, recheck={"Twitch"}, fresh=True)
             refresh.assert_called_once()
             self.assertFalse(commands.recheck_after_unreachable("9.9.9.9"))
+
+    def test_named_failure_rechecks_only_the_service_owning_that_name_and_ip(self) -> None:
+        from hosts import commands
+
+        ip = "103.137.248.145"
+        rows = {"Twitch": [("gql.twitch.tv", ip)], "Music": [("music.example", ip)]}
+        with patch.object(commands, "smart_addresses_enabled", return_value=True), \
+             patch.object(commands, "names_on_address", return_value=["gql.twitch.tv", "music.example"]), \
+             patch.object(commands, "load_user_selection", return_value=dict.fromkeys(rows, "relay")), \
+             patch("hosts.hosts._build_service_selection_rows", side_effect=lambda sel: (rows[next(iter(sel))], True)), \
+             patch.object(commands, "check_addresses", return_value=engine.EngineReport()) as checked, \
+             patch("utils.probe_gate.user_run_active", return_value=False):
+            self.assertTrue(commands.recheck_after_unreachable(ip, host="GQL.TWITCH.TV."))
+            self.assertFalse(commands.recheck_after_unreachable(ip, host="unrelated.example"))
+            checked.assert_called_once_with(why=Why.SIGNAL, recheck={"Twitch"}, fresh=True)
 
 
 class CommandTests(unittest.TestCase):
@@ -1109,12 +1219,14 @@ class PageTests(unittest.TestCase):
                     "catalog": " sha ",
                     "checked_at": "2026-10-13T14:20:05",
                     "suspects": ["1.1.1.1", "1.1.1.1"],
+                    "relay_suspects": [[" dns.chat ", "relay", "5.5.5.1"], ["пусто"], None, ["", "", ""]],
                     "services": {"hosts.youtube": {"hosts": [["www.youtube.com", "1.1.1.1"], ["один"], "строка"], "пусто": []}, "": {}},
                 }
             }
         )["engine"]
         self.assertEqual(cleaned["catalog"], "sha")
         self.assertEqual(cleaned["suspects"], ["1.1.1.1"])
+        self.assertEqual(cleaned["relay_suspects"], [["dns.chat", "relay", "5.5.5.1"]])
         self.assertEqual(cleaned["services"], {"hosts.youtube": {"hosts": [["www.youtube.com", "1.1.1.1"]]}})
 
 
@@ -1129,6 +1241,7 @@ class PageTests(unittest.TestCase):
                 "catalog": SHA,
                 "checked_at": "2026-10-13T14:20:05",
                 "suspects": ["1.1.1.9"],
+                "relay_suspects": [["dns.chat", "relay", "5.5.5.1"]],
                 "services": {"hosts.youtube": {HOSTS_PROFILE_ID: [["www.youtube.com", "1.1.1.2"], ["www.youtube.com", "2001:db8::1"]]}},
             }
         )
@@ -1259,6 +1372,19 @@ class ProbeTests(unittest.TestCase):
         # (18, 30, 10, 20 и 16 мс), потерянные в него не входят.
         self.assertEqual((lost, samples), (2, 6))
         self.assertEqual(middle, 18.0)
+
+    def test_relay_tcp_measurements_are_shared_only_within_the_same_run(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with patch.object(probe_module, "_quality", return_value=(20.0, 0, 6)) as sample:
+            batch = probe_module.RelayMeasurements(["5.5.5.1", "5.5.5.2"])
+            with ThreadPoolExecutor(4) as pool:
+                results = list(pool.map(lambda n: batch.measure("5.5.5.1", n), range(104)))
+            self.assertEqual(results, [(20.0, 0, 6)] * 104)
+            self.assertEqual(sample.call_count, 1)
+            batch.measure("5.5.5.2", 12)
+            probe_module.RelayMeasurements(["5.5.5.1"]).measure("5.5.5.1", 10)
+            self.assertEqual(sample.call_count, 3)
 
     def test_closed_port_is_dead_at_once(self) -> None:
         with patch.object(probe_module, "_connect", lambda address: (None, "refused")) as _connect:

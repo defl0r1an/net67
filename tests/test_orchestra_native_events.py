@@ -106,7 +106,7 @@ def relay(monkeypatch, tmp_path):
     monkeypatch.setattr(relay_check, "unreachable_relays", probe)
     monkeypatch.setattr(relay_check, "internet_reachable", lambda: state.internet)
     monkeypatch.setattr(engine_verdicts, "condemn", lambda ip, host: state.condemned.append((ip, host)))
-    monkeypatch.setattr(commands, "recheck_after_unreachable", state.calls.append)
+    monkeypatch.setattr(commands, "recheck_after_unreachable", lambda ip, *, host="": state.calls.append((ip, host)))
     state.event = {"ev": "addr_blocked", "pool": "tls", "host": state.host, "port": 443, "ip": state.ip, "n": 8}
     state.folder = tmp_path
     state.listener = _RelayFeedback(state.stop, state.folder)
@@ -148,9 +148,21 @@ def test_relay_verdict_requires_independent_confirmation_and_is_debounced(relay,
         relay.event.update(ev="unreach", host="")
     relay.listener.handle(relay.event)
     relay.listener.handle(relay.event)
-    assert relay.calls == [relay.ip]
+    assert relay.calls == [(relay.ip, relay.event["host"])]
     assert relay.condemned == ([(relay.ip, relay.host)] if how == "dead" else [])
-    assert len(relay.probes) == (0 if how == "disconnect" else 1)
+    assert len(relay.probes) == 1
+
+
+def test_unconfirmed_connection_failure_does_not_recheck_every_service_on_a_relay(relay):
+    relay.dead = False
+    relay.listener.handle({**relay.event, "ev": "unreach", "host": ""})
+    assert len(relay.probes) == 1
+    assert not relay.calls
+
+
+def test_nameless_tls_failure_does_not_trigger_a_global_check(relay):
+    relay.listener.handle({**relay.event, "host": ""})
+    assert not relay.calls and not relay.probes
 
 
 def test_repeated_problem_after_restarting_the_monitor_does_not_queue_another_probe(relay, monkeypatch):
@@ -163,10 +175,10 @@ def test_repeated_problem_after_restarting_the_monitor_does_not_queue_another_pr
     replacement = _RelayFeedback(threading.Event(), relay.folder)
     for _ in range(500):
         replacement.handle(relay.event)
-    assert relay.calls == [relay.ip] and len(relay.probes) == 1
+    assert relay.calls == [(relay.ip, relay.host)] and len(relay.probes) == 1
     now[0] += 1801
     replacement.handle(relay.event)
-    assert relay.calls == [relay.ip, relay.ip] and len(relay.probes) == 2
+    assert relay.calls == [(relay.ip, relay.host)] * 2 and len(relay.probes) == 2
 
 
 def test_recheck_is_abandoned_if_monitor_exits_during_the_probe(relay, monkeypatch):
@@ -189,4 +201,4 @@ def test_deferred_relay_can_retry_after_other_background_check(relay):
         relay.listener.handle(relay.event)
         assert not relay.probes and not relay.calls
     relay.listener.handle(relay.event)
-    assert relay.calls == [relay.ip] and len(relay.probes) == 1
+    assert relay.calls == [(relay.ip, relay.host)] and len(relay.probes) == 1

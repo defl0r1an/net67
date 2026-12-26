@@ -211,10 +211,8 @@ def names_on_address(address: str) -> list[str]:
     return list(dict.fromkeys(str(domain) for domain, ip in rows if str(ip).strip().casefold() == key))
 
 
-def recheck_after_unreachable(address: str) -> bool:
-    """Оркестратор увидел, что адрес из hosts не принимает соединение: это сигнал беды (utils.probe_gate,
-    Why.SIGNAL) для сервисов, чьи строки ведут на него. Их адреса проверяются сразу, не дожидаясь плановой
-    проверки раз в шесть часов, и блок hosts переписывается. True — проверка прошла."""
+def recheck_after_unreachable(address: str, *, host: str = "") -> bool:
+    """Сбой TLS касается конкретного имени. Без имени проверяем весь подтверждённо недоступный IP."""
     from hosts.hosts import _build_service_selection_rows
     from utils.probe_gate import Why, user_run_active
 
@@ -222,13 +220,18 @@ def recheck_after_unreachable(address: str) -> bool:
         # идёт проверка по кнопке: её соединения не смешиваются с чужими
         return False
     key = str(address or "").strip().strip("[]").casefold()
-    if not names_on_address(key):
+    target = host.strip().casefold().rstrip(".")
+    names = names_on_address(key)
+    if not names or (target and target not in {name.casefold().rstrip(".") for name in names}):
         return False
     selection = load_user_selection()
     services = [
         name
         for name, profile in selection.items()
-        if any(str(ip).strip().casefold() == key for _domain, ip in _build_service_selection_rows({name: profile})[0])
+        if any(
+            str(ip).strip().casefold() == key and (not target or domain.casefold().rstrip(".") == target)
+            for domain, ip in _build_service_selection_rows({name: profile})[0]
+        )
     ]
     if not services:
         return False
@@ -603,7 +606,7 @@ def _check_addresses(selection: dict[str, str] | None, *, why, recheck, should_s
     import time
 
     from hosts import address_engine, profile_dns, proxy_domains
-    from hosts.address_probe import ALIVE, check_address, sweep
+    from hosts.address_probe import ALIVE, RelayMeasurements, check_address, sweep
     from hosts.ipv6_detection import is_ipv6_available
     from hosts.relay_check import internet_reachable
     from log.log import log
@@ -628,7 +631,10 @@ def _check_addresses(selection: dict[str, str] | None, *, why, recheck, should_s
         cached = _PROBE_CACHE.get(key)
         if cached is not None and time.monotonic() - cached[0] < _ALIVE_CACHE_S:
             return cached[1]
-        result = check_address(address, host, front=front)
+        if address in relays:
+            result = check_address(address, host, front=front, measurements=measurements)
+        else:
+            result = check_address(address, host, front=front)
         if result.verdict == ALIVE:
             _PROBE_CACHE[key] = (time.monotonic(), result)
         else:
@@ -637,11 +643,13 @@ def _check_addresses(selection: dict[str, str] | None, *, why, recheck, should_s
 
     previous = proxy_domains.get_engine_overlay()
     catalog = proxy_domains.load_shipped_catalog()
+    relays = proxy_domains.relay_addresses_of(catalog)
+    measurements = RelayMeasurements(relays)
     overlay, report = address_engine.check_selection(
         active,
         catalog=catalog,
         previous=previous,
-        relays=proxy_domains.relay_addresses_of(catalog),
+        relays=relays,
         probe=_probe,
         resolve=lambda host, ipv6: [] if cancelled() else _fresh_addresses(host, ipv6),
         profile_resolve=lambda profile, host, ipv6: None if cancelled() else profile_dns.ask_profile(profile, host, ipv6),

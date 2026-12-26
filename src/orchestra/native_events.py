@@ -179,6 +179,8 @@ class _RelayFeedback:
         if not names or address not in proxy_domains.get_relay_addresses():
             return
         host = str(event.get("host") or "").lower().rstrip(".")
+        if kind == "addr_blocked" and (not host or event.get("pool") != "tls"):
+            return
         if host and host not in {name.lower().rstrip(".") for name in names}:
             return
         permit = try_background(HOSTS_ADDRESSES, why=Why.SIGNAL)
@@ -187,16 +189,19 @@ class _RelayFeedback:
         with permit:
             if self._cancelled.is_set() or self._recent(address, now, reserve=True):
                 return
-            # Один отказ и молчание TLS не доказывают недоступность адреса. Проверяем TCP дважды и связь
-            # с контрольными узлами. Доверием пользуется только адрес, уже выбранный в редакторе для этого имени.
-            if kind == "addr_blocked" and host and event.get("pool") == "tls":
-                if (relay_check.unreachable_relays([(host, address)], {address})
-                        and not self._cancelled.is_set() and relay_check.internet_reachable()
-                        and not self._cancelled.is_set() and commands.smart_addresses_enabled()
-                        and host in {name.lower().rstrip(".") for name in commands.names_on_address(address)}):
-                    engine_verdicts.condemn(address, host)
-            if not self._cancelled.is_set():
-                commands.recheck_after_unreachable(address)
+            # На одном IP могут быть сотни сайтов. Перепроверять их все по событию без имени
+            # можно только после двух отказов TCP при работающем интернете.
+            failed = relay_check.unreachable_relays([(host or names[0], address)], {address})
+            if self._cancelled.is_set() or (not host and not failed):
+                return
+            confirmed = bool(failed) and relay_check.internet_reachable()
+            if self._cancelled.is_set() or not commands.smart_addresses_enabled() or (not host and not confirmed):
+                return
+            if kind == "addr_blocked" and confirmed:
+                if host not in {name.lower().rstrip(".") for name in commands.names_on_address(address)}:
+                    return
+                engine_verdicts.condemn(address, host)
+            commands.recheck_after_unreachable(address, host=host)
 
 
 class NativeMonitor:

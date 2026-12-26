@@ -33,9 +33,13 @@ from PyQt6.QtWidgets import QApplication  # noqa: E402
 _APP = QApplication.instance() or QApplication(sys.argv)
 
 from hosts.profile_probe import (  # noqa: E402
+    VERDICT_BADCERT,
     VERDICT_DEAD,
+    VERDICT_DENIED,
+    VERDICT_NOHTTP,
     VERDICT_OK,
     VERDICT_REGION,
+    VERDICT_RESET,
     ProfileProbe,
     ServiceProbe,
     pick_probe_domains,
@@ -218,6 +222,49 @@ class ProbeServiceTests(unittest.TestCase):
 
         self.assertEqual(self.probed, [])  # одно соединение на адрес, а не на пару
         self.assertEqual(result.result_for("p1").reason, VERDICT_DEAD)
+
+    def test_only_a_transient_main_site_failure_is_retried(self) -> None:
+        for verdict in (VERDICT_RESET, VERDICT_NOHTTP, VERDICT_BADCERT, VERDICT_DENIED, VERDICT_REGION):
+            with self.subTest(verdict=verdict):
+                calls = []
+
+                def check(ip, host):
+                    calls.append((ip, host))
+                    return (VERDICT_OK, 60) if calls.count((ip, host)) > 1 else (verdict, None)
+
+                result = probe_service(
+                    "Chat", ["p"], lambda _: [("chat.example", "1.1.1.1"), ("a.example", "1.1.1.1")],
+                    reacher=lambda _: True, prober=check, main_domains=iter(["chat.example"]),
+                )
+                retry = verdict in (VERDICT_RESET, VERDICT_NOHTTP)
+                self.assertEqual(result.result_for("p").main_ok, retry)
+                self.assertEqual(calls.count(("1.1.1.1", "chat.example")), 2 if retry else 1)
+                self.assertEqual(calls.count(("1.1.1.1", "a.example")), 1)
+
+    def test_cancel_during_first_main_site_attempt_prevents_the_retry(self) -> None:
+        calls = []
+
+        def disconnected(ip, host):
+            calls.append(host)
+            return VERDICT_RESET, None
+
+        probe_service(
+            "Chat", ["p"], lambda _: [("chat.example", "1.1.1.1")],
+            reacher=lambda _: True, prober=disconnected, main_domains=("chat.example",),
+            cancelled=lambda: bool(calls),
+        )
+        self.assertEqual(calls, ["chat.example"])
+
+    def test_ip_check_retries_a_timeout_once_but_respects_connection_refusal(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from hosts.profile_probe import reach_ip
+
+        with patch("hosts.profile_probe.socket.create_connection", side_effect=[TimeoutError(), MagicMock()]) as connect:
+            self.assertTrue(reach_ip("1.1.1.1"))
+            self.assertEqual(connect.call_count, 2)
+        with patch("hosts.profile_probe.socket.create_connection", side_effect=ConnectionRefusedError()) as connect:
+            self.assertFalse(reach_ip("1.1.1.1"))
+            self.assertEqual(connect.call_count, 1)
 
     def test_first_address_decides_because_the_browser_goes_there(self) -> None:
         """В hosts адреса стоят строками по порядку, браузер идёт на первый. У DNS-AI
