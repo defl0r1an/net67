@@ -33,7 +33,8 @@ from .preset_runner_support import (
     dry_run_timeout_text,
     launch_args_from_preset_text,
     preset_cache_key,
-    at_config_files_exist,
+    matches_at_config,
+    write_at_config,
     at_config_launch_arg,
     resolve_at_config_arg,
     prune_at_config_cache,
@@ -462,27 +463,14 @@ class Winws2StrategyRunner(StrategyRunnerBase):
     def _winws2_startup_output_dir(self) -> str:
         return os.path.join(str(self.work_dir or ""), "tmp", "winws2_startup_output")
 
-    def _write_winws2_at_config(self, preset_path: str, prepared_text: str) -> str:
+    def _write_winws2_at_config(self, preset_path: str, prepared_text: str, *, launch_path: str = "") -> str:
         config_text = self._build_winws2_at_config_text(prepared_text)
         digest_source = f"{os.path.abspath(str(preset_path or ''))}\0{config_text}".encode("utf-8", "surrogatepass")
         digest = hashlib.sha1(digest_source).hexdigest()[:20]
-        config_dir = self._winws2_at_config_dir()
-        os.makedirs(config_dir, exist_ok=True)
-        config_path = os.path.join(config_dir, f"winws2_at_{digest}.txt")
-
-        try:
-            with open(config_path, "r", encoding="utf-8", errors="replace") as f:
-                if f.read() == config_text:
-                    prune_at_config_cache(config_dir, config_path, filename_prefix="winws2_at_")
-                    return config_path
-        except FileNotFoundError:
-            pass
-        except Exception:
-            pass
-
-        with open(config_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(config_text)
-        prune_at_config_cache(config_dir, config_path, filename_prefix="winws2_at_")
+        config_path = write_at_config(self._winws2_at_config_dir(), digest, config_text.encode("utf-8"))
+        prune_at_config_cache(
+            os.path.dirname(config_path), config_path, filename_prefix="winws2_at_", launch_path=launch_path,
+        )
         return config_path
 
     def _startup_output_path_for_artifact(self, artifact: PreparedPresetArtifact) -> str:
@@ -578,11 +566,12 @@ class Winws2StrategyRunner(StrategyRunnerBase):
         else:
             self._set_last_error(f"{ENGINE_WINWS2} завершился сразу (код {exit_code})", notify=False)
 
-    def _launch_args_files_exist(self, launch_args: tuple[str, ...]) -> bool:
-        # Аргумент относительный и разрешается от work_dir, а не от cwd
-        # процесса приложения: иначе проверка всегда говорила бы «файла
-        # нет» и кэш готового пресета пересобирался бы на каждый запуск.
-        return at_config_files_exist(launch_args, self.work_dir)
+    def _config_matches(self, artifact: PreparedPresetArtifact) -> bool:
+        if len(artifact.launch_args) != 1:
+            return False
+        path = resolve_at_config_arg(artifact.launch_args[0], self.work_dir)
+        expected = self._build_winws2_at_config_text(artifact.normalized_text).encode("utf-8")
+        return matches_at_config(path, expected)
 
     def _compile_preset_artifact(self, preset_path: str) -> PreparedPresetArtifact:
         p = str(preset_path or "").strip()
@@ -597,7 +586,7 @@ class Winws2StrategyRunner(StrategyRunnerBase):
                 with self._state_lock:
                     cached = self._prepared_preset_cache.get(cache_key)
                 if (cached is not None and "net67:native-selection:" not in cached.normalized_text
-                        and self._launch_args_files_exist(cached.launch_args)):
+                        and self._config_matches(cached)):
                     return cached
 
             try:
@@ -803,11 +792,11 @@ class Winws2StrategyRunner(StrategyRunnerBase):
             return artifact
 
         current_key = preset_cache_key(artifact.preset_path)
-        if current_key == artifact_key:
+        if current_key == artifact_key and self._config_matches(artifact):
             return artifact
 
         log(
-            f"Preset changed before winws2 spawn, rebuilding @config: {artifact.preset_path}",
+            f"Пресет или файл запуска изменился, готовим параметры заново: {artifact.preset_path}",
             "INFO",
         )
         return self._compile_preset_artifact(artifact.preset_path)
@@ -834,7 +823,8 @@ class Winws2StrategyRunner(StrategyRunnerBase):
         if not text:
             return artifact
         dry_run_text = f"{text}\n--wf-dup-check=0\n--dry-run\n"
-        at_config_path = self._write_winws2_at_config(artifact.preset_path, dry_run_text)
+        launch_path = resolve_at_config_arg(artifact.launch_args[0], self.work_dir) if artifact.launch_args else ""
+        at_config_path = self._write_winws2_at_config(artifact.preset_path, dry_run_text, launch_path=launch_path)
         return PreparedPresetArtifact(
             preset_path=artifact.preset_path,
             cache_key=None,

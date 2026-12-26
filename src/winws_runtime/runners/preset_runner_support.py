@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import subprocess
+import tempfile
 
 
 # Флаг скрытия консольного окна. На Windows любой subprocess без него
@@ -210,6 +211,7 @@ def prune_at_config_cache(
     keep_path: str,
     *,
     filename_prefix: str,
+    launch_path: str = "",
     max_files: int = AT_CONFIG_MAX_FILES,
 ) -> None:
     try:
@@ -217,13 +219,18 @@ def prune_at_config_cache(
     except Exception:
         limit = AT_CONFIG_MAX_FILES
 
-    keep_norm = os.path.normcase(os.path.abspath(str(keep_path or "")))
+    # Проверка --dry-run может вытеснить самый старый файл, который нужен сразу после неё.
+    keep = {os.path.normcase(os.path.abspath(keep_path))}
+    if launch_path:
+        # В аргументе движка бывает короткое имя 8.3, а scandir отдаёт длинное.
+        keep.add(os.path.normcase(os.path.abspath(launch_path)))
+        keep.add(os.path.normcase(os.path.realpath(launch_path)))
     entries: list[tuple[bool, int, str, str]] = []
 
     try:
         with os.scandir(config_dir) as scan:
             for entry in scan:
-                if not entry.is_file():
+                if not entry.is_file(follow_symlinks=False):
                     continue
                 if not entry.name.startswith(filename_prefix) or not entry.name.endswith(".txt"):
                     continue
@@ -233,23 +240,21 @@ def prune_at_config_cache(
                     continue
                 path = os.path.abspath(entry.path)
                 norm = os.path.normcase(path)
-                entries.append((norm == keep_norm, int(stat.st_mtime_ns), entry.name, path))
+                entries.append((norm in keep, int(stat.st_mtime_ns), entry.name, path))
     except OSError:
         return
 
     if len(entries) <= limit:
         return
 
-    has_keep = any(is_keep for is_keep, _mtime, _name, _path in entries)
-    keep_count = limit - 1 if has_keep else limit
+    keep_count = max(0, limit - sum(is_keep for is_keep, *_ in entries))
     newest = sorted(
         (item for item in entries if not item[0]),
         key=lambda item: (item[1], item[2]),
         reverse=True,
     )[:keep_count]
     allowed = {os.path.normcase(os.path.abspath(path)) for _is_keep, _mtime, _name, path in newest}
-    if has_keep:
-        allowed.add(keep_norm)
+    allowed.update(keep)
 
     for _is_keep, _mtime, _name, path in entries:
         norm = os.path.normcase(os.path.abspath(path))
@@ -349,13 +354,39 @@ def resolve_at_config_arg(arg: str, work_dir: str) -> str:
     return os.path.join(str(work_dir or ""), path)
 
 
-def at_config_files_exist(launch_args, work_dir: str) -> bool:
-    """Все ли @config-файлы аргументов ещё на месте."""
-    args = tuple(launch_args or ())
-    if not args:
-        return False
-    for arg in args:
-        path = resolve_at_config_arg(arg, work_dir)
-        if path and not os.path.exists(path):
+def matches_at_config(path: str, expected: bytes) -> bool:
+    # После сбоя запись могла оборваться. Имя файла зависит от пресета и не меняется.
+    try:
+        if not path or os.path.islink(path) or not os.path.isfile(path):
             return False
-    return True
+        with open(path, "rb") as stream:
+            return stream.read(len(expected) + 1) == expected
+    except OSError:
+        return False
+
+
+def write_at_config(directory: str, digest: str, data: bytes) -> str:
+    """Сохраняет параметры запуска, не перезаписывая занятый или повреждённый файл."""
+    prefix = f"winws2_at_{digest}"
+    path = os.path.join(directory, prefix + ".txt")
+    if matches_at_config(path, data):
+        return path
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with open(path, "xb") as stream:
+            stream.write(data)
+        return path
+    except OSError as original:
+        # Windows иногда запрещает запись только под конкретным именем.
+        # При недоступной папке установки остаётся каталог текущего пользователя.
+        for folder in (directory, os.path.join(tempfile.gettempdir(), "net67_winws2_at_config")):
+            try:
+                os.makedirs(folder, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    dir=folder, prefix=prefix + "_", suffix=".txt", delete=False,
+                ) as stream:
+                    stream.write(data)
+                return stream.name
+            except OSError:
+                continue
+        raise original
