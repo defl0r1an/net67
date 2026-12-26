@@ -578,13 +578,18 @@ class Flowseal1103Winws2PresetTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(classify_preset_folder(name, "winws2"), "1-10-3")
 
-    def test_old_ports_still_exist_and_are_unchanged(self) -> None:
+    def test_old_ports_only_exclude_local_udp_from_capture(self) -> None:
         self.assertEqual(len(OLD_PORT_SHA256), 20)
         for name, digest in OLD_PORT_SHA256.items():
             with self.subTest(name=name):
                 path = WINWS2_DIR / name
                 self.assertTrue(path.is_file())
-                self.assertEqual(_masked_sha256(path.read_bytes()), digest)
+                # Проверяем исходный хеш после единственной допустимой замены диапазона перехвата.
+                data = path.read_bytes()
+                protected = b"--wf-udp-out=443,19294-19344,50000-50100,1024-1899,1901-5352,5354,5356-65535"
+                self.assertEqual(data.count(protected), 1)
+                original = data.replace(protected, b"--wf-udp-out=443,19294-19344,50000-50100,1024-65535")
+                self.assertEqual(_masked_sha256(original), digest)
                 self.assertEqual(
                     [line for line in path.read_text(encoding="utf-8").splitlines() if canonical_winws2_lua_init_path(line)],
                     list(WINWS2_LUA_INIT_LINES),

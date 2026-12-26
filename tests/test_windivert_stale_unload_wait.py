@@ -65,7 +65,12 @@ class WhatsAppPresetCoverageTests(unittest.TestCase):
         """Профиль не увидит ни пакета, если порты не открыты в заголовке."""
         text = self._text()
 
-        self.assertIn("--wf-udp-out=443-65535", text)
+        ranges = next(line.split("=", 1)[1] for line in text.splitlines() if line.startswith("--wf-udp-out="))
+        captured = set()
+        for block in ranges.split(","):
+            start, _, end = block.partition("-")
+            captured.update(range(int(start), int(end or start) + 1))
+        self.assertEqual(captured, set(range(443, 65536)) - {546, 547, 1900, 5353, 5355})
 
     def test_referenced_lists_are_shipped(self) -> None:
         import re
