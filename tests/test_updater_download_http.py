@@ -54,6 +54,9 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         self.send_response(206 if ranged else 200)
+        if state.close_response:
+            self.send_header("Connection", "close")
+            self.close_connection = True
         if state.chunked:
             self.send_header("Transfer-Encoding", "chunked")
         else:
@@ -99,7 +102,7 @@ class _Handler(BaseHTTPRequestHandler):
 def _server(payload, **options):
     state = SimpleNamespace(
         payload=payload, ranges=True, head_rejected=False, ignore_range=False,
-        bad_range=False, reject_range=False, faults=0, stall=0, slow=0, chunked=False,
+        bad_range=False, reject_range=False, faults=0, stall=0, slow=0, chunked=False, close_response=False,
         requests=[], lock=threading.Lock(), prefix_sent=threading.Event(), stopping=threading.Event(),
     )
     for key, value in options.items():
@@ -154,7 +157,9 @@ class UpdaterHttpDownloadTests(unittest.TestCase):
 
     def test_large_file_resumes_each_segment_without_redownloading_completed_parts(self):
         payload = bytes(range(256)) * (24 * 1024)
-        with _server(payload, faults=1) as (source, state):
+        # Здесь нужен один заданный обрыв. Короткий таймаут для проверки
+        # молчания сервера мог оборвать и соседние части при нагрузке на ПК.
+        with _server(payload, faults=1) as (source, state), patch.object(transfer, "READ_TIMEOUT_SECONDS", 2):
             self._download(source, len(payload))
         self.assertEqual(self.destination.read_bytes(), payload)
         starts = [int(re.match(r"bytes=(\d+)-", value).group(1)) for value in state.requests]
@@ -253,6 +258,57 @@ class UpdaterHttpDownloadTests(unittest.TestCase):
                 self.assertFalse(thread.is_alive())
             self.assertEqual(state.requests, [None])
             self.assertIsInstance(failures[0], transfer.UpdateCancelled)
+
+    def test_cancel_during_a_blocked_read_preserves_the_received_part(self):
+        for close_response in (False, True):
+            with self.subTest(close_response=close_response):
+                self._cancel_during_read(close_response)
+
+    def _cancel_during_read(self, close_response):
+        payload = bytes(range(256)) * 400
+        token = transfer.CancellationToken()
+        part = self.root / f"silent-{close_response}.part"
+        received = threading.Event()
+        failures = []
+
+        def progress(_percent, done, _total):
+            if done == 8192:
+                received.set()
+
+        with _server(payload, faults=1, stall=5, close_response=close_response) as (source, state):
+            def run():
+                try:
+                    transfer.download_source(
+                        source, str(part), expected_size=len(payload), token=token,
+                        progress=transfer.ThrottledProgress(progress, interval_seconds=0),
+                    )
+                except Exception as exc:
+                    failures.append(exc)
+
+            thread = threading.Thread(target=run, daemon=True)
+            with patch.object(transfer, "READ_TIMEOUT_SECONDS", 10):
+                thread.start()
+                try:
+                    # Отмена при отправке сервером могла опередить даже первый read1.
+                    self.assertTrue(received.wait(3))
+                    thread.join(0.08)
+                    self.assertTrue(thread.is_alive())
+                    token.cancel()
+                    thread.join(1)
+                    self.assertFalse(thread.is_alive())
+                finally:
+                    state.stopping.set()
+                    thread.join(2)
+            self.assertEqual(len(failures), 1)
+            self.assertIsInstance(failures[0], transfer.UpdateCancelled)
+            self.assertEqual(state.requests, [None])
+            self.assertEqual(part.read_bytes(), payload[:8192])
+            transfer.download_source(
+                source, str(part), expected_size=len(payload), token=transfer.CancellationToken(),
+                progress=self.progress,
+            )
+            self.assertEqual(state.requests, [None, f"bytes=8192-{len(payload) - 1}"])
+            self.assertEqual(part.read_bytes(), payload)
 
     def test_cancel_interrupts_retry_pause(self):
         payload = b"x" * 100_000

@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -184,9 +185,33 @@ def _validate_response(response, *, start: int, end: int, total: int, ranged: bo
     return True
 
 
+def _interrupt_read(raw) -> None:
+    if os.name != "nt":
+        raw.shutdown()
+        return
+
+    # В Windows shutdown не будит уже начатое ожидание данных. Обычный
+    # close тоже откладывается, пока read1 держит открытым файловый объект.
+    sock = getattr(getattr(raw, "connection", None), "sock", None)
+    if sock is None:
+        # При Connection: close сокет перешёл к ответу. urllib3 сохранил
+        # его метод shutdown ещё до передачи.
+        sock = getattr(getattr(raw, "_sock_shutdown", None), "__self__", None)
+    raw.shutdown()
+    if isinstance(sock, socket.socket):
+        # У каждой части своя одноразовая сессия. detach передаёт нам
+        # дескриптор, чтобы поздний close ответа не закрыл его второй раз.
+        handle = sock.detach()
+        if handle != -1:
+            socket.close(handle)
+
+
 def _receive(response, path: Path, *, offset: int, length: int, token: CancellationToken,
              attempt: CancellationToken, on_bytes) -> None:
-    with token.interrupt_on_cancel(response.raw.shutdown), attempt.interrupt_on_cancel(response.raw.shutdown):
+    def interrupt() -> None:
+        _interrupt_read(response.raw)
+
+    with token.interrupt_on_cancel(interrupt), attempt.interrupt_on_cancel(interrupt):
         with path.open("ab" if offset else "wb") as output:
             written = offset
             while length <= 0 or written < length:
