@@ -9,22 +9,22 @@
   ],
   "domains": [
     {
-      "host": "app.test.tuta.com",
-      "ips": {
-        "xbox_dns": "185.205.69.235",
-        "xbox_dns_old": "45.155.204.190",
-        "comss_dns": "185.205.69.235",
-        "malw_dns": "185.205.69.235",
-        "malw_dns_v2": "45.95.233.23"
-      }
-    },
-    {
       "host": "app.tuta.com",
       "ips": {
         "xbox_dns": "185.205.69.10",
         "xbox_dns_old": "45.155.204.190",
         "comss_dns": "185.205.69.10",
         "malw_dns": "185.205.69.10",
+        "malw_dns_v2": "45.95.233.23"
+      }
+    },
+    {
+      "host": "app.test.tuta.com",
+      "ips": {
+        "xbox_dns": "185.205.69.235",
+        "xbox_dns_old": "45.155.204.190",
+        "comss_dns": "185.205.69.235",
+        "malw_dns": "185.205.69.235",
         "malw_dns_v2": "45.95.233.23"
       }
     },

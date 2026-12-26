@@ -5,14 +5,14 @@
   "sort_order": 94,
   "domains": [
     {
-      "host": "analog.com",
-      "ips": {}
-    },
-    {
       "host": "www.analog.com",
       "ips": {
         "comss_dns": "96.17.7.116"
       }
+    },
+    {
+      "host": "analog.com",
+      "ips": {}
     }
   ]
 }
