@@ -30,6 +30,7 @@ class HostsServiceEntry:
     unavailable_reason: str = ""
     # Надпись плитки, если она не совпадает с именем; имя остаётся ключом.
     title: str = ""
+    waiting: bool = False
 
     @property
     def display_name(self) -> str:
@@ -56,6 +57,11 @@ class HostsPageSnapshot:
     read_only: bool = False
     adobe_active: bool = False
     addresses_checked_at: str = ""
+    probe_candidates: dict[tuple[str, str], tuple[tuple[str, str], ...]] = field(default_factory=dict)
+
+    def probe_rows(self, service: str, profile: str) -> tuple[tuple[str, str], ...]:
+        key = service, profile
+        return self.probe_candidates.get(key, self.rows.get(key, ()))
 
     def block(self, kind: str) -> HostsBlock | None:
         for block in self.blocks:
@@ -183,6 +189,7 @@ class _CatalogPart:
     dns_profiles: tuple[tuple[str, str], ...]
     direct_profile: str | None
     rows: dict[tuple[str, str], tuple[tuple[str, str], ...]]
+    probe_candidates: dict[tuple[str, str], tuple[tuple[str, str], ...]]
 
 
 _LOCK = threading.Lock()
@@ -192,7 +199,7 @@ _SNAPSHOT: tuple[object, HostsPageSnapshot] | None = None
 
 def _build_catalog_part() -> _CatalogPart:
     from hosts.page_plans import format_dns_profile_label
-    from hosts.proxy_domains import get_service_domain_ip_rows, get_services_profile_index
+    from hosts.proxy_domains import get_service_domain_ip_rows, get_services_profile_index, suspended_profile_candidates
 
     profile_index = get_services_profile_index()
     direct_profile = profile_index.get("direct_profile") or None
@@ -214,7 +221,8 @@ def _build_catalog_part() -> _CatalogPart:
                 (str(domain), str(ip))
                 for domain, ip in (get_service_domain_ip_rows(service_name, profile_id) or [])
             )
-    return _CatalogPart(dns_profiles=dns_profiles, direct_profile=direct_profile, rows=rows)
+    return _CatalogPart(dns_profiles=dns_profiles, direct_profile=direct_profile, rows=rows,
+                        probe_candidates=suspended_profile_candidates())
 
 
 def _catalog_part(catalog_key: object) -> _CatalogPart:
@@ -270,6 +278,8 @@ def build_page_snapshot(
         ipv6_available=ipv6_available,
     )
 
+    from hosts.hosts import _waiting_for_relay
+    has_managed_selection = bool(block_keys) or _waiting_for_relay(hosts_text.splitlines())
     services: list[HostsServiceEntry] = []
     for group in plan.groups:
         category = str(group.title)
@@ -292,8 +302,15 @@ def build_page_snapshot(
                         saved=saved_selection.get(row.service_name),
                         ipv6_available=ipv6_available,
                     )
+            saved = saved_selection.get(row.service_name)
+            key = row.service_name, saved
+            waiting = bool(has_managed_selection and saved in profiles and catalog.probe_candidates.get(key)
+                           and not catalog.rows.get(key) and current in (None, saved))
+            if waiting:
+                current = saved
             services.append(
                 HostsServiceEntry(
+                    waiting=waiting,
                     name=row.service_name,
                     category=category,
                     icon_name=row.icon_name,
@@ -310,6 +327,7 @@ def build_page_snapshot(
         dns_profiles=catalog.dns_profiles,
         direct_profile=direct_profile,
         rows=catalog.rows,
+        probe_candidates=catalog.probe_candidates,
         blocks=tuple(blocks),
         ipv6_available=bool(ipv6_available),
         hosts_path=str(hosts_path),

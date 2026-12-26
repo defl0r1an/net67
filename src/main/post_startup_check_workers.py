@@ -30,6 +30,15 @@ def collect_startup_checks_payload(*, verbose_logging_enabled: bool) -> dict:
         "⏱ STARTUP",
     )
 
+    try:
+        from hosts.foreign_blocks import startup_notification
+
+        hosts_notice = startup_notification()
+        if hosts_notice:
+            notifications.append(hosts_notice)
+    except Exception as exc:
+        log(f"Не удалось проверить перенаправления в hosts: {exc}", "DEBUG")
+
     has_gdpi, gdpi_msg = check_goodbyedpi()
     if has_gdpi and gdpi_msg:
         notifications.append(

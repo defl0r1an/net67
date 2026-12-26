@@ -850,7 +850,7 @@ class HostsPage(BasePage):
             entry = draft.snapshot.service(service_name)
             if entry is None or not entry.profiles:
                 continue
-            rows = {profile: draft.snapshot.rows.get((service_name, profile), ()) for profile in entry.profiles}
+            rows = {profile: draft.snapshot.probe_rows(service_name, profile) for profile in entry.profiles}
             self._probing = service_name
             self._probe_progress = (0, 0)
             self._probe_runtime.start_qthread_worker(
@@ -1002,7 +1002,7 @@ class HostsPage(BasePage):
         else:
             block = snapshot.block(BLOCK_NET67)
             lines = block.count if block is not None else 0
-            services = sum(1 for entry in snapshot.services if entry.current)
+            services = sum(1 for entry in snapshot.services if entry.current and not entry.waiting)
             title = (
                 self._tr("page.hosts.summary.services", "Сервисов включено в hosts")
                 if services
@@ -1097,10 +1097,15 @@ class HostsPage(BasePage):
             probe = self._probe_results.get(entry.name) if can_probe and not probing else None
             # Рекомендация не подменяет выбранный профиль: иначе выключенный
             # сервис выглядел включённым. Во время проверки показываем её ход.
-            caption = state
+            waiting = entry.waiting and value == entry.current
+            if waiting:
+                note = self._tr("page.hosts.waiting.note", "Адреса временно убраны из hosts. Можно выбрать другой профиль.")
+            caption = self._tr("page.hosts.waiting", "Нет ответа") if waiting else state
             best = None
             marks: dict[str, tuple[str, str]] = {}
             accessible = f"{entry.name}: {state}" + (f", {writing_text}" if pending else "")
+            if waiting:
+                accessible += ". " + note
             if probing:
                 done, total = self._probe_progress
                 if entry.name != self._probing:

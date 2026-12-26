@@ -7,6 +7,9 @@ def describe_address_check(report) -> str:
     parts: list[str] = []
     if report.added:
         parts.append("Взяты свежие адреса: " + ", ".join(_short(name) for name in report.added) + ".")
+    if getattr(report, "released", ()):
+        parts.append("Для части имён DNS больше не использует посредника. Возвращены обычные адреса у сервисов "
+                     + ", ".join(_short(name) for name in report.released) + ".")
     if report.dropped:
         parts.append("Неработающие адреса убраны: " + ", ".join(_short(name) for name in report.dropped) + ".")
     if report.silent:

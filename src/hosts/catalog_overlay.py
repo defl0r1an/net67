@@ -32,7 +32,15 @@ from ipaddress import ip_address
 
 from hosts.catalog_repository import HostsCatalog
 
-__all__ = ["apply_overlay", "clean_overlay", "overlay_rows"]
+__all__ = ["LEFT_OUT", "apply_overlay", "clean_overlay", "overlay_rows"]
+
+# Строка набора «имя, LEFT_OUT»: имя профиля сейчас не пишется в hosts вовсе. Так движок
+# убирает имя, у которого молчат все посредники профиля: запись с мёртвым посредником не
+# открывает сайт, а ломает его (Twitch у владельца 2026-12-18: все три посредника Comss
+# не отвечали, gql.twitch.tv и usher.ttvnw.net стояли на них, видео не грузилось). Без
+# строки сайт идёт обычным DNS и обходом. Имя при этом остаётся в наборе, поэтому набор
+# по-прежнему покрывает все имена каталога.
+LEFT_OUT = "-"
 
 
 def _valid_ip(value: str) -> bool:
@@ -55,7 +63,7 @@ def clean_overlay(raw: object) -> dict:
                 if not isinstance(row, (list, tuple)) or len(row) != 2:
                     continue
                 host, address = str(row[0]).strip().lower(), str(row[1]).strip().lower()
-                if host and _valid_ip(address) and [host, address] not in pairs:
+                if host and (_valid_ip(address) or address == LEFT_OUT) and [host, address] not in pairs:
                     pairs.append([host, address])
             if pairs:
                 kept[str(profile_id)] = pairs
@@ -121,6 +129,8 @@ def _replace_profile(
         lanes[key].append(lane)
     wanted: dict[str, list[str]] = {}
     for host, address in rows:
+        if address == LEFT_OUT:
+            continue
         wanted.setdefault(host.casefold(), []).append(address)
     for key, addresses in wanted.items():
         for position, address in enumerate(addresses):
@@ -136,6 +146,7 @@ def apply_overlay(catalog: HostsCatalog, overlay: object) -> HostsCatalog:
     if not data["services"] or not catalog.content_sha256 or data["catalog"] != catalog.content_sha256:
         return catalog
     entries = {name: list(items) for name, items in catalog.service_entries.items()}
+    suspended = {}
     changed = False
     for service_id, profiles in data["services"].items():
         name = catalog.service_name_by_id.get(service_id)
@@ -149,6 +160,13 @@ def apply_overlay(catalog: HostsCatalog, overlay: object) -> HostsCatalog:
             # Набор обязан покрывать те же имена, что каталог: иначе профиль перестал бы быть полным.
             if sorted({host for host, _address in rows}) != sorted(_catalog_hosts(entries[name], index)):
                 continue
+            omitted = frozenset(host for host, address in rows if address == LEFT_OUT)
+            if omitted:
+                suspended[name, profile_id] = omitted
+                # Оставляем кандидатов для повторной пробы. В файл они не попадут:
+                # при записи исключаем именно эти имена и только у этого профиля.
+                rows.extend((host.casefold(), values[index]) for host, values in entries[name]
+                            if host.casefold() in omitted and index < len(values) and values[index])
             entries[name] = _replace_profile(entries[name], index, len(catalog.dns_profiles), rows)
             changed = True
     if not changed:
@@ -156,4 +174,4 @@ def apply_overlay(catalog: HostsCatalog, overlay: object) -> HostsCatalog:
     services = {
         name: {host: list(values) for host, values in items} for name, items in entries.items()
     }
-    return replace(catalog, service_entries=entries, services=services)
+    return replace(catalog, service_entries=entries, services=services, suspended_domains=suspended)

@@ -14,7 +14,7 @@ from unittest.mock import patch
 from hosts import address_engine as engine
 from hosts import address_probe as probe_module
 from hosts.address_probe import ALIVE, DEAD, UNKNOWN, Probe
-from hosts.catalog_overlay import apply_overlay, clean_overlay
+from hosts.catalog_overlay import LEFT_OUT, apply_overlay, clean_overlay
 from hosts.catalog_repository import HOSTS_PROFILE_ID, HostsCatalog
 from utils.probe_gate import Why
 
@@ -312,6 +312,77 @@ class EngineTests(unittest.TestCase):
         # Посредник один на все имена сервиса: проба на адрес, а не на каждое имя.
         self.assertEqual(len(asked), 2)
 
+    def test_relay_that_does_not_connect_leaves_hosts_and_the_others_carry_the_name(self) -> None:
+        """Twitch у владельца 2026-12-18: посредники Comss умерли, а строки с ними остались в hosts."""
+        catalog = _catalog(
+            dns_chatgpt=("ChatGPT", "relay", [("chatgpt.com", "5.5.5.1"), ("chatgpt.com", "5.5.5.2"), ("api.openai.com", "5.5.5.1"), ("api.openai.com", "5.5.5.2")])
+        )
+        verdicts = {"5.5.5.1": Probe(DEAD), "5.5.5.2": Probe(ALIVE, 40.0)}
+
+        overlay, report, _asked = _check(catalog, {"ChatGPT": "relay"}, verdicts, relays={"5.5.5.1", "5.5.5.2"}, strict=False)
+
+        self.assertEqual(_rows(overlay, "dns.chatgpt", "relay"), [("chatgpt.com", "5.5.5.2"), ("api.openai.com", "5.5.5.2")])
+        self.assertEqual(report.dropped, {"ChatGPT": ("5.5.5.1",)})
+
+    def test_name_whose_relays_are_all_dead_is_left_out_of_hosts(self) -> None:
+        """Все посредники имени молчат, а сеть есть: имя не пишется вовсе — сайт идёт обычным DNS и обходом."""
+        catalog = _catalog(
+            dns_twitch=("Twitch", "relay", [(host, address) for host in ("gql.twitch.tv", "usher.ttvnw.net") for address in ("5.5.5.1", "5.5.5.2", "5.5.5.3")])
+        )
+        verdicts = {address: Probe(DEAD) for address in ("5.5.5.1", "5.5.5.2", "5.5.5.3")}
+
+        overlay, report, _asked = _check(catalog, {"Twitch": "relay"}, verdicts, relays={"5.5.5.1", "5.5.5.2", "5.5.5.3"}, strict=False)
+
+        self.assertEqual(_rows(overlay, "dns.twitch", "relay"), [("gql.twitch.tv", LEFT_OUT), ("usher.ttvnw.net", LEFT_OUT)])
+        self.assertTrue(report.changed)
+        self.assertIn("Twitch", report.dropped)
+        # Набор принимается каталогом, и в hosts по этим именам не идёт ни одной строки.
+        applied = apply_overlay(catalog, overlay)
+        from hosts import proxy_domains
+        with patch("hosts.proxy_domains._load_catalog", return_value=applied):
+            self.assertEqual(proxy_domains.get_service_domain_ip_rows("Twitch", "relay"), [])
+            self.assertEqual(proxy_domains.get_service_available_dns_profiles("Twitch"), ["relay"])
+        # Без связи — ничего не трогается.
+        offline, _report, _asked = _check(catalog, {"Twitch": "relay"}, verdicts, relays={"5.5.5.1", "5.5.5.2", "5.5.5.3"}, network=False)
+        self.assertIsNone(offline)
+
+    def test_left_out_name_comes_back_when_its_relay_answers_again(self) -> None:
+        catalog = _catalog(
+            dns_twitch=("Twitch", "relay", [(host, address) for host in ("gql.twitch.tv", "usher.ttvnw.net") for address in ("5.5.5.1", "5.5.5.2")])
+        )
+        relays = {"5.5.5.1", "5.5.5.2"}
+        dead = {address: Probe(DEAD) for address in relays}
+        left, _report, _asked = _check(catalog, {"Twitch": "relay"}, dead, relays=relays, strict=False)
+        self.assertEqual(clean_overlay(left)["services"], left["services"])
+
+        alive = {"5.5.5.1": Probe(ALIVE, 30.0), "5.5.5.2": Probe(DEAD)}
+        back, report, asked = _check(catalog, {"Twitch": "relay"}, alive, relays=relays, previous=left, why=Why.SCHEDULE)
+
+        self.assertIsNotNone(back)
+        self.assertEqual(_rows(back, "dns.twitch", "relay"), [("gql.twitch.tv", "5.5.5.1"), ("usher.ttvnw.net", "5.5.5.1")])
+        self.assertIn("5.5.5.1", {address for address, _host, _front in asked})
+
+    def test_name_with_a_single_dead_relay_is_checked_and_left_out(self) -> None:
+        """Spotify 2026-12-18: every name on one relay 217.60.179.6 that did not answer; a single relay was never probed."""
+        catalog = _catalog(dns_spotify=("Spotify", "relay", [("open.spotify.com", "5.5.5.9"), ("i.scdn.co", "5.5.5.9")]))
+
+        overlay, report, asked = _check(catalog, {"Spotify": "relay"}, {"5.5.5.9": Probe(DEAD)}, relays={"5.5.5.9"}, strict=False)
+
+        self.assertIn("5.5.5.9", {address for address, _host, _front in asked})
+        self.assertEqual(_rows(overlay, "dns.spotify", "relay"), [("open.spotify.com", LEFT_OUT), ("i.scdn.co", LEFT_OUT)])
+
+    def test_relay_silent_on_the_hello_twice_leaves_hosts(self) -> None:
+        """Tailscale 2026-12-19: GeoHide 193.233.112.67 took the connection and never answered the hello; «unknown»
+        kept it in hosts forever and Tailscale hung on «Starting…». The first time is a suspicion, the second a verdict."""
+        catalog = _catalog(dns_ts=("Tailscale", "relay", [("controlplane.tailscale.com", "5.5.5.1"), ("controlplane.tailscale.com", "5.5.5.2")]))
+        relays = {"5.5.5.1", "5.5.5.2"}
+        silent = {address: Probe(UNKNOWN) for address in relays}
+
+        first, report, _asked = _check(catalog, {"Tailscale": "relay"}, silent, relays=relays, strict=False)
+        self.assertNotIn("Tailscale", report.dropped)
+        second, report, _asked = _check(catalog, {"Tailscale": "relay"}, silent, relays=relays, strict=False, previous=first)
+        self.assertEqual(_rows(second, "dns.ts", "relay"), [("controlplane.tailscale.com", LEFT_OUT)])
+
     def test_dns_profile_rows_that_are_not_relays_are_left_alone(self) -> None:
         """В профиле DNS рядом с посредником лежат обычные адреса сайтов (почта, внутренние серверы):
         на стенде 2026-10-13 их пробы дали сотню ложных «мёртв»."""
@@ -321,7 +392,8 @@ class EngineTests(unittest.TestCase):
 
         overlay, report, asked = _check(catalog, {"Naukri": "relay"}, {"8.8.1.1": Probe(DEAD)}, relays={"5.5.5.1"})
 
-        self.assertEqual(asked, [])
+        # only the relay is probed (a single relay too, 2026-12-18), never the site addresses next to it
+        self.assertEqual(asked, [("5.5.5.1", "naukri.com", "")])
         self.assertEqual(overlay["services"], {})
         self.assertFalse(report.changed)
 
@@ -707,6 +779,37 @@ class ProfileServerTests(unittest.TestCase):
         self.assertNotIn("9.9.9.9", {address for address, _host, _front in asked})
         self.assertNotIn("9.9.9.9", {address for _host, address in _rows(overlay, "dns.gemini", "relay")} if overlay["services"] else set())
 
+    def test_name_the_profile_no_longer_proxies_follows_the_dns_and_leaves_hosts(self) -> None:
+        # Comss 2026-12-18: gql.twitch.tv answered with Twitch's own address, hosts still had the old relays
+        answers = {"gemini.google.com": ["9.9.9.1"], "aistudio.google.com": ["9.9.9.2"], "bard.google.com": []}
+        verdicts = {"5.5.5.1": Probe(ALIVE, 20.0), "5.5.5.2": Probe(ALIVE, 25.0)}
+
+        overlay, report, asked = _check(GEMINI, {"Gemini AI": "relay"}, verdicts, relays=OLD_RELAYS, profile_answers=answers)
+
+        self.assertEqual(_rows(overlay, "dns.gemini", "relay"), [(host, LEFT_OUT) for host in GEMINI_HOSTS])
+        self.assertEqual(report.released, ("Gemini AI",))
+        self.assertNotIn("9.9.9.1", {address for address, _host, _front in asked})
+        self.assertIn("Возвращены обычные адреса у сервисов Gemini AI", __import__("hosts.commands", fromlist=["x"]).describe_address_check(report))
+
+    def test_scheduled_check_notices_a_name_the_profile_released(self) -> None:
+        # each name gets its own site address (one address for three names would be a new relay)
+        answers = {host: [f"9.9.9.{index}"] for index, host in enumerate(GEMINI_HOSTS, 1)}
+        verdicts = {"5.5.5.1": Probe(ALIVE, 20.0), "5.5.5.2": Probe(ALIVE, 25.0)}
+
+        overlay, report, _asked = _check(
+            GEMINI, {"Gemini AI": "relay"}, verdicts, relays=OLD_RELAYS, profile_answers=answers, why=Why.SCHEDULE
+        )
+
+        self.assertIsNotNone(overlay)
+        self.assertEqual(_rows(overlay, "dns.gemini", "relay"), [(host, LEFT_OUT) for host in GEMINI_HOSTS])
+
+    def test_loopback_and_private_dns_answers_do_not_replace_a_relay(self) -> None:
+        answers = {host: ["127.0.0.1", "192.168.10.1", "0.0.0.0", "fe80::1"] for host in GEMINI_HOSTS}
+        live = {address: Probe(ALIVE, 20.0) for address in OLD_RELAYS}
+        overlay, report, _ = _check(GEMINI, {"Gemini AI": "relay"}, live, relays=OLD_RELAYS, profile_answers=answers)
+        self.assertFalse(report.changed)
+        self.assertEqual(overlay["services"], {})
+
     def test_silent_profile_server_changes_nothing(self) -> None:
         verdicts = {"5.5.5.1": Probe(ALIVE, 20.0), "5.5.5.2": Probe(ALIVE, 25.0)}
 
@@ -771,6 +874,103 @@ class ScheduledCheckTests(unittest.TestCase):
         self.assertIn("1.1.1.2", {address for address, _host, _front in asked})
         self.assertIn("www.youtube.com", _check.resolved)
         self.assertEqual(_rows(overlay)[0], ("www.youtube.com", "1.1.1.2"))
+
+
+class SuspendedSelectionTests(unittest.TestCase):
+    def test_roundtrip_does_not_remove_the_profile_or_resurrect_a_deleted_block(self):
+        from hosts import hosts, proxy_domains
+        from hosts.page_snapshot import build_page_snapshot
+
+        choice = {"Twitch": "relay"}
+        original = _catalog(dns_twitch=("Twitch", "relay", [("gql.twitch.tv", "5.5.5.1")]))
+        overlay, _, _ = _check(original, choice, {"5.5.5.1": Probe(DEAD)}, relays={"5.5.5.1"}, strict=False)
+        suspended = apply_overlay(original, overlay)
+        manager = hosts.HostsManager()
+        manager.is_hosts_file_accessible = lambda: True
+        foreign = "0.0.0.0 untouched.example\n"
+        data = [foreign]
+
+        def snapshot():
+            return build_page_snapshot(hosts_text=data[-1], hosts_path="", hosts_exists=True, readable=True,
+                                       read_only=False, ipv6_available=True, saved_selection=choice)
+
+        with (
+            patch.object(hosts, "safe_read_hosts_file", side_effect=lambda: data[-1]),
+            patch.object(hosts, "safe_write_hosts_file", side_effect=lambda text: data.append(text) or True),
+            patch.object(hosts, "is_ipv6_available", return_value=True),
+            patch.object(proxy_domains, "_CACHE_PROFILE_INDEX", None),
+            patch.object(proxy_domains, "_load_catalog", return_value=original) as catalog,
+            patch.object(hosts, "_rows_from_fallback_profile", side_effect=AssertionError),
+        ):
+            self.assertTrue(manager.apply_service_dns_selections(choice))
+            self.assertIn("gql.twitch.tv", data[-1])
+            catalog.return_value = suspended
+            self.assertTrue(manager.refresh_applied_service_selection(choice, has_saved_selection=True)[0])
+            self.assertNotIn("gql.twitch.tv", data[-1])
+            self.assertIn("net67:waiting-for-relay", data[-1])
+            page = snapshot()
+            self.assertTrue(page.service("Twitch").waiting)
+            self.assertEqual(page.service("Twitch").current, "relay")
+            self.assertEqual(page.probe_rows("Twitch", "relay"), (("gql.twitch.tv", "5.5.5.1"),))
+            self.assertEqual(page.rows["Twitch", "relay"], ())
+            self.assertTrue(manager.add_domain_ip_entry("manual.example", "8.8.8.8"))
+            catalog.return_value = original
+            self.assertTrue(manager.refresh_applied_service_selection(choice, has_saved_selection=True)[0])
+            self.assertIn("gql.twitch.tv", data[-1])
+            self.assertNotIn("net67:waiting-for-relay", data[-1])
+            self.assertIn("manual.example", data[-1])
+            self.assertIn(foreign, data[-1])
+            data.append(foreign)
+            catalog.return_value = suspended
+            self.assertIsNone(snapshot().service("Twitch").current)
+            catalog.return_value = original
+            self.assertFalse(manager.refresh_applied_service_selection(choice, has_saved_selection=True)[0])
+            self.assertEqual(data[-1], foreign)
+
+
+class UnreachableSignalTests(unittest.TestCase):
+    """Оркестратор увидел, что адрес из hosts не принимает соединение (владелец 2026-12-18, Twitch)."""
+
+    HOSTS = (
+        "127.0.0.1 localhost\n"
+        "# >>> net67:hosts managed begin >>>\n"
+        "103.137.248.145 gql.twitch.tv\n"
+        "91.132.224.167 gql.twitch.tv\n"
+        "103.137.248.145 usher.ttvnw.net\n"
+        "1.2.3.4 other.example\n"
+        "# <<< net67:hosts managed end <<<\n"
+    )
+
+    def test_names_on_address_come_from_the_net67_block(self) -> None:
+        from hosts import commands
+
+        with patch("hosts.hosts.safe_read_hosts_file", return_value=self.HOSTS):
+            self.assertEqual(commands.names_on_address("103.137.248.145"), ["gql.twitch.tv", "usher.ttvnw.net"])
+            self.assertEqual(commands.names_on_address("9.9.9.9"), [])
+
+    def test_disabled_feature_never_starts_background_probes(self) -> None:
+        from hosts import commands
+        with patch.object(commands, "smart_addresses_enabled", return_value=False), \
+             patch.object(commands, "check_addresses") as checked:
+            self.assertFalse(commands.recheck_after_unreachable("103.137.248.145"))
+            checked.assert_not_called()
+
+    def test_signal_rechecks_only_the_services_on_that_address(self) -> None:
+        from hosts import commands
+
+        rows = {"Twitch": [("gql.twitch.tv", "103.137.248.145")], "Other": [("other.example", "1.2.3.4")]}
+        from types import SimpleNamespace
+        with patch.object(commands, "smart_addresses_enabled", return_value=True), \
+             patch("hosts.hosts.safe_read_hosts_file", return_value=self.HOSTS), \
+             patch.object(commands, "load_user_selection", return_value={"Twitch": "comss", "Other": "comss"}), \
+             patch("hosts.hosts._build_service_selection_rows", side_effect=lambda sel: (rows[next(iter(sel))], True)), \
+             patch.object(commands, "check_addresses", return_value=SimpleNamespace(network=True, changed=True)) as checked, \
+             patch.object(commands, "refresh_applied_selection") as refresh, \
+             patch("utils.probe_gate.user_run_active", return_value=False):
+            self.assertTrue(commands.recheck_after_unreachable("103.137.248.145"))
+            checked.assert_called_once_with(why=Why.SIGNAL, recheck={"Twitch"}, fresh=True)
+            refresh.assert_called_once()
+            self.assertFalse(commands.recheck_after_unreachable("9.9.9.9"))
 
 
 class CommandTests(unittest.TestCase):

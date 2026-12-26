@@ -70,8 +70,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from hosts.address_probe import ALIVE, DEAD, UNKNOWN, Probe
+from hosts.engine_verdicts import is_condemned
 from hosts.address_scan import neighbours
-from hosts.catalog_overlay import clean_overlay
+from hosts.catalog_overlay import LEFT_OUT, clean_overlay
 from hosts.catalog_repository import HOSTS_PROFILE_ID, HostsCatalog
 from utils.probe_gate import Why, may_search
 
@@ -139,6 +140,8 @@ class EngineReport:
     added: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # Сервисы, у которых не ответил ни один адрес какого-то имени: оставлены адреса каталога.
     silent: tuple[str, ...] = ()
+    # Сервисы, у которых DNS-сервер профиля больше не ведёт имя через посредника: имя ушло из hosts.
+    released: tuple[str, ...] = ()
     checked_at: str = ""
 
 
@@ -263,15 +266,20 @@ def check_selection(
     if not selected:
         return None, EngineReport()
     strict = why == Why.USER
-    fresh_relays = _ask_profile_servers(plans, profile_resolve, relay_set, ipv6)
+    fresh_relays, released = _ask_profile_servers(plans, profile_resolve, relay_set, ipv6)
 
     def _checked(plan: _Plan, addresses: list[str], address: str) -> bool:
         """Проверять ли адрес. Без паспорта — только там, где есть из чего выбирать первого."""
         if _is_v6(address) and not ipv6:
             return False
         if plan.passport is None:
+            if plan.profile_id != HOSTS_PROFILE_ID:
+                # Профиль DNS: посредник проверяется всегда, и у имени с одним посредником тоже — мёртвый
+                # единственный посредник ломает имя совсем (Spotify у владельца 2026-12-18: все имена на одном
+                # 217.60.179.6, тот не отвечал, open.spotify.com висел 12 с). Адреса сайтов не проверяются.
+                return address in relay_set
             rivals = [other for other in addresses if _is_v6(other) == _is_v6(address)]
-            if len(rivals) < 2 or (plan.profile_id != HOSTS_PROFILE_ID and address not in relay_set):
+            if len(rivals) < 2:
                 return False
         return True
 
@@ -284,17 +292,26 @@ def check_selection(
         } if same_catalog else {}
         firsts: dict[tuple[str, str, str, str], tuple[str, str, str]] = {}
         owner: dict[tuple[str, str, str, str], str] = {}
+        revive: set[tuple[str, str, str, str]] = set()
         for plan in plans:
             rows = written.get((plan.service_id, plan.profile_id))
             current = _by_host([(str(host), str(address)) for host, address in rows]) if rows else plan.hosts
             for host, addresses in current.items():
+                left_out = addresses == [LEFT_OUT]
+                if left_out:
+                    # Имя убрано, потому что молчали все посредники: проверяется первый из каталога,
+                    # ответит — имя вернётся в hosts.
+                    addresses = plan.hosts.get(host, [])
                 first = next((address for address in addresses if _checked(plan, plan.hosts.get(host, addresses), address)), "")
                 if first:
                     key = plan.key(host, first)
                     firsts.setdefault(key, (first, host, plan.front_for(first)))
                     owner.setdefault(key, plan.service_id)
+                    if left_out:
+                        revive.add(key)
         light = _probe_all(firsts, probe)
-        troubled = {owner[key] for key, found in light.items() if found.verdict == DEAD}
+        troubled = {owner[key] for key, found in light.items() if found.verdict == DEAD and key not in revive}
+        troubled.update(owner[key] for key in revive if key in light and light[key].verdict == ALIVE)
         # Сервер профиля отдаёт посредник, которого в hosts нет: тоже беда, даже если старый ещё отвечает.
         for plan in plans:
             rows = written.get((plan.service_id, plan.profile_id))
@@ -304,6 +321,9 @@ def check_selection(
                 for host in plan.hosts
                 for address in fresh_relays.get((plan.profile_id, host), ())
             ):
+                troubled.add(plan.service_id)
+            # Сервер профиля больше не ведёт имя через посредника, а в hosts оно ещё стоит.
+            if any((plan.profile_id, host) in released and current.get(host) != [LEFT_OUT] for host in plan.hosts):
                 troubled.add(plan.service_id)
         if not troubled:
             # Браузер получает живой адрес: менять нечего, искать незачем.
@@ -415,6 +435,7 @@ def check_selection(
     dropped: dict[str, set[str]] = {}
     added: dict[str, set[str]] = {}
     silent: list[str] = []
+    released_names: dict[str, set[str]] = {}
     for index, plan in enumerate(plans):
         full = plan.passport is not None
         result: list[list[str]] = []
@@ -461,6 +482,33 @@ def check_selection(
                     for address in addresses
                     if address in relay_set and address not in handed and address not in doomed
                 )
+            if not full and (plan.profile_id, host) in released:
+                # Сервер профиля больше не ведёт это имя через посредника: его посредники уходят из hosts.
+                doomed.extend(address for address in addresses if address in relay_set and address not in doomed)
+                released_names.setdefault(plan.service_name, set()).add(host)
+            if not full:
+                # Профиль DNS: посредник, который не соединяется, когда сеть работает (до этого места
+                # доходит только проверка, где сеть есть), не открывает сайт, а ломает его — Chrome
+                # берёт первую строку имени. Он уходит из hosts; вернётся, когда снова ответит.
+                doomed.extend(
+                    address
+                    for address in addresses
+                    if address in relay_set
+                    and address not in doomed
+                    and (probed := verdicts.get(plan.key(host, address))) is not None
+                    and probed.verdict == DEAD
+                )
+                # Посредник, который соединение принимает, а на приветствие с именем сервиса молчит две проверки
+                # подряд, этот сервис не открывает: проба идёт через обход, и живой посредник ответил бы. Первый
+                # раз он только под подозрением (GeoHide 193.233.112.67 у controlplane.tailscale.com, 2026-12-19:
+                # «неизвестно» оставляло его в hosts навсегда, Tailscale висел на «Starting…»)
+                for address in addresses:
+                    probed = verdicts.get(plan.key(host, address))
+                    if address in relay_set and address not in doomed and probed is not None and probed.verdict == UNKNOWN:
+                        if address in suspects_before:
+                            doomed.append(address)
+                        else:
+                            doubted.append(address)
             if full:
                 # Адрес IPv4 считается мёртвым, только когда рядом отвечает другой IPv4. Не ответил ни
                 # один — значит, слепа проба (ей мешает обход, антивирус, сбой связи), а не умерли все
@@ -484,7 +532,7 @@ def check_selection(
             suspects_after.update(doubted)
             # Имя не остаётся без адреса, которым этот компьютер может пользоваться.
             usable = [address for address, _rank in ranked if address not in doomed and (ipv6 or not _is_v6(address))]
-            if not usable:
+            if not usable and full:
                 doomed = []
             ranked = [(address, rank) for address, rank in ranked if address not in unwritten]
             before_rows = [address for row_host, address in remembered.get((plan.service_id, plan.profile_id), ()) if row_host == host]
@@ -501,6 +549,9 @@ def check_selection(
             if newly:
                 added.setdefault(plan.service_name, set()).update(newly)
             result.extend([host, address] for address in ordered)
+            if not ordered and not full:
+                # Молчат все посредники имени: имя не пишется вовсе, сайт идёт обычным DNS и обходом.
+                result.append([host, LEFT_OUT])
             if full and plan.passport.fresh:
                 # Копилка: живые находки от быстрой к медленной; заминка не выбрасывает адрес,
                 # явный отказ — выбрасывает. Адреса другого вида (IPv6 без IPv6) ждут своего часа.
@@ -549,6 +600,7 @@ def check_selection(
         dropped={name: tuple(sorted(items)) for name, items in dropped.items()},
         added={name: tuple(sorted(items)) for name, items in added.items()},
         silent=tuple(silent),
+        released=tuple(sorted(released_names)),
         checked_at=checked_at,
     )
     return after, report
@@ -559,14 +611,18 @@ def _ask_profile_servers(
     profile_resolve: Callable[[str, str, bool], list[str] | None] | None,
     relay_set: set[str],
     ipv6: bool,
-) -> dict[tuple[str, str], list[str]]:
-    """(профиль, имя) → посредники, которые сервер профиля отдаёт сейчас. Пусто — спросить нечего.
+) -> tuple[dict[tuple[str, str], list[str]], set[tuple[str, str]]]:
+    """((профиль, имя) → посредники, которые сервер профиля отдаёт сейчас; имена, которые сервер профиля
+    больше не ведёт через посредника).
 
     Посредником считается адрес, известный каталогу как посредник, или отданный
-    сервером сразу ``RELAY_MIN_NAMES`` разным именам этого профиля.
+    сервером сразу ``RELAY_MIN_NAMES`` разным именам этого профиля. Сервер ответил, но без
+    посредника (настоящий адрес сайта или пусто) — профиль это имя больше не ведёт: hosts идёт
+    за DNS, как если бы этот DNS стоял в системе (владелец 2026-12-18: Comss отдаёт для
+    gql.twitch.tv адрес самого Twitch, а в hosts стояли его прежние посредники).
     """
     if profile_resolve is None:
-        return {}
+        return {}, set()
     asked = list(
         dict.fromkeys(
             (plan.profile_id, host)
@@ -576,14 +632,28 @@ def _ask_profile_servers(
         )
     )
     if not asked:
-        return {}
+        return {}, set()
 
     def _answer(item: tuple[str, str]) -> list[str] | None:
         try:
             answer = profile_resolve(item[0], item[1], ipv6)
         except Exception:
             return None
-        return None if answer is None else [str(address).strip().lower() for address in answer]
+        if answer is None:
+            return None
+        # DNS может подставить заглушку, например 127.0.0.1 для всех имён сразу.
+        # Такой ответ не доказывает ни смену посредника, ни отказ от него.
+        from ipaddress import ip_address
+
+        public = []
+        for raw in answer:
+            try:
+                address = ip_address(str(raw).strip())
+            except ValueError:
+                continue
+            if address.is_global and not address.is_multicast and "%" not in str(address):
+                public.append(str(address))
+        return public if public or not answer else None
 
     with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(asked)), thread_name_prefix="hosts-engine-profile-dns") as pool:
         answers = dict(zip(asked, pool.map(_answer, asked)))
@@ -592,16 +662,21 @@ def _ask_profile_servers(
         for address in answer or ():
             names_by_address.setdefault((profile_id, address), set()).add(host)
     result: dict[tuple[str, str], list[str]] = {}
+    released: set[tuple[str, str]] = set()
     for (profile_id, host), answer in answers.items():
+        if answer is None:
+            continue
         relays = [
             address
-            for address in answer or ()
-            if (ipv6 or not _is_v6(address))
-            and (address in relay_set or len(names_by_address[(profile_id, address)]) >= RELAY_MIN_NAMES)
+            for address in answer
+            if address in relay_set or len(names_by_address[(profile_id, address)]) >= RELAY_MIN_NAMES
         ]
-        if relays:
-            result[(profile_id, host)] = relays
-    return result
+        usable = [address for address in relays if ipv6 or not _is_v6(address)]
+        if usable:
+            result[(profile_id, host)] = usable
+        elif not relays:
+            released.add((profile_id, host))
+    return result, released
 
 
 def _probe_all(
@@ -614,7 +689,11 @@ def _probe_all(
 
     def _gated(address: str, host: str, front: str) -> Probe:
         with gates[address]:
-            return probe(address, host, front)
+            found = probe(address, host, front)
+        if found.verdict == UNKNOWN and is_condemned(address, host):
+            # «на приветствие нет ответа» + приговор оркестратора (десятки стратегий без ответа): мёртв
+            return Probe(DEAD, reason="оркестратор: ни одна стратегия обхода не получила ответа")
+        return found
 
     with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(units)), thread_name_prefix="hosts-engine") as pool:
         futures = {key: pool.submit(_gated, *unit) for key, unit in units.items()}

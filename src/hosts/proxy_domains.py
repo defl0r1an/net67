@@ -60,6 +60,8 @@ class HostsCatalog:
     #: другие страницы. Переименуешь сам сервис — у всех, кто его включал,
     #: он молча выпадет из hosts. Надпись отделена от имени ради этого.
     service_titles: dict[str, str] = field(default_factory=dict)
+    # Когда все посредники замолчали, значок профиля остаётся для повторной проверки.
+    suspended_domains: dict[tuple[str, str], frozenset[str]] = field(default_factory=dict)
 
     service_id_by_name: dict[str, str] = field(default_factory=dict)
     service_name_by_id: dict[str, str] = field(default_factory=dict)
@@ -905,7 +907,19 @@ def get_service_domains(service_name: str) -> dict[str, str]:
 def get_service_domain_ip_rows(service_name: str, profile_name: str) -> list[tuple[str, str]]:
     cat = _load_catalog()
     profile_id = _clean_str(profile_name)
-    return _get_complete_profile_rows(cat, service_name, profile_id)
+    rows = _get_complete_profile_rows(cat, service_name, profile_id)
+    omitted = cat.suspended_domains.get((service_name, profile_id), ())
+    return [(domain, ip) for domain, ip in rows if domain.casefold() not in omitted]
+
+
+def suspended_domains(service_name: str, profile_id: str) -> frozenset[str]:
+    return _load_catalog().suspended_domains.get((service_name, profile_id), frozenset())
+
+
+def suspended_profile_candidates() -> dict[tuple[str, str], tuple[tuple[str, str], ...]]:
+    """Убрали адреса из файла, но кнопке проверки по-прежнему нужны сами кандидаты."""
+    cat = _load_catalog()
+    return {key: tuple(_get_complete_profile_rows(cat, *key)) for key in cat.suspended_domains}
 
 
 def _get_complete_profile_rows(cat: HostsCatalog, service_name: str, profile_id: str) -> list[tuple[str, str]]:
