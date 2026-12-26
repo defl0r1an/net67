@@ -94,7 +94,7 @@ Name: "startmenuicon"; Description: "Создать ярлык в меню «П�
 ; Один такой запуск, и установщик разослал бы двадцати менеджерам чужой
 ; settings.json поверх их собственного.
 Source: "{#SourceDir}\*"; DestDir: "{app}"; \
-  Excludes: "_internal,_internal\*,logs\*,tmp\*,settings\*,lists\user\*,presets\winws1\*,presets\winws2\*,user\dnscrypt\*"; \
+  Excludes: "_internal,_internal\*,logs\*,tmp\*,settings\*,lists\user\*,presets\winws1\*,presets\winws2\*,user\dnscrypt\*,user\orchestra\*"; \
   Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; Рабочая версия остаётся на месте до проверки полной распаковки.

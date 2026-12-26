@@ -28,6 +28,8 @@ PRIVATE_FILES = (
     "HANDOVER.md",
     "CLAUDE.md",
     "AGENTS.md",
+    "user/orchestra/orchestra.sqlite",
+    "user/orchestra/events.jsonl",
     "src/config/build_info.py",
     "src/config/_build_secrets.py",
 )

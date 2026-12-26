@@ -105,9 +105,12 @@ class UserDataSurvivesUpgradeTests(unittest.TestCase):
         r"settings",
     )
 
+    # Для этих данных установщику не нужно выдавать права всем пользователям.
+    LOCAL_ONLY = (r"user\dnscrypt", r"user\orchestra")
+
     def test_protected_folders_are_not_deleted(self) -> None:
         block = _section("InstallDelete")
-        for path in self.PROTECTED:
+        for path in self.PROTECTED + self.LOCAL_ONLY:
             self.assertNotIn(path, block, f"обновление стирает {path}")
 
     def test_internal_is_replaced_wholesale(self) -> None:
@@ -158,9 +161,9 @@ class AdminAndLaunchTests(unittest.TestCase):
         excludes = re.search(r'Excludes:\s*"([^"]+)"', block)
 
         self.assertIsNotNone(excludes, "в [Files] нет списка исключений")
-        listed = excludes.group(1)
-        for path in UserDataSurvivesUpgradeTests.PROTECTED:
-            self.assertIn(path, listed, f"{path} попадёт в установщик")
+        listed = {entry.strip() for entry in excludes.group(1).split(",")}
+        for path in UserDataSurvivesUpgradeTests.PROTECTED + UserDataSurvivesUpgradeTests.LOCAL_ONLY:
+            self.assertIn(path + r"\*", listed, f"{path} попадёт в установщик")
 
 
 if __name__ == "__main__":
