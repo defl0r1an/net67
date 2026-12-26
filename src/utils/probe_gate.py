@@ -17,7 +17,7 @@
 2. **По расписанию** (``Why.SCHEDULE``). Без повода трогается только то, чем
    человек пользуется сейчас (у hosts — первый записанный адрес имени), и
    не чаще интервала своего вида. Время прошлой плановой проверки хранится в
-   настройках, поэтому перезапуск программы не повторяет её. Фоновая
+   настройках. Отдельно можно включить проверку hosts при запуске. Фоновая
    проверка идёт одна за раз (``try_background``).
 3. **По сигналу беды** (``Why.SIGNAL``). Плановая проверка увидела, что
    текущее не работает, — только тогда разрешён поиск замены: свежие адреса
@@ -40,6 +40,7 @@ from enum import StrEnum
 
 __all__ = [
     "HOSTS_ADDRESSES",
+    "HOSTS_TEMPORARY",
     "BackgroundKind",
     "BackgroundPermit",
     "Why",
@@ -77,6 +78,8 @@ class BackgroundKind:
 # Адреса включённых сервисов hosts (hosts.address_engine): программа живёт в трее
 # сутками, а адрес может перестать отвечать в любой день.
 HOSTS_ADDRESSES = BackgroundKind("hosts_addresses", 6 * 3600.0, retry_after_s=1800.0)
+HOSTS_TEMPORARY = BackgroundKind("hosts_temporary", 1800.0)
+
 
 def may_search(why: Why) -> bool:
     """Можно ли искать замену (DNS, запас, соседние адреса), а не только проверить текущее."""
@@ -172,6 +175,8 @@ class BackgroundPermit:
 def try_background(
     kind: BackgroundKind,
     *,
+    at_start: bool = False,
+    why: Why = Why.SCHEDULE,
     clock: Callable[[], float] = time.time,
     last_run: Callable[[str], float] = _stored_last_run,
     store_last_run: Callable[[str, float], None] = _store_last_run,
@@ -181,8 +186,11 @@ def try_background(
     Нельзя, когда идёт прогон по кнопке, когда уже идёт другая фоновая
     проверка и когда прошлая плановая была меньше ``min_interval_s`` назад.
     Быстрые проверки отмечаются при выдаче разрешения. Долгие с ``retry_after_s``
-    отмечают попытку при выдаче, а завершение — вызовом ``complete()``.
+    отмечают завершение отдельно. Сигнал движка занимает ту же очередь,
+    но ни на время плановой проверки, ни на её расписание не влияет.
     """
+    if why not in (Why.SCHEDULE, Why.SIGNAL):
+        raise ValueError("Для ручного запуска используйте user_run")
     if user_run_active():
         return None
     if not _BACKGROUND.acquire(blocking=False):
@@ -190,15 +198,19 @@ def try_background(
     if user_run_active():
         _BACKGROUND.release()
         return None
+    if why == Why.SIGNAL:
+        return BackgroundPermit(kind, Why.SIGNAL)
     try:
         now = clock()
         previous = last_run(kind.key)
-        if previous > 0 and now < previous + kind.min_interval_s:
+        attempt = last_run(kind.attempt_key) if kind.retry_after_s is not None else 0.0
+        # Свежая попытка при запуске могла прерваться, хотя прошлый запуск
+        # завершился успешно. Тогда работает короткая пауза между попытками.
+        if not at_start and 0 < previous and attempt <= previous and now < previous + kind.min_interval_s:
             _BACKGROUND.release()
             return None
         if kind.retry_after_s is not None:
-            attempt = last_run(kind.attempt_key)
-            if attempt > 0 and now < attempt + kind.retry_after_s:
+            if not at_start and attempt > 0 and now < attempt + kind.retry_after_s:
                 _BACKGROUND.release()
                 return None
             store_last_run(kind.attempt_key, now)

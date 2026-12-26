@@ -212,6 +212,29 @@ class HostsAppliedSelectionRefreshRunTests(unittest.TestCase):
 
 
 class StartupAddressRefreshInstallTests(unittest.TestCase):
+    def test_temporary_records_expire_even_when_no_network_probe_is_allowed(self) -> None:
+        from types import SimpleNamespace
+        from utils import probe_gate
+
+        for enabled, free in ((False, True), (True, False), (True, True)):
+            with self.subTest(enabled=enabled, free=free):
+                feature = SimpleNamespace(
+                    refresh_applied_selection=lambda: SimpleNamespace(changed=False),
+                    smart_addresses_enabled=lambda: enabled,
+                    refresh_temporary_addresses=MagicMock(),
+                )
+                def permit(kind, **kwargs):
+                    if kind is probe_gate.HOSTS_TEMPORARY and free:
+                        return MagicMock()
+                    return None
+
+                with patch("utils.probe_gate.try_background", side_effect=permit):
+                    self._run_install(
+                        "main.post_startup_hosts_refresh", "install_hosts_applied_selection_refresh",
+                        {"hosts_feature": feature},
+                    )
+                feature.refresh_temporary_addresses.assert_called_once_with(check=enabled and free)
+
     def test_only_a_completed_online_pass_occupies_the_full_interval(self) -> None:
         from types import SimpleNamespace
 

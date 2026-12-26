@@ -16,9 +16,10 @@ class _Clock:
         self.now = 1_000_000.0
         self.stored: dict[str, float] = {}
 
-    def ask(self, kind=KIND) -> probe_gate.BackgroundPermit | None:
+    def ask(self, kind=KIND, *, at_start=False) -> probe_gate.BackgroundPermit | None:
         return try_background(
             kind,
+            at_start=at_start,
             clock=lambda: self.now,
             last_run=lambda key: self.stored.get(key, 0.0),
             store_last_run=self.stored.__setitem__,
@@ -26,6 +27,46 @@ class _Clock:
 
 
 class ProbeGateTests(unittest.TestCase):
+    def test_opt_in_start_check_respects_exclusive_access_and_restarts_interval(self) -> None:
+        clock = _Clock()
+        kind = probe_gate.HOSTS_ADDRESSES
+        with clock.ask(kind) as permit:
+            self.assertIsNone(clock.ask(kind, at_start=True))
+            permit.complete()
+        self.assertIsNone(clock.ask(kind))
+        clock.now += 60
+        with clock.ask(kind, at_start=True) as permit:
+            permit.complete()
+        self.assertEqual(clock.stored[kind.key], clock.now)
+        self.assertIsNone(clock.ask(kind))
+
+    def test_interrupted_start_after_success_retries_after_half_an_hour(self) -> None:
+        clock = _Clock()
+        kind = probe_gate.HOSTS_ADDRESSES
+        with clock.ask(kind) as permit:
+            permit.complete()
+        clock.now += 60
+        with clock.ask(kind, at_start=True):
+            pass
+        clock.now += 1799
+        self.assertIsNone(clock.ask(kind))
+        clock.now += 1
+        with clock.ask(kind) as retry:
+            retry.complete()
+        clock.now += 1800
+        self.assertIsNone(clock.ask(kind))
+
+    def test_event_shares_lock_without_consuming_the_schedule(self) -> None:
+        clock = _Clock()
+        with try_background(KIND, why=Why.SIGNAL, last_run=clock.stored.__getitem__,
+                            store_last_run=clock.stored.__setitem__) as signal:
+            self.assertIsNone(clock.ask())
+            self.assertEqual(signal.why, Why.SIGNAL)
+            signal.complete()
+        self.assertFalse(clock.stored)
+        with clock.ask():
+            self.assertIsNone(try_background(KIND, why=Why.SIGNAL))
+
     def test_interrupted_check_retries_before_the_full_interval(self) -> None:
         clock = _Clock()
         kind = probe_gate.HOSTS_ADDRESSES
