@@ -267,7 +267,7 @@ def build_user_presets_page_kwargs(
         "create_preset_edit_action_worker": presets_feature.create_preset_edit_action_worker,
         "create_preset_bulk_action_worker": presets_feature.create_preset_bulk_action_worker,
         "create_preset_activate_worker": presets_feature.create_preset_activate_worker,
-        "prepare_native_preset": getattr(presets_feature, "prepare_native_preset", None),
+        "prepare_native_preset": presets_feature.prepare_native_preset,
         "create_preset_item_action_worker": presets_feature.create_preset_item_action_worker,
         "create_preset_link_action_worker": _create_preset_link_action_worker,
         "create_preset_folder_action_worker": presets_feature.create_preset_folder_action_worker,

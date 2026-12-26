@@ -44,6 +44,9 @@ def test_select_only_prepares_on_click_in_worker(parent, tmp_path):
     dialog.show()
     _wait(lambda: not dialog._busy)
     assert not made and dialog.table.isHidden()
+    assert dialog.yesButton.accessibleName() == "Выбрать пресет"
+    assert dialog.refresh.accessibleName() == "Обновить список решений"
+    assert "программ" in dialog.mode.accessibleName()
     dialog.mode.setCurrentIndex(1)
     dialog.yesButton.click()
     assert not made and "exe" in dialog.notice.text()
@@ -135,7 +138,10 @@ def test_journal_preserves_filter_and_displays_newest_first(parent, tmp_path, mo
     _wait(lambda: not dialog._busy)
     assert dialog.model.data(dialog.model.index(0, 1), 0) == "Discord"
     assert dialog.table.columnWidth(1) >= dialog.table.fontMetrics().horizontalAdvance("Discord") + 30
-    dialog.history.click()
+    dialog.history.setFocus()
+    from PyQt6.QtCore import Qt
+    QTest.keyClick(dialog.history, Qt.Key.Key_Space)
+    assert dialog.history.accessibleName() == "Показать решения"
     assert dialog.table.isHidden() and dialog.actions.isHidden()
     assert dialog.journal.toPlainText().splitlines() == ["Второе событие", "Первое событие"]
     dialog.history.click()

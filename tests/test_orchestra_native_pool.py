@@ -221,3 +221,29 @@ def test_all_handlers_of_the_shipped_pool_are_declared(installation):
     lua += "\n" + "\n".join(re.findall(r"--lua-init=([^@\n]+)", config.text))
     missing = {name for name in names if not re.search(rf"(?:function\s+{name}\s*\(|\b{name}\s*=)", lua)}
     assert not missing
+
+
+def test_selection_survives_startup_migration_and_presets_reopening(installation, monkeypatch):
+    from app.feature_facades.presets import PresetsFeature
+    from config import runtime_layout
+    from core.paths import AppPaths
+    from settings.mode import ENGINE_WINWS2, ZAPRET2_MODE
+
+    monkeypatch.setattr(runtime_layout, "APPLICATION_PATHS", runtime_layout.ApplicationPaths.from_root(installation))
+    paths = AppPaths(user_root=installation, local_root=installation)
+    dirs = paths.engine_paths(ENGINE_WINWS2).ensure_directories()
+    dirs.builtin_presets_dir.mkdir(exist_ok=True, parents=True)
+    (dirs.builtin_presets_dir / "base.txt").write_text("--wf-tcp-out=443\n", encoding="utf-8")
+    first = PresetsFeature.create(paths)
+    first.activate_preset_file(ZAPRET2_MODE, "base.txt")
+    args = dict(mode="only", programs=("Клиент.exe", "Chrome.exe"))
+    name = first.prepare_native_preset(**args)
+    assert first.get_selected_source_preset_file_name(ZAPRET2_MODE) == "base.txt"
+    first.activate_preset_file(ZAPRET2_MODE, name)
+
+    again = PresetsFeature.create(paths)
+    result = again.migrate_user_presets_to_save_contract(ZAPRET2_MODE)
+    assert not result.failed and not result.migrated
+    assert again.get_selected_source_preset_file_name(ZAPRET2_MODE) == name
+    assert again.prepare_native_preset(**args) == name
+    assert len(list(paths.engine_paths(ENGINE_WINWS2).user_presets_dir.glob("*.txt"))) == 1

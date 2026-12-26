@@ -3,12 +3,46 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 from settings.mode import ENGINE_WINWS2
 
 _LOCK = threading.Lock()
 TITLE = "Автоподбор для сайтов"
+
+
+class NativeDecisions:
+    """Доступ к решениям одной установки из окон пресетов и BlockCheck."""
+
+    def __init__(self, *, root: Path | None = None, is_running: Callable[[], bool] | None = None):
+        if root is None:
+            from config.runtime_layout import APPLICATION_PATHS
+
+            root = APPLICATION_PATHS.root
+        if is_running is None:
+            from winws_runtime.public import selection_engine_busy
+
+            is_running = selection_engine_busy
+        self._root = Path(root)
+        self._is_running = is_running
+
+    def snapshot(self):
+        from orchestra.public import read_status
+
+        return read_status(self._root), self._is_running()
+
+    def toggle_pin(self, choice):
+        from orchestra.public import set_pinned
+
+        set_pinned(self._root, choice, not choice.manual, is_running=self._is_running)
+        return self.snapshot()
+
+    def clear(self):
+        from orchestra.public import clear_learned
+
+        clear_learned(self._root, is_running=self._is_running)
+        return self.snapshot()
 
 
 def _programs(mode: str, names) -> tuple[str, tuple[str, ...]]:
@@ -27,6 +61,7 @@ def _programs(mode: str, names) -> tuple[str, tuple[str, ...]]:
 def prepare_native_preset(services, root: Path, *, mode: str = "off", programs=()) -> str:
     """Вызывается в очереди пресетов. Возвращает имя файла для штатного переключения."""
     from orchestra.public import build_config
+    from presets.preset_contract import normalize_preset_source_for_save
     from winws_runtime.preset_launch_text import prepare_winws2_preset_text_for_launch
 
     rule = _programs(mode, programs)
@@ -38,7 +73,9 @@ def prepare_native_preset(services, root: Path, *, mode: str = "off", programs=(
             summary = rule[1][0] if len(rule[1]) == 1 else f"{rule[1][0][:36]} и ещё {len(rule[1]) - 1}"
             title = f"{TITLE} · {label} {summary[:52]}"
         marker, _, body = config.text.partition("\n")
-        text = f"{marker}\n# Preset: {title}\n{body}"
+        # Стартовая миграция приводит блок Lua к общему порядку. Создаём
+        # пресет сразу в этом виде, иначе следующий выбор породит копию.
+        text = normalize_preset_source_for_save(f"{marker}\n# Preset: {title}\n{body}", ENGINE_WINWS2)
         prepare_winws2_preset_text_for_launch(text, source_is_circular=True)
         store = services.preset_file_store
         # Созданный файл можно отредактировать. Совпадения названия недостаточно,

@@ -107,6 +107,7 @@ def test_same_file_reused_but_user_edits_are_never_overwritten(tmp_path, monkeyp
     from core.paths import AppPaths
     from presets.file_store import PresetFileStore
     from presets.native_selection import prepare_native_preset
+    from presets.preset_contract import normalize_preset_source_for_save
     from settings.mode import ENGINE_WINWS2
 
     paths = AppPaths(user_root=tmp_path / "user", local_root=tmp_path)
@@ -119,7 +120,10 @@ def test_same_file_reused_but_user_edits_are_never_overwritten(tmp_path, monkeyp
     made = prepare_native_preset(services, tmp_path, **options)
     config.assert_called_with(tmp_path, program_rule=("only", ("chrome.exe", "discord.exe")))
     source = store.get_source_path(ENGINE_WINWS2, made)
-    source.write_text(source.read_text("utf-8"), encoding="utf-8", newline="\r\n")
+    raw = source.read_text("utf-8")
+    normalized = normalize_preset_source_for_save(raw, ENGINE_WINWS2)
+    assert raw == normalized and selection.is_native_config(normalized)
+    source.write_text(normalized, encoding="utf-8", newline="\r\n")
     assert prepare_native_preset(services, tmp_path, **options) == made
     source.write_text("# Пользовательские правки\n", encoding="utf-8")
     other = prepare_native_preset(services, tmp_path, **options)

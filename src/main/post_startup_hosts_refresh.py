@@ -56,7 +56,7 @@ def install_hosts_applied_selection_refresh(
             return
         # У временных записей собственный срок. Даже с выключенными пробами
         # просроченный адрес не должен оставаться в системном файле навсегда.
-        temporary = getattr(hosts_feature, "refresh_temporary_addresses", None)
+        temporary = hosts_feature.refresh_temporary_addresses
         if callable(temporary):
             try:
                 permit = try_background(HOSTS_TEMPORARY) if enabled else None

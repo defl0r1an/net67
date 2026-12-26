@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from functools import partial
-from pathlib import Path
 
 from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, QThreadPool, pyqtSignal
 from PyQt6.QtWidgets import QAbstractItemView, QHeaderView, QHBoxLayout, QWidget
@@ -13,10 +12,11 @@ from qfluentwidgets import (
 )
 
 from core.runtime.signal_gate import SignalGate
-from orchestra import public as selection
+from orchestra.public import NativeStatus
+from presets.native_selection import NativeDecisions
+from ui.accessibility import set_control_accessibility, set_state_text
 from ui.fluent_dialog import MessageBox, MessageBoxBase
 from ui.fluent_widgets import set_tooltip
-from winws_runtime.public import selection_engine_busy
 
 
 class _Sites(QAbstractTableModel):
@@ -63,34 +63,18 @@ class _Sites(QAbstractTableModel):
         return (host, pool, "Напрямую" if item.strategy == "pass" else item.strategy, state)[index.column()]
 
 
-def _snapshot(root, is_running):
-    return selection.read_status(root), is_running()
-
-
-def _edit(root, is_running, choice):
-    if choice is None:
-        selection.clear_learned(root, is_running=is_running)
-    else:
-        selection.set_pinned(root, choice, not choice.manual, is_running=is_running)
-    return _snapshot(root, is_running)
-
-
 class NativeSelectionDialog(MessageBoxBase):
     _result = pyqtSignal(str, object, str)
 
-    def __init__(self, parent, *, prepare=None, host="", root=None, is_running=selection_engine_busy):
+    def __init__(self, parent, *, prepare=None, host="", root=None, is_running=None):
         super().__init__(parent)
-        if root is None:
-            from config.runtime_layout import APPLICATION_PATHS
-            root = APPLICATION_PATHS.root
-        self._root = Path(root)
+        self._decisions = NativeDecisions(root=root, is_running=is_running)
         self._prepare = prepare
-        self._is_running = is_running
         self._gate = SignalGate()
         self._busy = False
         self._closing = False
         self._running = False
-        self._status = selection.NativeStatus()
+        self._status = NativeStatus()
         self.file_name = ""
         self._result.connect(self._receive, Qt.ConnectionType.QueuedConnection)
         self.finished.connect(self._finish)
@@ -110,12 +94,12 @@ class NativeSelectionDialog(MessageBoxBase):
         heading.addWidget(SubtitleLabel(title, panel))
         heading.addStretch(1)
         self.history = PushButton("Журнал", panel)
-        self.history.setAccessibleName("Последние события автоподбора")
+        set_control_accessibility(self.history, name="Последние события автоподбора")
         self.history.setCheckable(True)
         self.history.hide()
         heading.addWidget(self.history)
         self.refresh = ToolButton(FluentIcon.UPDATE, panel)
-        self.refresh.setAccessibleName("Обновить список решений")
+        set_control_accessibility(self.refresh, name="Обновить список решений")
         set_tooltip(self.refresh, "Обновить список решений")
         self.refresh.clicked.connect(self._refresh)
         heading.addWidget(self.refresh)
@@ -123,6 +107,8 @@ class NativeSelectionDialog(MessageBoxBase):
         self.yesButton.setText("Выбрать пресет")
         self.yesButton.setVisible(self._prepare is not None)
         self.cancelButton.setText("Закрыть")
+        set_control_accessibility(self.yesButton, name=self.yesButton.text())
+        set_control_accessibility(self.cancelButton, name=self.cancelButton.text())
         if self._prepare:
             explanation = BodyLabel(
                 "При открытии сайта net67 подбирает стратегию и запоминает результат на этом компьютере.", panel,
@@ -131,11 +117,11 @@ class NativeSelectionDialog(MessageBoxBase):
             explanation.setWordWrap(True)
             self.viewLayout.addWidget(explanation)
             self.mode = ComboBox(panel)
-            self.mode.setAccessibleName("К каким программам применять автоподбор")
+            set_control_accessibility(self.mode, name="К каким программам применять автоподбор")
             self.mode.addItems(["Все программы", "Только указанные", "Кроме указанных"])
             self.programs = LineEdit(panel)
             self.programs.setPlaceholderText("chrome.exe, Discord.exe")
-            self.programs.setAccessibleName("Имена файлов .exe через запятую")
+            set_control_accessibility(self.programs, name="Имена файлов .exe через запятую")
             self.programs.hide()
             self.mode.currentIndexChanged.connect(lambda index: self.programs.setVisible(index > 0))
             options = QHBoxLayout()
@@ -156,12 +142,12 @@ class NativeSelectionDialog(MessageBoxBase):
         self.search = LineEdit(panel)
         self.search.setClearButtonEnabled(True)
         self.search.setPlaceholderText("Найти сайт или протокол")
-        self.search.setAccessibleName("Поиск по сайтам и протоколам")
+        set_control_accessibility(self.search, name="Поиск по сайтам и протоколам")
         self.search.setText(host)
         self.viewLayout.addWidget(self.search)
         self.search.setVisible(bool(host))
         self.table = TableView(panel)
-        self.table.setAccessibleName("Выбранные стратегии по сайтам")
+        set_control_accessibility(self.table, name="Выбранные стратегии по сайтам")
         self.model = _Sites(self.table)
         self.table.setModel(self.model)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -183,7 +169,7 @@ class NativeSelectionDialog(MessageBoxBase):
         self.table.hide()
         self.journal = PlainTextEdit(panel)
         self.journal.setReadOnly(True)
-        self.journal.setAccessibleName("Последние события автоподбора")
+        set_control_accessibility(self.journal, name="Последние события автоподбора")
         self.journal.setFixedHeight(self.table.height())
         self.journal.hide()
         self.viewLayout.addWidget(self.journal)
@@ -196,6 +182,9 @@ class NativeSelectionDialog(MessageBoxBase):
         self.pin = PushButton(FluentIcon.PIN, "Закрепить", self.actions)
         self.pin.clicked.connect(self._pin)
         self.clear = PushButton("Сбросить обучение", self.actions)
+        set_control_accessibility(
+            self.clear, name=self.clear.text(), description="Удалить выученные решения для всех сайтов. Ручные сохранятся.",
+        )
         self.clear.clicked.connect(self._clear)
         buttons.addWidget(self.pin)
         buttons.addStretch(1)
@@ -232,6 +221,8 @@ class NativeSelectionDialog(MessageBoxBase):
 
     def _notice(self, text):
         self.notice.setText(text)
+        if text:
+            set_state_text(self.notice, text)
         self.notice.setVisible(bool(text))
 
     def _receive(self, action, data, error):
@@ -274,8 +265,9 @@ class NativeSelectionDialog(MessageBoxBase):
             text = f"Показано {len(rows)} из {self._status.sites}  ·  Закреплено {self._status.locked}"
         history = self.history.isChecked()
         self.summary.setText("Последние события, новые вверху" if history else text)
+        set_state_text(self.summary, self.summary.text())
         self.history.setText("Решения" if history else "Журнал")
-        self.history.setAccessibleName("Показать решения" if history else "Показать журнал автоподбора")
+        set_control_accessibility(self.history, name="Показать решения" if history else "Показать журнал автоподбора")
         self.journal.setVisible(history)
         self.search.setVisible(not history and (bool(self._status.sites) or bool(self.search.text())))
         self.table.setFixedHeight(min(self._table_height, max(91, 42 + len(rows) * 35)))
@@ -301,17 +293,18 @@ class NativeSelectionDialog(MessageBoxBase):
             self.mode.setEnabled(not self._busy)
         item = self._choice()
         self.pin.setText("Открепить" if item and item.manual else "Закрепить")
+        set_control_accessibility(self.pin, name=f"{self.pin.text()} стратегию для выбранного сайта")
         can_change = not self._busy and not self._running
         self.pin.setEnabled(can_change and bool(item and (item.locked or item.manual or item.successes > 0)))
         self.clear.setEnabled(can_change and self._status.sites > 0)
 
     def _refresh(self):
-        self._run("refresh", partial(_snapshot, self._root, self._is_running))
+        self._run("refresh", self._decisions.snapshot)
 
     def _pin(self):
         item = self._choice()
         if item and self.pin.isEnabled():
-            self._run("pin", partial(_edit, self._root, self._is_running, item))
+            self._run("pin", partial(self._decisions.toggle_pin, item))
 
     def _clear(self):
         if not self.clear.isEnabled():
@@ -322,8 +315,10 @@ class NativeSelectionDialog(MessageBoxBase):
         )
         confirm.yesButton.setText("Сбросить")
         confirm.cancelButton.setText("Отмена")
+        set_control_accessibility(confirm.yesButton, name="Сбросить обучение")
+        set_control_accessibility(confirm.cancelButton, name=confirm.cancelButton.text())
         if confirm.exec():
-            self._run("clear", partial(_edit, self._root, self._is_running, None))
+            self._run("clear", self._decisions.clear)
 
     def validate(self) -> bool:
         if self._prepare and not self._busy:

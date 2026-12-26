@@ -243,6 +243,7 @@ class StartupAddressRefreshInstallTests(unittest.TestCase):
                 feature = SimpleNamespace(
                     refresh_applied_selection=lambda: SimpleNamespace(changed=False, message=""),
                     smart_addresses_enabled=lambda: True,
+                    refresh_temporary_addresses=None,
                     smart_check_applied=lambda **_kwargs: SimpleNamespace(changed=False, completed=completed),
                 )
                 permit = MagicMock()
@@ -281,6 +282,8 @@ class StartupAddressRefreshInstallTests(unittest.TestCase):
         calls: list[str] = []
 
         class FakeHostsFeature:
+            refresh_temporary_addresses = None
+
             def refresh_applied_selection(self):
                 calls.append("refresh")
 
@@ -308,6 +311,8 @@ class StartupAddressRefreshInstallTests(unittest.TestCase):
         calls: list[object] = []
 
         class FakeHostsFeature:
+            refresh_temporary_addresses = None
+
             def refresh_applied_selection(self):
                 calls.append("refresh")
 
@@ -331,6 +336,8 @@ class StartupAddressRefreshInstallTests(unittest.TestCase):
         calls: list[object] = []
 
         class FakeHostsFeature:
+            refresh_temporary_addresses = None
+
             def refresh_applied_selection(self):
                 calls.append("refresh")
 
