@@ -10,6 +10,7 @@ from ctypes import wintypes
 
 from branding import APP_NAME, APP_SLUG
 
+from PyQt6 import sip
 from PyQt6.QtCore import QTimer, QPoint
 from PyQt6.QtGui import QCursor, QFontMetrics
 from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QWidget
@@ -377,7 +378,7 @@ class SystemTrayManager:
     def _sync_menu_network_status(self) -> None:
         # Без эмодзи: Windows рисует их чужим цветным шрифтом, и знак
         # выпадает из строки меню.
-        if self._network_status_action is not None:
+        if self._network_status_action is not None and not sip.isdeleted(self._network_status_action):
             self._network_status_action.setText(self._network_status_text())
 
     def _create_native_backend(self) -> None:
@@ -579,8 +580,17 @@ class SystemTrayManager:
 
     def _ensure_qt_menu(self) -> QMenu:
         menu = getattr(self, "_menu", None)
-        if menu is not None:
-            return menu
+        if menu is not None and not sip.isdeleted(menu):
+            # После очистки Qt может удалить действия раньше самого меню.
+            actions = (
+                self._network_status_action,
+                self._show_window_action,
+                self._tg_proxy_action,
+                self._exit_stop_action,
+            )
+            if all(action is not None and not sip.isdeleted(action) for action in actions):
+                return menu
+            menu.deleteLater()
 
         menu = self.window_port.create_menu()
         self._menu = menu
@@ -623,11 +633,6 @@ class SystemTrayManager:
         tg_proxy_action.triggered.connect(self._toggle_tg_proxy)
         menu.addAction(tg_proxy_action)
         self._tg_proxy_action = tg_proxy_action
-
-        menu.addSeparator()
-
-        # Пункт «Консоль» убран: отладочное окно в рабочем приложении
-        # менеджеру не нужно.
 
         menu.addSeparator()
 
@@ -837,7 +842,11 @@ class SystemTrayManager:
         self._tray_feature.toggle_telegram_proxy()
 
     def _on_tg_proxy_status_changed(self, running: bool):
-        self._tray_feature.set_telegram_proxy_enabled(bool(running))
+        # Статус меняется и при обычной остановке обхода. Только кнопка
+        # пользователя вправе менять сохранённый автозапуск прокси.
+        action = self._tg_proxy_action
+        if action is not None and not sip.isdeleted(action):
+            action.setText(self._tray_feature.telegram_proxy_label())
 
     def _save_window_geometry(self):
         self.window_port.persist_geometry()

@@ -94,6 +94,22 @@ class TrayMenuContractTests(unittest.TestCase):
         # Первый щелчок открывает уже созданное меню, а не строит новое.
         self.assertIs(manager._ensure_qt_menu(), menus[0])
 
+    def test_deleted_actions_rebuild_the_cached_menu(self) -> None:
+        from PyQt6 import sip
+        from PyQt6.QtWidgets import QMenu
+
+        manager = self._prewarm_manager(QMenu)
+        first = manager._ensure_qt_menu()
+        first.clear()
+        self.assertTrue(sip.isdeleted(manager._tg_proxy_action))
+        manager._on_tg_proxy_status_changed(False)
+        manager._sync_menu_network_status()
+        second = manager._ensure_qt_menu()
+        self.addCleanup(second.deleteLater)
+        self.assertIsNot(first, second)
+        manager._sync_menu_state(manager._build_menu_state())
+        self.assertEqual(manager._tg_proxy_action.text(), "Telegram Proxy: выкл")
+
     def test_prewarm_failure_is_swallowed(self) -> None:
         manager = self._prewarm_manager(Mock(side_effect=RuntimeError("нет экрана")))
 

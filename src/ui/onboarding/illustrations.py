@@ -41,11 +41,12 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from PyQt6.QtCore import QElapsedTimer, QPointF, QRectF, QSize, Qt, QTimer
+from PyQt6.QtCore import QElapsedTimer, QPointF, QRectF, QSize, Qt
 from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import QSizePolicy, QWidget
 from qfluentwidgets import FluentIcon, TransparentToolButton, isDarkTheme, themeColor
 
+from ui.ui_activity import LiveTimer
 from ui.animation_policy import are_live_animations_enabled
 from ui.accessibility import set_control_accessibility
 from ui.fluent_widgets import set_tooltip
@@ -350,7 +351,7 @@ class TechniqueIllustration(QWidget):
         # С какого места круга идёт отсчёт после снятия с паузы, мс.
         self._clock_offset_ms = 0.0
         self._clock = QElapsedTimer()
-        self._timer = QTimer(self)
+        self._timer = LiveTimer(self, catch_up=False)
         self._timer.setInterval(FRAME_MS)
         self._timer.timeout.connect(self._on_tick)
         self.setFixedHeight(ILLUSTRATION_HEIGHT)

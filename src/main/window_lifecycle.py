@@ -38,6 +38,18 @@ class _FirstPaintProbe(QObject):
         return False
 
 
+_NATIVE_EVENT_ERRORS_SEEN: set[str] = set()
+
+
+def _note_native_event_error(error: Exception) -> None:
+    """Один раз за сеанс на каждый вид ошибки: сообщений окна сотни в секунду."""
+    kind = f"{type(error).__name__}: {error}"[:240]
+    if kind in _NATIVE_EVENT_ERRORS_SEEN or len(_NATIVE_EVENT_ERRORS_SEEN) >= 16:
+        return
+    _NATIVE_EVENT_ERRORS_SEEN.add(kind)
+    log(f"Системное сообщение окна не разобрано ({kind}): Qt обработает его сам", "WARNING")
+
+
 class WindowLifecycleMixin:
     def _get_window_geometry_runtime(self):
         return getattr(self, "window_geometry_runtime", None)
@@ -129,7 +141,15 @@ class WindowLifecycleMixin:
             # Сеанс заблокирован, дисплей выключен — живые анимации встают
             # (ui/frame_clock.py): рисовать кадры некому.
             handle_native_screen_presence(message)
-        return super().nativeEvent(event_type, message)
+        try:
+            handled, result = super().nativeEvent(event_type, message)
+        except Exception as exc:
+            # Во время UAC и на экране блокировки Windows может отказать
+            # рамке окна в чтении координат мыши. Сам Qt обработает сообщение.
+            _note_native_event_error(exc)
+            return (False, 0)
+        # Возврат None вместо числа опасен при преобразовании ответа в C++.
+        return (bool(handled), 0 if result is None else result)
 
     def _note_away_intent(self) -> None:
         """Окно сейчас уйдёт в фон: запомнить «горячую» память, пока Windows её не сжала."""
@@ -163,9 +183,20 @@ class WindowLifecycleMixin:
     def _note_window_presence(self) -> None:
         """Отмечает, видно ли окно: это читают фоновые потоки, не трогая Qt."""
         try:
+            shown = bool(self.isVisible()) and not bool(self.isMinimized())
+        except Exception:
+            return
+        try:
             from core.runtime.presence import note_window_shown
 
-            note_window_shown(bool(self.isVisible()) and not bool(self.isMinimized()))
+            note_window_shown(shown)
+        except Exception:
+            pass
+        try:
+            # таймеры экрана и анимации идут по тому, что человек видит (ui.ui_activity)
+            from ui.ui_activity import ui_activity
+
+            ui_activity().note_window(shown)
         except Exception:
             pass
 

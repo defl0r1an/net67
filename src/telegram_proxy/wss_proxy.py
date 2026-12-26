@@ -75,6 +75,14 @@ _KNOWN_DCS = frozenset({1, 2, 3, 4, 5, 203})
 _ADDRESS_IN_USE_WINERRORS = frozenset({10048, 10013})
 
 
+def _server_listens(server) -> bool:
+    """Слушает ли ещё сервер хотя бы на одном сокете (закрытый сокет отдаёт fileno() == -1)."""
+    try:
+        return any(sock.fileno() != -1 for sock in (server.sockets or ()))
+    except Exception:
+        return False
+
+
 def _is_address_in_use_error(exc: OSError) -> bool:
     if isinstance(exc, OSError) and exc.errno == errno.EADDRINUSE:
         return True
@@ -364,6 +372,14 @@ class TelegramWSProxy:
         self.ws_pool = WsSparePool(self.stats, enabled=self._pool_size > 0, buffer_size=self.buffer_size)
         self._upstream_runtime = self._new_upstream_runtime()
 
+        await self._listen()
+
+        self._running = True
+        self.log(f"{self.mode_label} proxy started on {self._host}:{self._port}")
+        self._upstream_runtime.emit_snapshot(force=True)
+
+    async def _listen(self) -> None:
+        """Открыть порт прокси и начать принимать соединения."""
         handler = self._handle_mtproxy_client if self._mode == "mtproxy" else self._handle_socks5_client
         # После рестарта предыдущий сокет может освобождаться с задержкой —
         # повторяем bind вместо мгновенного падения.
@@ -377,13 +393,50 @@ class TelegramWSProxy:
                     raise
                 self.log(f"Port {self._host}:{self._port} busy ({exc}), retrying bind...")
                 await asyncio.sleep(0.25)
+        try:
+            await server.start_serving()
+        except BaseException:
+            # При отмене задачи между bind и start_serving новый сокет
+            # ещё не попал в общий список, поэтому stop его не увидит.
+            server.close()
+            raise
         self._servers.append(server)
-        for srv in self._servers:
-            await srv.start_serving()
 
-        self._running = True
-        self.log(f"{self.mode_label} proxy started on {self._host}:{self._port}")
-        self._upstream_runtime.emit_snapshot(force=True)
+    async def reopen_listener(self) -> bool:
+        """Восстановить приём на прежнем адресе, если Windows закрыла сокет."""
+        if not self._running:
+            return False
+        dead = [srv for srv in self._servers if not _server_listens(srv)]
+        if not dead:
+            return False
+        # До первого await второй обработчик уже не увидит закрытый сокет.
+        for srv in dead:
+            self._servers.remove(srv)
+            try:
+                srv.close()
+            except (OSError, ValueError):
+                pass
+        if self._servers:
+            return False
+
+        # Задача принадлежит активному прокси. Остановка прерывает и ожидание
+        # свободного порта, а действующие соединения при сбое не затрагиваются.
+        delay = 1
+        while self._running:
+            try:
+                await self._listen()
+            except OSError as exc:
+                if delay == 1:
+                    self.log(f"Не удалось снова открыть {self._host}:{self._port}, повторим позже: {exc}")
+                await asyncio.sleep(delay)
+                delay = min(30, delay * 2)
+                continue
+            if not self._running:
+                self._servers.pop().close()
+                return False
+            self.log(f"Снова принимаем подключения на {self._host}:{self._port}")
+            return True
+        return False
 
     async def stop(self) -> None:
         if not self._running:

@@ -347,9 +347,9 @@ class StartupRuntimeSetupTests(unittest.TestCase):
             def connect(self, callback) -> None:
                 self._callbacks.append(callback)
 
-            def emit(self, value: str = "") -> None:
+            def emit(self, *args) -> None:
                 for callback in list(self._callbacks):
-                    callback(value)
+                    callback(*args)
 
         startup_signal = Signal()
         window = SimpleNamespace(
@@ -358,6 +358,9 @@ class StartupRuntimeSetupTests(unittest.TestCase):
         )
 
         class App:
+            def __init__(self) -> None:
+                self.aboutToQuit = Signal()
+
             def exec(self) -> int:
                 calls.append("app.exec")
                 while scheduled:
@@ -369,6 +372,7 @@ class StartupRuntimeSetupTests(unittest.TestCase):
                 while scheduled:
                     _delay, callback = scheduled.pop(0)
                     callback()
+                self.aboutToQuit.emit()
                 return 0
 
         class Controller:
@@ -420,6 +424,11 @@ class StartupRuntimeSetupTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 entry.main()
 
+        # Если настоящий таймер останется взведён, он будет писать стеки
+        # следующих тестов как будто окно всё ещё должно отвечать.
+        from ui import ui_freeze_watchdog
+
+        self.assertIsNone(ui_freeze_watchdog._WATCHDOG)
         # Код выхода цикла событий уходит в единственную точку завершения.
         finish_process.assert_called_once_with(0)
         self.assertEqual(timer_delays[0], 0)

@@ -92,6 +92,9 @@ class ApplicationLifecycle:
         if bool(getattr(close_state, "windows_session_ending", False)):
             return
 
+        from utils.session_end import mark_ending
+
+        mark_ending()
         close_state.windows_session_ending = True
         close_state.is_exiting = True
         close_state.closing_completely = True

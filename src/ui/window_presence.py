@@ -50,6 +50,7 @@
 
 from __future__ import annotations
 
+import queue
 import threading
 import time
 from collections.abc import Callable
@@ -102,8 +103,33 @@ _WATCHED_EVENTS = (QEvent.Type.Hide, QEvent.Type.Show, QEvent.Type.WindowStateCh
 _page_faults = process_page_faults
 
 
+_jobs: "queue.SimpleQueue[Callable[[], None]]" = queue.SimpleQueue()
+_worker: threading.Thread | None = None
+_worker_guard = threading.Lock()
+
+
+def _worker_loop() -> None:
+    while True:
+        job = _jobs.get()
+        try:
+            job()
+        except Exception:
+            pass
+        finally:
+            # Ожидание следующего задания не должно удерживать закрытое окно.
+            del job
+
+
 def _run_in_thread(target: Callable[[], None]) -> None:
-    threading.Thread(target=target, name="window-presence", daemon=True).start()
+    """При возвращении из трея Thread.start может надолго остановить Qt.
+    Задания выполняет один поток, который остаётся запущенным между ними.
+    """
+    global _worker
+    _jobs.put(target)
+    with _worker_guard:
+        if _worker is None or not _worker.is_alive():
+            _worker = threading.Thread(target=_worker_loop, name="window-presence", daemon=True)
+            _worker.start()
 
 
 class WindowPresence(QObject):
@@ -389,6 +415,10 @@ class WindowPresence(QObject):
 
 
 def install_window_presence(window) -> WindowPresence:
+    from ui.ui_activity import ui_activity
+
+    # Если программа стартовала в трее, ни showEvent, ни hideEvent ещё не было.
+    ui_activity().note_window(window.isVisible() and not window.isMinimized())
     return WindowPresence(window)
 
 

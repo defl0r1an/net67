@@ -45,7 +45,7 @@ def find_main_window():
         return None
 
 
-def open_updates_page() -> bool:
+def open_updates_page(*, check_now: bool = False) -> bool:
     """Показывает страницу обновлений. False — не получилось.
 
     `allow_internal` обязателен: раздел помечен скрытым, и обычный переход
@@ -59,9 +59,16 @@ def open_updates_page() -> bool:
 
     try:
         from app.page_names import PageName
-        from ui.window_adapter import show_page
+        from ui.window_adapter import get_loaded_page, show_page
 
-        return bool(show_page(window, PageName.SERVERS, allow_internal=True))
+        if not show_page(window, PageName.SERVERS, allow_internal=True):
+            return False
+        if check_now:
+            page = get_loaded_page(window, PageName.SERVERS)
+            if page is None:
+                return False
+            page.check_now()
+        return True
     except Exception as exc:
         log(f"Не удалось открыть страницу обновлений: {exc}", "❌ ERROR")
         return False

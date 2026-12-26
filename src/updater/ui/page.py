@@ -216,7 +216,7 @@ class ServersPage(BasePage):
 
         # Update status card
         self.update_card = UpdateStatusCard(language=self._ui_language)
-        self.update_card.check_clicked.connect(self._request_check_updates)
+        self.update_card.check_clicked.connect(self.check_now)
         self.add_widget(self.update_card)
 
         # Changelog card (hidden by default)
@@ -416,8 +416,10 @@ class ServersPage(BasePage):
             install_after_show=install_after_show,
         )
 
-    def _request_check_updates(self) -> None:
-        self._update_runtime.request_manual_check()
+    def check_now(self) -> None:
+        # Открытие страницы само по себе показывает только прошлый результат.
+        if not self._cleanup_in_progress:
+            self._update_runtime.request_manual_check()
 
     def _request_install_update(self) -> None:
         self._update_runtime.install_update()

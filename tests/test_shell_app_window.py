@@ -67,6 +67,29 @@ class CompatibilityTests(unittest.TestCase):
         page.setObjectName(key)
         return page
 
+    def test_clicking_title_checks_for_updates_once(self) -> None:
+        from unittest.mock import patch
+
+        from PyQt6.QtCore import QPoint, Qt
+        from PyQt6.QtTest import QTest
+
+        window = self._window()
+        label = window.titleBar.title_label
+        self.assertEqual(label.text(), window.windowTitle())
+        self.assertEqual(label.cursor().shape(), Qt.CursorShape.PointingHandCursor)
+        self.assertIn("проверить", label.toolTip())
+        with patch("updater.open_page.open_updates_page") as open_page:
+            QTest.mouseClick(label, Qt.MouseButton.RightButton)
+            QTest.mousePress(label, Qt.MouseButton.LeftButton)
+            QTest.mouseRelease(label, Qt.MouseButton.LeftButton, pos=QPoint(-1, -1))
+            open_page.assert_not_called()
+            QTest.mouseClick(label, Qt.MouseButton.LeftButton)
+            QTest.mouseDClick(label, Qt.MouseButton.LeftButton)
+            open_page.assert_called_once_with(check_now=True)
+            open_page.reset_mock()
+            QTest.keyClick(label, Qt.Key.Key_Return)
+            open_page.assert_called_once_with(check_now=True)
+
     def test_window_exposes_the_old_surface(self) -> None:
         window = self._window()
 

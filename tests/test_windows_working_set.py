@@ -57,6 +57,29 @@ class OutsideWindowsTests(unittest.TestCase):
             self.assertIsNone(ws.available_physical_bytes())
 
 
+class ProcessMemoryTests(unittest.TestCase):
+    def test_only_the_windows_functions_are_cached(self) -> None:
+        from unittest.mock import Mock
+
+        values = iter((12, 17))
+
+        def get_info(process, pointer, size):
+            pointer._obj.PageFaultCount = next(values)
+            return True
+
+        kernel, psapi = Mock(), Mock()
+        psapi.GetProcessMemoryInfo.side_effect = get_info
+        ws._process_memory_api.cache_clear()
+        self.addCleanup(ws._process_memory_api.cache_clear)
+        with (
+            patch.object(ws.sys, "platform", "win32"),
+            patch.object(ws.ctypes, "WinDLL", create=True, side_effect=[kernel, psapi]) as load_dll,
+        ):
+            self.assertEqual(ws.process_page_faults(), 12)
+            self.assertEqual(ws.process_page_faults(), 17)
+            self.assertEqual(load_dll.call_count, 2)
+
+
 class HoldSizeTests(unittest.TestCase):
     MB = 1 << 20
 

@@ -77,6 +77,34 @@ class NavigationTests(unittest.TestCase):
             _inspect.getsource(app_window_locator.register_app_window),
         )
 
+    def test_only_the_version_link_requests_a_manual_check(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        from app.page_names import PageName
+        from updater.open_page import open_updates_page
+        from updater.ui.page import ServersPage
+
+        window = object()
+        page = SimpleNamespace(_cleanup_in_progress=False, _update_runtime=Mock())
+        page.check_now = lambda: ServersPage.check_now(page)
+        with (
+            patch("updater.open_page.find_main_window", return_value=window),
+            patch("ui.window_adapter.show_page", return_value=True) as show,
+            patch("ui.window_adapter.get_loaded_page", return_value=page) as loaded,
+        ):
+            self.assertTrue(open_updates_page())
+            loaded.assert_not_called()
+            page._update_runtime.request_manual_check.assert_not_called()
+            self.assertTrue(open_updates_page(check_now=True))
+            show.assert_called_with(window, PageName.SERVERS, allow_internal=True)
+            loaded.assert_called_once_with(window, PageName.SERVERS)
+            page._update_runtime.request_manual_check.assert_called_once_with()
+
+            show.return_value = False
+            self.assertFalse(open_updates_page(check_now=True))
+            page._update_runtime.request_manual_check.assert_called_once()
+
     def test_missing_window_is_not_a_crash(self) -> None:
         """Кнопку могут нажать раньше, чем окно попадёт в свойство."""
         from updater import open_page

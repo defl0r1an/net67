@@ -130,6 +130,12 @@ def _restore_window(window) -> None:
 class AppShellWindow(FramelessWindow):
     """Окно приложения: свой заголовок, своя навигация, стопка страниц."""
 
+    @staticmethod
+    def _open_version_updates() -> None:
+        from updater.open_page import open_updates_page
+
+        open_updates_page(check_now=True)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("net67Window")
@@ -142,7 +148,7 @@ class AppShellWindow(FramelessWindow):
         # Свою полосу заголовка отдаём библиотеке: она сама держит её
         # поверх окна и обслуживает перетаскивание нативными
         # сообщениями. Раскладка ниже начинается под ней.
-        self.setTitleBar(TitleBar(f"{APP_NAME} v{APP_VERSION}", self))
+        self.setTitleBar(TitleBar(self.windowTitle(), self, on_version_click=self._open_version_updates))
         self.titleBar.minimizeRequested.connect(self.showMinimized)
         self.titleBar.maximizeRequested.connect(self._toggle_maximized)
         self.titleBar.closeRequested.connect(self.close)

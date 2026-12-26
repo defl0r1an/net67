@@ -22,10 +22,12 @@ from __future__ import annotations
 
 import datetime
 import os
-import sys
 import threading
-import traceback
+import time
 from pathlib import Path
+
+from log.live_stack import all_thread_places, format_places, places_from
+from log.windows_pause import loader_is_free
 
 DISABLE_ENV_VAR = "ZAPRET_DISABLE_HANG_DUMPS"
 FAULTHANDLER_DUMP_NAME = "hangs_faulthandler.log"
@@ -46,7 +48,10 @@ def format_thread_dump(
 ) -> str:
     """Читаемый отчёт: имена потоков + Python-стеки на момент вызова."""
     timestamp = now_text or datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-    current_frames = sys._current_frames() if frames is None else frames
+    # Освобождаем живые кадры до чтения файлов с исходным кодом.
+    stacks = all_thread_places() if frames is None else {
+        ident: places_from(frame) for ident, frame in frames.items()
+    }
     thread_list = list(threading.enumerate()) if threads is None else list(threads)
     names = {int(thread.ident): thread for thread in thread_list if thread.ident is not None}
 
@@ -61,7 +66,7 @@ def format_thread_dump(
         "",
     ]
 
-    for ident, frame in sorted(current_frames.items(), key=lambda item: item[0]):
+    for ident, places in sorted(stacks.items()):
         thread = names.get(int(ident))
         name = thread.name if thread is not None else "<unknown>"
         marks = []
@@ -74,7 +79,7 @@ def format_thread_dump(
         lines.append(f"Thread {ident}: {name}{suffix}")
         lines.append("─" * 40)
         try:
-            lines.extend(line.rstrip() for line in traceback.format_stack(frame))
+            lines.extend(line.rstrip() for line in format_places(places))
         except Exception as exc:  # pragma: no cover - защита от гонки со снятием потока
             lines.append(f"<не удалось получить стек: {exc}>")
         lines.append("")
@@ -101,7 +106,12 @@ def save_thread_dump(
         target.mkdir(parents=True, exist_ok=True)
         timestamp = now_text or datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         path = target / f"freeze_{timestamp}.log"
-        path.write_text(report, encoding="utf-8")
+        # Длинные стеки сотен фоновых работников могут многократно повторяться.
+        data = report.encode("utf-8", "replace")
+        if len(data) > 256 * 1024:
+            marker = "\n… Остальные стеки опущены\n".encode()
+            data = data[:256 * 1024 - len(marker)].decode("utf-8", "ignore").encode() + marker
+        path.write_bytes(data)
         return str(path)
     except Exception:
         return ""
@@ -112,12 +122,19 @@ class FaulthandlerHangTimer:
 
     Каждое `arm()` перевзводит таймер, поэтому пока GUI-поток жив и бьётся,
     дампов не будет. Молчание дольше таймаута — файл со стеками всех потоков.
+
+    Перевзвод ждёт конца прежнего потока-таймера, не отпуская общий замок Python, а тот поток не начнёт работать,
+    пока занят загрузчик библиотек Windows. Поэтому на время загрузки прежний
+    таймер остаётся взведённым, а главный поток не ждёт создания нового.
     """
 
-    def __init__(self, path: Path | str) -> None:
+    def __init__(self, path: Path | str, *, loader_free_fn=loader_is_free) -> None:
         self._path = Path(path)
         self._file = None
         self._armed = False
+        self._loader_free_fn = loader_free_fn
+        self._loader_busy_since: float | None = None
+        self._loader_pause = 0.0
 
     @property
     def path(self) -> Path:
@@ -127,6 +144,12 @@ class FaulthandlerHangTimer:
         if self._file is not None:
             return self._file
         self._path.parent.mkdir(parents=True, exist_ok=True)
+        # Файл можно переносить только до первого взведения системного таймера.
+        try:
+            if self._path.stat().st_size >= 2 * 1024 * 1024:
+                self._path.replace(self._path.with_suffix(".previous.log"))
+        except OSError:
+            pass
         handle = open(self._path, "a", encoding="utf-8")
         handle.write(f"\n{'=' * 60}\n")
         handle.write(f"Session started: {datetime.datetime.now()}\n")
@@ -135,9 +158,21 @@ class FaulthandlerHangTimer:
         self._file = handle
         return handle
 
+    def take_loader_pause(self) -> float:
+        """Сколько секунд загрузчик библиотек был занят подряд; отдаётся один раз, когда он освободился."""
+        pause, self._loader_pause = self._loader_pause, 0.0
+        return pause
+
     def arm(self, timeout_seconds: float) -> None:
         import faulthandler
 
+        now = time.monotonic()
+        if self._armed and not self._loader_free_fn():
+            if self._loader_busy_since is None:
+                self._loader_busy_since = now
+            return
+        if self._loader_busy_since is not None:
+            self._loader_pause, self._loader_busy_since = now - self._loader_busy_since, None
         handle = self._ensure_file()
         faulthandler.dump_traceback_later(
             max(float(timeout_seconds), 0.1),
@@ -146,6 +181,22 @@ class FaulthandlerHangTimer:
             exit=False,
         )
         self._armed = True
+
+    def written(self) -> int:
+        """Сколько байт уже в файле. Спрашивается у открытого файла: размер в папке Windows обновляет только при закрытии."""
+        try:
+            return os.fstat(self._file.fileno()).st_size if self._file is not None else 0
+        except (OSError, ValueError):
+            return 0
+
+    def text_since(self, offset: int) -> str:
+        """Снимки, записанные после отметки ``written()``."""
+        try:
+            with open(self._path, "rb") as handle:
+                handle.seek(max(0, int(offset)))
+                return handle.read(256 * 1024).decode("utf-8", "replace")
+        except OSError:
+            return ""
 
     def disarm(self) -> None:
         import faulthandler

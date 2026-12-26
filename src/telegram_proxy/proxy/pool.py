@@ -137,7 +137,9 @@ class WsSparePool:
                     break
                 spares = self._spares.setdefault(key, [])
                 for spare in list(spares):
-                    if not self._usable(spare):
+                    # Пока закрывали предыдущее соединение, клиент мог забрать
+                    # следующее. Повторное удаление прерывало всё пополнение.
+                    if spare in spares and not self._usable(spare):
                         spares.remove(spare)
                         await spare.close()
                 want = 2 if now < self._burst_until.get(key, 0.0) else 1

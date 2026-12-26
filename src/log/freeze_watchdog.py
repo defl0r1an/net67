@@ -100,13 +100,11 @@ def _dump_stacks(stalled_for: float) -> None:
         pass
 
 
-def _watch_loop() -> None:
+def _watch_loop(stop: threading.Event) -> None:
     last_dump = 0.0
     reported = False
 
-    while True:
-        time.sleep(WATCH_INTERVAL_SECONDS)
-
+    while not stop.wait(WATCH_INTERVAL_SECONDS):
         stalled_for = _seconds_since_heartbeat()
 
         if stalled_for < FREEZE_THRESHOLD_SECONDS:
@@ -175,8 +173,10 @@ def install_freeze_watchdog(app, *, crash_folder: Path | str | None = None) -> b
     # сборщик мусора его не унесёт.
     app._freeze_watchdog_timer = timer
 
+    app._startup_watchdog_stop = threading.Event()
     watcher = threading.Thread(
         target=_watch_loop,
+        args=(app._startup_watchdog_stop,),
         name="freeze-watchdog",
         daemon=True,
     )
@@ -186,7 +186,27 @@ def install_freeze_watchdog(app, *, crash_folder: Path | str | None = None) -> b
     return True
 
 
+def shutdown_freeze_watchdog(app) -> None:
+    """После запуска окна наблюдение продолжает UiFreezeWatchdog.
+
+    Два таймера одновременно записывали одни и те же стеки и после выхода
+    из сна оставляли ошибочное сообщение о зависшем окне.
+    """
+    global _installed
+    stop = getattr(app, "_startup_watchdog_stop", None)
+    if stop is not None:
+        stop.set()
+        app._startup_watchdog_stop = None
+    timer = getattr(app, "_freeze_watchdog_timer", None)
+    if timer is not None:
+        timer.stop()
+        timer.deleteLater()
+        app._freeze_watchdog_timer = None
+    _installed = False
+
+
 __all__ = [
+    "shutdown_freeze_watchdog",
     "FREEZE_THRESHOLD_SECONDS",
     "install_freeze_watchdog",
 ]

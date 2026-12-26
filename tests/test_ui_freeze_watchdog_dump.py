@@ -115,6 +115,20 @@ class UiFreezeWatchdogDumpTests(unittest.TestCase):
         # Пока event loop жив, таймер перевзводится и до дампа дело не доходит.
         self.assertEqual(native.arm_calls, [9.0, 9.0])
 
+    def test_frame_sampling_does_not_start_a_native_thread_for_each_frame(self) -> None:
+        from unittest.mock import patch
+
+        native = _FakeNativeTimer()
+        watchdog, _ = self._build(native_timer=native, jitter_mode=True)
+        with patch("ui.ui_freeze_watchdog.time.monotonic", side_effect=[1.0, 1.01, 1.5]):
+            watchdog.beat()
+            watchdog.beat()
+            watchdog.beat()
+        self.assertEqual(native.arm_calls, [9.0, 9.0])
+        watchdog.stop()
+        watchdog.beat()
+        self.assertEqual(len(native.arm_calls), 2)
+
     def test_broken_native_timer_does_not_break_heartbeat(self) -> None:
         watchdog, records = self._build(native_timer=_BrokenNativeTimer())
 

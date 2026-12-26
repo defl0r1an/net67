@@ -353,9 +353,14 @@ def main() -> None:
     )
     # Наблюдатель за отзывчивостью интерфейса живёт ровно столько, сколько
     # крутится event loop: блокировки GUI-потока попадают в лог со стеком.
-    from ui.ui_freeze_watchdog import install_ui_freeze_watchdog
+    from log.freeze_watchdog import shutdown_freeze_watchdog
+    from ui.ui_freeze_watchdog import install_ui_freeze_watchdog, shutdown_ui_freeze_watchdog
 
+    shutdown_freeze_watchdog(app)
     install_ui_freeze_watchdog()
+    if hasattr(app, "aboutToQuit"):
+        # При выходе по сигналу Windows closeEvent может не прийти.
+        app.aboutToQuit.connect(shutdown_ui_freeze_watchdog)
     exit_code = app.exec()
     # Обычный sys.exit() здесь ронял процесс с нарушением доступа: уборка
     # PyQt при завершении интерпретатора ломалась об обработчики программы.

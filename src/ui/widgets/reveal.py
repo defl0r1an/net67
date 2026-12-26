@@ -97,7 +97,12 @@ class Reveal(QObject):
         self._widget.update()
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
-        if watched is self._widget:
+        # Во время удаления виджета Qt ещё может передать событие фильтру,
+        # хотя его ссылка на виджет уже сброшена.
+        widget = getattr(self, "_widget", None)
+        if widget is None:
+            return False
+        if watched is widget:
             if event.type() == QEvent.Type.Show and not self._played:
                 self.play()
             elif event.type() == QEvent.Type.Hide:

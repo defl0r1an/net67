@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 
-from PyQt6.QtCore import QObject, pyqtSignal
+from PyQt6.QtCore import QCoreApplication, QObject, pyqtSignal
 
 from log.log import log
 from main.post_startup_diagnostic_workers import build_global_exception_handler, run_cpu_diagnostic
@@ -12,6 +13,18 @@ from main.post_startup_threading import enqueue_subsystem_task
 
 
 def install_cpu_diagnostic() -> None:
+    # Первый импорт psutil и запуск наблюдателя не должны задерживать появление окна.
+    app = QCoreApplication.instance()
+    if app is not None:
+        stopping = threading.Event()
+        app.aboutToQuit.connect(stopping.set)
+
+        def start_sampler() -> None:
+            from log.gui_cpu_sampler import start_gui_cpu_sampler
+
+            start_gui_cpu_sampler(stopping=stopping)
+
+        enqueue_subsystem_task("diagnostics", "UICpuSampler", start_sampler)
     if is_cpu_diagnostic_enabled():
         enqueue_subsystem_task("diagnostics", "CPUDiagnostic", run_cpu_diagnostic)
 

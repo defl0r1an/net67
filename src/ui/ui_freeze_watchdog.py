@@ -24,10 +24,12 @@ from __future__ import annotations
 
 import threading
 import time
-import traceback
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, QTimer
+
+from log import pause_facts
+from log.live_stack import all_thread_places, format_places, thread_places
 
 HEARTBEAT_INTERVAL_MS = 500
 FREEZE_THRESHOLD_SECONDS = 2.0
@@ -40,6 +42,18 @@ THREAD_DUMP_MIN_SECONDS = 5.0
 # Таймаут дедлок-уровня. Заметно больше порога заморозки: сюда должны попадать
 # только эпизоды, из которых интерфейс сам не вышел.
 HARD_FREEZE_DUMP_SECONDS = 8.0
+# Наблюдатель просыпается каждые полсекунды. Если он сам молчал дольше этого, стояло не окно, а вся программа.
+SELF_GAP_SECONDS = 4.0
+# Столько загрузчик библиотек Windows должен быть занят подряд, чтобы об этом была строка в журнале.
+LOADER_PAUSE_SECONDS = 2.0
+# Сон без отметки в часах Windows (современный режим ожидания приостанавливает программы, а не компьютер)
+SUSPENDED_GAP_SECONDS = 120.0
+
+
+def _slept_seconds() -> float | None:
+    from log.windows_pause import slept_seconds
+
+    return slept_seconds()
 
 
 def _format_gui_stack() -> str:
@@ -50,18 +64,13 @@ def _format_gui_stack() -> str:
     if thread_id is None:
         return "GUI-поток не помечен"
     try:
-        import sys
-
-        frame = sys._current_frames().get(thread_id)
+        places = thread_places(thread_id)
+        lines = format_places(places[:25])
     except Exception as exc:
         return f"стек недоступен: {exc}"
-    if frame is None:
+    if not places:
         return "стек недоступен: поток не найден"
-    try:
-        lines = traceback.format_stack(frame)
-    except Exception as exc:
-        return f"стек недоступен: {exc}"
-    return "".join(lines[-25:]).rstrip()
+    return "".join(lines).rstrip()
 
 
 # Сколько верхних кадров стека берётся в один замер и сколько мест показывать в итоге.
@@ -76,24 +85,21 @@ def _sample_gui_stack() -> str:
     что ушли секунды, наблюдатель снимает такую метку на каждом шаге, пока
     окно стоит, и в конце пишет, какие места встречались чаще всего.
     """
-    import sys
-
     from ui.ui_thread_guard import gui_thread_id
 
     try:
-        frame = sys._current_frames().get(gui_thread_id())
+        places = thread_places(gui_thread_id(), _SAMPLE_DEPTH)
     except Exception:
         return ""
     parts: list[str] = []
-    while frame is not None and len(parts) < _SAMPLE_DEPTH:
-        code = frame.f_code
-        name = code.co_filename.replace("\\", "/").rsplit("/", 2)
-        parts.append(f"{'/'.join(name[-2:])}:{frame.f_lineno} {code.co_name}")
-        frame = frame.f_back
+    for file_name, line, function in places:
+        name = file_name.replace("\\", "/").rsplit("/", 2)
+        parts.append(f"{'/'.join(name[-2:])}:{line} {function}")
     return " ← ".join(parts)
 
 
 # Вершины стека потоков, которые просто ждут: очередь, условие, сон, select.
+_BUSY_LINES_LIMIT = 20
 _IDLE_THREAD_FUNCTIONS = frozenset({"wait", "get", "sleep", "select", "_worker", "run_forever", "_run_once"})
 
 
@@ -105,27 +111,31 @@ def _format_busy_threads() -> str:
     GIL, который держит фоновый поток. Отличить одно от другого можно только
     увидев, что в этот момент исполняют остальные.
     """
-    import sys
-
     from ui.ui_thread_guard import gui_thread_id
 
     skip = {gui_thread_id(), threading.get_ident()}
     names = {thread.ident: thread.name for thread in threading.enumerate()}
-    lines: list[str] = []
     try:
-        frames = sys._current_frames()
+        tops = all_thread_places(1)
     except Exception:
         return ""
-    for ident, frame in frames.items():
-        if ident in skip or frame is None:
+    # Место в коде → потоки, которые там стоят. Проверки сети держат десятки
+    # потоков в одной и той же строке: по строке на поток журнал бы утонул.
+    places: dict[str, list[str]] = {}
+    for ident, stack in tops.items():
+        if ident in skip or not stack:
             continue
-        code = frame.f_code
+        file_name, line, function = stack[0]
         # Потоки, спящие в ожидании задачи, шумят и ничего не объясняют.
-        if code.co_name in _IDLE_THREAD_FUNCTIONS:
+        if function in _IDLE_THREAD_FUNCTIONS:
             continue
-        lines.append(
-            f"  {names.get(ident, ident)}: {code.co_filename}:{frame.f_lineno} {code.co_name}"
-        )
+        places.setdefault(f"{file_name}:{line} {function}", []).append(str(names.get(ident, ident)))
+    lines = [
+        f"  {owners[0]}: {place}" if len(owners) == 1 else f"  {len(owners)} потоков ({owners[0]}…): {place}"
+        for place, owners in sorted(places.items(), key=lambda item: -len(item[1]))
+    ]
+    if len(lines) > _BUSY_LINES_LIMIT:
+        lines = [*lines[:_BUSY_LINES_LIMIT], f"  … и ещё мест: {len(lines) - _BUSY_LINES_LIMIT}"]
     return "\n".join(lines)
 
 
@@ -145,6 +155,7 @@ class UiFreezeWatchdog(QObject):
         stack_fn=None,
         busy_threads_fn=None,
         sample_fn=None,
+        slept_fn=None,
         dump_dir=None,
         native_timer=None,
         parent: QObject | None = None,
@@ -158,10 +169,19 @@ class UiFreezeWatchdog(QObject):
         self._thread_dump_min_seconds = max(0.0, float(thread_dump_min_seconds))
         self._hard_freeze_dump_seconds = max(0.2, float(hard_freeze_dump_seconds))
         self._jitter_mode = bool(jitter_mode)
+        self._next_native_arm = 0.0
         self._log_fn = log_fn
         self._stack_fn = stack_fn or _format_gui_stack
         self._busy_threads_fn = busy_threads_fn or _format_busy_threads
         self._sample_fn = sample_fn or _sample_gui_stack
+        self._slept_fn = slept_fn or _slept_seconds
+        self._dump_saved_for_freeze = False
+        self._last_tick: float | None = None
+        self._last_slept: float | None = None
+        # счётчики процессора и длина файла снимков на прошлом шаге: по ним видно, что было за время остановки
+        self._last_reading = None
+        self._last_dump_size = 0
+        self._freeze_reading = None
         # Замеры «где стоит поток окна» за текущую заморозку: место → сколько раз.
         self._samples: dict[str, int] = {}
         self._dump_dir = dump_dir
@@ -228,8 +248,17 @@ class UiFreezeWatchdog(QObject):
 
     def beat(self) -> None:
         """Отметка живого event loop. Вызывается только в GUI-потоке."""
+        if self._stop_event.is_set():
+            return
+        now = time.monotonic()
         with self._lock:
-            self._last_beat = time.monotonic()
+            self._last_beat = now
+        # В режиме поиска рывков таймер Qt срабатывает каждые 5–10 мс.
+        # Перезапуск системного потока на каждом кадре сам вызывает рывки.
+        if self._is_jitter_mode():
+            if now < self._next_native_arm:
+                return
+            self._next_native_arm = now + HEARTBEAT_INTERVAL_MS / 1000
         self._arm_native_timer()
 
     def stall_seconds(self, now: float | None = None) -> float:
@@ -246,7 +275,9 @@ class UiFreezeWatchdog(QObject):
             self._take_sample()
             if self._freeze_started_at is None:
                 self._freeze_started_at = moment - stall
+                self._freeze_reading = self._last_reading
                 self._last_report_at = moment
+                self._dump_saved_for_freeze = False
                 self._report_freeze_started(stall)
             elif moment - self._last_report_at >= self._repeat_seconds:
                 self._last_report_at = moment
@@ -261,12 +292,83 @@ class UiFreezeWatchdog(QObject):
             self._samples = {}
         return stall
 
+    def tick(self, now: float | None = None) -> None:
+        """Шаг фонового потока: сначала проверка самого себя, потом окна."""
+        moment = time.monotonic() if now is None else now
+        if self._is_jitter_mode():
+            self.check_once(moment)
+            return
+        try:
+            slept = self._slept_fn()
+        except Exception:
+            slept = None
+        last_tick, last_slept = self._last_tick, self._last_slept
+        self._last_tick, self._last_slept = moment, slept
+        gap = 0.0 if last_tick is None else moment - last_tick
+        reading, dump_size = self._last_reading, self._last_dump_size
+        try:
+            self._last_reading = pause_facts.read()
+        except Exception:
+            # Если счётчики недоступны, продолжаем следить по тактам окна.
+            self._last_reading = pause_facts.Reading(time.process_time())
+        self._last_dump_size = self._dump_written()
+        if gap < SELF_GAP_SECONDS:
+            self.check_once(moment)
+            return
+        self._report_pause(
+            gap,
+            slept - last_slept if slept is not None and last_slept is not None else 0.0,
+            reading or self._last_reading,
+            dump_size,
+        )
+        # окну — новый отсчёт: сколько оно стоит само, видно только с этого мига
+        self._freeze_started_at = None
+        self._samples = {}
+        with self._lock:
+            self._last_beat = max(self._last_beat, moment)
+
+    def _dump_written(self) -> int:
+        try:
+            return int(self._native_timer.written()) if self._native_timer is not None else 0
+        except Exception:
+            return 0
+
+    def _dump_since(self, offset: int) -> str:
+        """Снимок потоков, который за время остановки записал нативный таймер (он работает без общего замка Python)."""
+        try:
+            return str(self._native_timer.text_since(offset)) if self._native_timer is not None else ""
+        except Exception:
+            return ""
+
+    def _report_pause(self, gap: float, slept: float, before, dump_offset: int) -> None:
+        """Стояла вся программа, а не окно: сон компьютера, приостановка или нехватка процессора и диска."""
+        if slept >= gap * 0.5:
+            self._log(f"Компьютер спал {self._format_pause(gap)}, программа продолжает работу", "INFO")
+            return
+        if gap >= SUSPENDED_GAP_SECONDS:
+            self._log(f"Программа возобновила работу после перерыва в {self._format_pause(gap)}", "INFO")
+            return
+        dump = self._dump_since(dump_offset)
+        why = pause_facts.verdict(gap, before, self._last_reading, dump)
+        places = pause_facts.thread_lines(dump)
+        tail = "\nГде стояли потоки во время остановки:\n" + "\n".join(places) if places else self._busy_threads_tail()
+        self._log(f"Вся программа стояла {gap:.1f}с, вместе с фоновыми потоками: {why}.{tail}", "⚠ WARNING")
+
+    @staticmethod
+    def _format_pause(seconds: float) -> str:
+        minutes = int(seconds // 60)
+        if minutes < 1:
+            return f"{seconds:.0f} с"
+        return f"{minutes // 60} ч {minutes % 60} мин" if minutes >= 60 else f"{minutes} мин"
+
     def _take_sample(self) -> None:
         try:
             place = str(self._sample_fn() or "")
         except Exception:
             return
         if place:
+            if len(self._samples) >= 64 and place not in self._samples:
+                place = "прочие места"
             self._samples[place] = self._samples.get(place, 0) + 1
 
     def _samples_tail(self) -> str:
@@ -282,7 +384,7 @@ class UiFreezeWatchdog(QObject):
         interval = self._heartbeat_interval_ms / 1000.0
         while not self._stop_event.wait(interval):
             try:
-                self.check_once()
+                self.tick()
             except Exception:
                 # Наблюдатель не имеет права уронить приложение.
                 pass
@@ -299,7 +401,7 @@ class UiFreezeWatchdog(QObject):
             except Exception:
                 return
         try:
-            log_fn(message, level)
+            log_fn(message[:16384], level)
         except Exception:
             pass
 
@@ -351,8 +453,15 @@ class UiFreezeWatchdog(QObject):
             self._log(f"Интерфейс снова отвечает, рывок длился {self._format_stall(duration)}", "INFO")
             return
         self._log(
-            f"Интерфейс снова отвечает, блокировка длилась {duration:.1f}с{self._samples_tail()}", "INFO"
+            f"Интерфейс снова отвечает, блокировка длилась {duration:.1f}с{self._freeze_load()}{self._samples_tail()}", "INFO"
         )
+
+    def _freeze_load(self) -> str:
+        """Если стек заканчивается вызовом Qt, счётчики помогают отличить ожидание от вычислений."""
+        before, after = self._freeze_reading, self._last_reading
+        if before is None or after is None or before is after:
+            return ""
+        return f" ({pause_facts.load_text(before, after)})"
 
     # ------------------------------------------------------------------
     # Дампы всех потоков
@@ -364,7 +473,9 @@ class UiFreezeWatchdog(QObject):
         Возвращает готовый хвост для лог-сообщения, потому что путь к отчёту
         нужен там же, где сообщение о заморозке.
         """
-        if stall < self._thread_dump_min_seconds:
+        # Достаточно одного полного снимка на зависание. Таймер может
+        # сообщать об одной и той же задержке каждые десять секунд.
+        if stall < self._thread_dump_min_seconds or self._dump_saved_for_freeze:
             return ""
         try:
             from log.thread_dump import (
@@ -381,9 +492,18 @@ class UiFreezeWatchdog(QObject):
                 gui_thread_ident=gui_thread_id(),
             )
             path = save_thread_dump(report, folder=self._dump_dir)
+            self._dump_saved_for_freeze = bool(path)
         except Exception:
             return ""
         return f"\nСтеки всех потоков: {path}" if path else ""
+
+    def _note_loader_pause(self, timer) -> None:
+        """Windows долго не давала загружать библиотеки: программа работала, но всё, что ждало новую библиотеку, стояло."""
+        take = getattr(timer, "take_loader_pause", None)
+        pause = float(take()) if take is not None else 0.0
+        if pause >= LOADER_PAUSE_SECONDS:
+            self._log(
+                f"Загрузчик библиотек Windows был занят {pause:.1f} с", "INFO")
 
     def _arm_native_timer(self) -> None:
         """Перевзводит сторожевой таймер: живой event loop — значит дампа нет.
@@ -416,6 +536,7 @@ class UiFreezeWatchdog(QObject):
             self._native_timer = timer
         try:
             timer.arm(self._hard_freeze_dump_seconds)
+            self._note_loader_pause(timer)
         except Exception:
             # Без файла или без faulthandler остаются два верхних уровня.
             self._native_timer = None

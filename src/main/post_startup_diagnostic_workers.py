@@ -1,15 +1,15 @@
 from __future__ import annotations
 
-import sys
+import os
 import time
 from typing import Callable
 
+from log.live_stack import all_thread_places, format_places
 from log.log import log
 
 
 def run_cpu_diagnostic() -> None:
     import threading as _threads
-    import traceback as _traceback
     import time as _time
 
     _time.sleep(15)
@@ -23,11 +23,10 @@ def run_cpu_diagnostic() -> None:
         log("=== CPU DIAGNOSTIC: начало ===", "INFO")
         log(f"Активных тредов Python: {_threads.active_count()}", "INFO")
 
-        frames = sys._current_frames()
-        for tid, frame in frames.items():
-            thread = next((item for item in _threads.enumerate() if item.ident == tid), None)
-            name = thread.name if thread else f"tid-{tid}"
-            stack = "".join(_traceback.format_stack(frame)).strip()
+        names = {thread.ident: thread.name for thread in _threads.enumerate()}
+        for tid, places in all_thread_places().items():
+            name = names.get(tid, f"tid-{tid}")
+            stack = "".join(format_places(places)).strip()
             log(f"[STACK '{name}']\n{stack[-1200:]}", "INFO")
 
         samples_gui = []
@@ -57,14 +56,12 @@ def run_cpu_diagnostic() -> None:
                 sample_counts: dict = Counter()
                 for _ in range(50):
                     _time.sleep(0.1)
-                    frames2 = sys._current_frames()
-                    for tid2, frame2 in frames2.items():
-                        thread2 = next((item for item in _threads.enumerate() if item.ident == tid2), None)
-                        thread_name = thread2.name if thread2 else f"tid-{tid2}"
-                        stack2 = _traceback.extract_stack(frame2)
+                    names = {thread.ident: thread.name for thread in _threads.enumerate()}
+                    for tid2, places2 in all_thread_places(4).items():
+                        thread_name = names.get(tid2, f"tid-{tid2}")
                         key = thread_name + " | " + " -> ".join(
-                            f"{frame.filename.split('/')[-1].split(chr(92))[-1]}:{frame.lineno}:{frame.name}"
-                            for frame in stack2[-4:]
+                            f"{os.path.basename(file_name)}:{line}:{function}"
+                            for file_name, line, function in reversed(places2)
                         )
                         sample_counts[key] += 1
                 top = sample_counts.most_common(15)

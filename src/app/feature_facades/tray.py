@@ -9,7 +9,8 @@ from ui.latest_value_worker_state import LatestValueWorkerState
 from ui.one_shot_worker_runtime import OneShotWorkerRuntime
 
 
-@dataclass(slots=True)
+# QTimer.singleShot хранит слабую ссылку на владельца отложенного метода.
+@dataclass(slots=True, weakref_slot=True)
 class TrayFeature:
     _deps: Any
     _runtime_feature: Any
@@ -127,12 +128,6 @@ class TrayFeature:
 
     def connect_telegram_proxy_status_changed(self, callback) -> None:
         self._telegram_proxy_feature.connect_status_changed(callback)
-
-    def set_telegram_proxy_enabled(self, running: bool) -> None:
-        try:
-            self._telegram_proxy_feature.set_enabled(bool(running))
-        except Exception:
-            pass
 
     def toggle_telegram_proxy(self) -> None:
         self._telegram_proxy_feature.toggle_async()

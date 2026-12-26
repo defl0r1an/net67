@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import math
 import time
 
-from PyQt6.QtCore import QPointF, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
+from PyQt6.QtCore import QPointF, QSize, Qt, QVariantAnimation, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import (
@@ -35,6 +35,7 @@ from qfluentwidgets import (
 
 from dns.ui.provider_grid import CHARGE_MS, FRAME_MS, badge_color, comet_geometry, ease_out_cubic, paint_comet, paint_glow
 from profile.ui.profile_icon import profile_icon_pixmap
+from ui.ui_activity import LiveTimer
 from ui.animation_policy import are_live_animations_enabled
 from ui.accessibility import set_control_accessibility, set_state_text
 from ui.fluent_widgets import set_tooltip, style_semantic_caption_label
@@ -99,7 +100,7 @@ class DnsBadge(QWidget):
         self._flip_anim.setDuration(self.FLIP_MS)
         self._flip_anim.valueChanged.connect(self._on_flip_value)
         self._flip_anim.finished.connect(self._on_flip_finished)
-        self._ticker = QTimer(self)
+        self._ticker = LiveTimer(self, catch_up=False)
         self._ticker.setInterval(FRAME_MS)
         self._ticker.timeout.connect(self._tick)
 

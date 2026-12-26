@@ -34,6 +34,7 @@ from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QObject, QRectF, QTimer
 from PyQt6.QtGui import QCursor, QPainter
 
+from ui.ui_activity import LiveTimer
 from ui.animation_policy import are_live_animations_enabled
 
 
@@ -70,7 +71,7 @@ class HoverMotion(QObject):
         self._last_sheen_at: dict[int, float] = {}
         self._last_tick = 0.0
 
-        self._timer = QTimer(self)
+        self._timer = LiveTimer(self, catch_up=False)
         self._timer.setInterval(_TICK_MS)
         self._timer.timeout.connect(self._tick)
 

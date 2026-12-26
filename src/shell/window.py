@@ -67,6 +67,40 @@ class NavEntry:
     simple: bool = False
 
 
+class _VersionLabel(QLabel):
+    # Оставляем размер, шрифт и цвет надписи как у обычного заголовка.
+    clicked = pyqtSignal()
+
+    def __init__(self, title: str, parent: QWidget):
+        super().__init__(title, parent)
+        from ui.fluent_widgets import set_tooltip
+
+        self._pressed = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        hint = "Открыть обновления и проверить новую версию"
+        set_tooltip(self, hint)
+        set_control_accessibility(self, name=title, description=hint)
+        enable_keyboard_click(self)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return super().mousePressEvent(event)
+        self._pressed = True
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return super().mouseReleaseEvent(event)
+        pressed, self._pressed = self._pressed, False
+        event.accept()
+        if pressed and self.rect().contains(event.pos()):
+            self.clicked.emit()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        # Двойной щелчок не должен запускать вторую проверку.
+        event.accept()
+
+
 class TitleBar(FramelessTitleBar):
     """Своя полоса заголовка поверх нативной безрамочной.
 
@@ -83,7 +117,7 @@ class TitleBar(FramelessTitleBar):
     maximizeRequested = pyqtSignal()
     closeRequested = pyqtSignal()
 
-    def __init__(self, title: str, parent=None):
+    def __init__(self, title: str, parent=None, *, on_version_click=None):
         super().__init__(parent)
         self.setObjectName("net67TitleBar")
         self.setFixedHeight(TITLE_BAR_HEIGHT)
@@ -132,7 +166,11 @@ class TitleBar(FramelessTitleBar):
         # оставалось между двумя пустотами. Вставляем по индексу 0 и
         # прижимаем влево явно, чтобы следующий виджет в заголовке не
         # сдвинул его снова.
-        self.title_label = QLabel(title, self)
+        if on_version_click is None:
+            self.title_label = QLabel(title, self)
+        else:
+            self.title_label = _VersionLabel(title, self)
+            self.title_label.clicked.connect(on_version_click)
         self.title_label.setObjectName("net67Title")
         layout.insertWidget(0, self.title_label, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addStretch(1)

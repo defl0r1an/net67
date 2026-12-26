@@ -39,7 +39,7 @@ class FreezeWatchdogTests(unittest.TestCase):
         # Сторож ставится один раз на процесс; между проверками снимаем
         # признак, иначе второй тест получит установку от первого.
         watchdog._installed = False
-        self.addCleanup(setattr, watchdog, "_installed", False)
+        self.addCleanup(watchdog.shutdown_freeze_watchdog, self.app)
 
     def _run_for(self, seconds: float, freeze_after: float | None, freeze_for: float) -> str:
         from PyQt6.QtCore import QTimer

@@ -36,10 +36,11 @@ class TelegramProxyStartWorker(QThread):
 
     completed = pyqtSignal(bool)
 
-    def __init__(self, *, manager, load_start_config, parent=None):
+    def __init__(self, *, manager, load_start_config, parent=None, set_enabled=None):
         super().__init__(parent)
         self._manager = manager
         self._load_start_config = load_start_config
+        self._set_enabled = set_enabled
 
     def run(self) -> None:
         try:
@@ -60,6 +61,13 @@ class TelegramProxyStartWorker(QThread):
         except Exception as exc:
             log(f"TelegramProxyStartWorker: ошибка запуска proxy: {exc}", "WARNING")
             ok = False
+        # Только явный запуск из трея меняет настройку. Страница сохраняет
+        # её сама, а остановка на время перезапуска не меняет выбор человека.
+        if ok and self._set_enabled is not None:
+            try:
+                self._set_enabled(True)
+            except Exception as exc:
+                log(f"Не удалось сохранить включение Telegram Proxy: {exc}", "WARNING")
         self.completed.emit(bool(ok))
 
 

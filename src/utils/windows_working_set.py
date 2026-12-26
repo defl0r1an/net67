@@ -32,6 +32,7 @@ import ctypes
 import sys
 import time
 from dataclasses import dataclass
+from functools import cache
 
 PAGE_SIZE = 4096
 # Сколько кусков отдаём Windows за один вызов: система принимает массивом, но
@@ -219,17 +220,25 @@ def current_working_set_bytes() -> int | None:
     return None if counters is None else int(counters.WorkingSetSize)
 
 
+@cache
+def _process_memory_api():
+    # Наблюдатель опрашивает память дважды в секунду. Загрузчик Windows
+    # нужен только при подготовке функций, а показания берём заново.
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+    return kernel32.GetCurrentProcess(), psapi.GetProcessMemoryInfo
+
+
 def _process_memory_counters() -> _ProcessMemoryCounters | None:
     if sys.platform != "win32":
         return None
     try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        psapi = ctypes.WinDLL("psapi", use_last_error=True)
-        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
-        psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+        process, get_info = _process_memory_api()
         counters = _ProcessMemoryCounters()
         counters.cb = ctypes.sizeof(counters)
-        if not psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+        if not get_info(process, ctypes.byref(counters), counters.cb):
             return None
         return counters
     except Exception:

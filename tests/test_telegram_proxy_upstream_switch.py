@@ -314,21 +314,26 @@ class StopReleasesPortFirstTests(unittest.TestCase):
 
     def test_port_can_be_rebound_immediately_after_stop(self) -> None:
         async def _scenario() -> None:
-            proxy1 = TelegramWSProxy(port=11454, host="127.0.0.1")
+            # Фиксированный номер может быть зарезервирован самой Windows.
+            # Второй запуск проверяем строго на порту, который получил первый.
+            proxy1 = TelegramWSProxy(port=0, host="127.0.0.1")
             await proxy1.start()
-            proxy2 = TelegramWSProxy(port=11454, host="127.0.0.1")
+            port = proxy1._servers[0].sockets[0].getsockname()[1]
+            proxy2 = TelegramWSProxy(port=port, host="127.0.0.1")
             await proxy1.stop()
             # bind сразу после stop — не должен упасть (retry допускается)
             await proxy2.start()
+            self.assertEqual(proxy2._servers[0].sockets[0].getsockname()[1], port)
             await proxy2.stop()
 
         asyncio.run(_scenario())
 
     def test_bind_retry_survives_temporary_port_conflict(self) -> None:
         async def _scenario() -> None:
-            blocker = TelegramWSProxy(port=11455, host="127.0.0.1")
+            blocker = TelegramWSProxy(port=0, host="127.0.0.1")
             await blocker.start()
-            proxy = TelegramWSProxy(port=11455, host="127.0.0.1")
+            port = blocker._servers[0].sockets[0].getsockname()[1]
+            proxy = TelegramWSProxy(port=port, host="127.0.0.1")
 
             async def _release_soon() -> None:
                 await asyncio.sleep(0.5)
@@ -338,6 +343,7 @@ class StopReleasesPortFirstTests(unittest.TestCase):
             # на Linux SO_REUSEADDR может позволить двойной bind — тогда
             # start() просто пройдёт; ключевое, что он не падает мгновенно.
             await proxy.start()
+            self.assertEqual(proxy._servers[0].sockets[0].getsockname()[1], port)
             await release_task
             await proxy.stop()
 

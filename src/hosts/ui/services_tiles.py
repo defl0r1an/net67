@@ -26,6 +26,7 @@ from PyQt6.QtWidgets import QSizePolicy, QWidget
 from qfluentwidgets import getFont, isDarkTheme, themeColor
 
 from profile.ui.profile_icon import profile_icon_pixmap
+from ui.ui_activity import LiveTimer
 from ui.accessibility import set_control_accessibility
 from ui.animation_policy import are_live_animations_enabled
 from ui.theme import get_cached_qta_pixmap, get_theme_tokens, to_qcolor
@@ -203,7 +204,7 @@ class HostsTilesGrid(QWidget):
         self._entrance_start: float | None = None
         self._entrance_order: dict[int, int] = {}
         self._now = time.monotonic
-        self._frames = QTimer(self)
+        self._frames = LiveTimer(self, catch_up=False)
         self._frames.setInterval(self.FRAME_MS)
         self._frames.timeout.connect(self._on_frame)
         self._title_font = getFont(14)

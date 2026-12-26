@@ -42,9 +42,21 @@ def _is_proactor_connection_lost_callback(context: dict) -> bool:
     return callback_name in message or callback_name in handle
 
 
+def _is_failed_accept(context: dict) -> bool:
+    """asyncio не смог принять соединение и сейчас закроет слушающий сокет (ProactorEventLoop)."""
+    return str(context.get("message") or "") == "Accept failed on a socket" and isinstance(
+        context.get("exception"), OSError
+    )
+
+
 def _is_ignorable_asyncio_loop_exception(context: dict) -> bool:
     exception = context.get("exception")
-    if _is_ignorable_transport_reset_error(exception) and _is_proactor_connection_lost_callback(context):
+    if isinstance(exception, OSError) and "accept_coro" in repr(context.get("future")):
+        # та же неудачная попытка приёма, о которой asyncio сообщает ещё раз, когда её результат никто не забрал
+        return True
+    if isinstance(exception, OSError) and _is_proactor_connection_lost_callback(context):
+        # Windows сообщает и о закрытии уже потерянного соединения. Показывать
+        # каждый такой сетевой сброс как новую ошибку программы не нужно.
         return True
     protocol = context.get("protocol")
     transport = context.get("transport")
@@ -57,6 +69,7 @@ def _install_loop_exception_handler(
     loop: asyncio.AbstractEventLoop,
     *,
     on_log: Optional[Callable[[str], None]] = None,
+    on_failed_accept: Optional[Callable[[], None]] = None,
 ) -> None:
     def _emit_proxy_loop_context(prefix: str, context: dict) -> None:
         if on_log is None:
@@ -79,12 +92,25 @@ def _install_loop_exception_handler(
             pass
 
     def _handler(current_loop: asyncio.AbstractEventLoop, context: dict) -> None:
+        if _is_failed_accept(context) and on_failed_accept is not None:
+            # При обрыве во время приёма соединения asyncio на Windows закрывает
+            # и слушающий сокет. Новые соединения после этого не принимались.
+            if on_log is not None:
+                try:
+                    exception = context.get("exception")
+                    on_log(f"Telegram Proxy: приём соединения сорвался ({type(exception).__name__}: {exception}), "
+                           "проверяем порт")
+                except Exception:
+                    pass
+            on_failed_accept()
+            return
         if _is_ignorable_asyncio_loop_exception(context):
             if on_log is not None:
                 try:
                     on_log(
                         "Telegram Proxy: удалённая сторона закрыла соединение "
-                        "(WinError 10054), это скрыто как сетевой сброс"
+                        f"({type(context.get('exception')).__name__}: {context.get('exception')}), "
+                        "это скрыто как сетевой сброс"
                     )
                 except Exception:
                     pass
@@ -298,9 +324,15 @@ class TelegramProxyRuntime:
             self._started.set()
             return
         asyncio.set_event_loop(loop)
-        _install_loop_exception_handler(loop, on_log=self._on_log)
+        proxy = self._proxy
+
+        def _reopen_listener() -> None:
+            # asyncio закроет сокет сразу после этого обработчика: открываем заново уже следующим шагом цикла
+            if proxy is not None and self._proxy is proxy and proxy.is_running:
+                proxy.spawn_background(proxy.reopen_listener())
+
+        _install_loop_exception_handler(loop, on_log=self._on_log, on_failed_accept=_reopen_listener)
         try:
-            proxy = self._proxy
             if proxy is not None:
                 loop.run_until_complete(proxy.start())
             self._started.set()
