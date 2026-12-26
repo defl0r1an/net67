@@ -16,6 +16,10 @@ LABEL_WARP = "warp"
 SW_HIDE = 0
 CREATE_NO_WINDOW = 0x08000000
 STARTF_USESHOWWINDOW = 0x00000001
+DETACHED_PROCESS = 0x00000008
+
+# Фоновой программе достаточно каналов ввода и вывода. Даже скрытая консоль создаёт лишний conhost.exe.
+ENGINE_CREATION_FLAGS = DETACHED_PROCESS
 
 # Настройки отображения меток
 LABEL_COLORS = {

@@ -253,8 +253,9 @@ def check_windows_version() -> tuple[bool, str]:
     try:
         version = sys.getwindowsversion()
         log(
-            f"Версия Windows поддерживается: {version.major}.{version.minor}, build {version.build}",
-            level="DEBUG",
+            # Проблемы запуска драйвера зависят от сборки Windows, а отладочные записи обычно скрыты.
+            f"Windows {11 if version.build >= 22000 else version.major}, сборка {version.build}",
+            level="INFO",
         )
     except Exception:
         return False, ""

@@ -353,7 +353,11 @@ class PresetLaunchService:
                     return True
 
                 start_reason = str(getattr(runner, "last_start_error", "") or "").strip()
-                if attempt < attempts:
+                from winws_runtime.health.game_protection import is_filter_refusal
+
+                if start_reason:
+                    self.last_error_message = start_reason
+                if attempt < attempts and not is_filter_refusal(start_reason):
                     if start_reason:
                         log(
                             f"Оркестратор не стартовал (попытка {attempt}/{attempts}): {start_reason}. Повторяем...",

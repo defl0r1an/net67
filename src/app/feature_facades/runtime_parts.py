@@ -15,6 +15,7 @@ class RuntimeEventDispatcher(QObject):
     active_preset_content_changed = pyqtSignal(str)
     unexpected_process_exit = pyqtSignal(object)
     installation_damaged = pyqtSignal(object)
+    game_protection_ended = pyqtSignal()
 
 
 @dataclass(slots=True)
@@ -78,6 +79,7 @@ class RuntimeObjects:
     launch_runtime_api: Any = None
     launch_runtime: Any = None
     warned_foreign_pid_set: frozenset = frozenset()
+    notify: Any = None
 
     def snapshot(self):
         if self.runtime_service is None:
@@ -141,14 +143,15 @@ class RuntimeObjects:
         if not pid_set:
             self.warned_foreign_pid_set = frozenset()
             return
-        if pid_set == self.warned_foreign_pid_set:
-            return
-
         try:
             snapshot = self.runtime_service.snapshot()
         except Exception:
             return
-        if not bool(getattr(snapshot, "running", False)):
+        failed = getattr(snapshot, "phase", "") == "failed"
+        if not bool(getattr(snapshot, "running", False)) and not failed:
+            self.warned_foreign_pid_set = frozenset()
+            return
+        if pid_set == self.warned_foreign_pid_set:
             return
 
         try:
@@ -165,11 +168,24 @@ class RuntimeObjects:
         listed = "; ".join(
             f"PID {pid}: {normalized[pid]}" for pid in sorted(normalized)
         )
-        log(
-            "Обнаружен посторонний winws рядом с работающим net67 — два обхода DPI "
-            f"конфликтуют за WinDivert. Закройте другую копию ({listed})",
-            "ERROR",
-        )
+        message = f"Обнаружен посторонний winws, возможен конфликт драйвера WinDivert ({listed})"
+        if callable(self.notify):
+            # Имена папок могут содержать личные данные. Оставляем их только в локальном журнале.
+            from app_notifications import advisory_notification
+
+            try:
+                self.notify(advisory_notification(
+                    level="warning", queue="immediate", source="runtime.foreign_winws",
+                    title="Запущена ещё одна программа обхода",
+                    content=("Если net67 не запускается" if failed else "Если сайты открываются через раз")
+                            + ", закройте вторую копию winws и повторите попытку. Оба процесса используют WinDivert.",
+                    dedupe_key="runtime.foreign_winws",
+                ))
+                log(message, "WARNING")
+                return
+            except Exception as exc:
+                log(f"Не удалось показать предупреждение о второй копии winws. {exc}", "DEBUG")
+        log(message, "ERROR")
 
     def ensure_process_monitor_manager(self):
         if self.process_monitor_manager is None:
@@ -228,6 +244,8 @@ class RuntimeEvents:
     command_port: Any = None
     repair_port: Any = None
     auto_restart_history: list = field(default_factory=list)
+    protection_wait: Any = None
+    after_protection: str = ""
 
     def ensure_dispatcher(self) -> RuntimeEventDispatcher:
         if self.dispatcher is None:
@@ -255,6 +273,9 @@ class RuntimeEvents:
             dispatcher.installation_damaged.connect(
                 self.handle_installation_damaged,
                 Qt.ConnectionType.QueuedConnection,
+            )
+            dispatcher.game_protection_ended.connect(
+                self.handle_game_protection_ended, Qt.ConnectionType.QueuedConnection,
             )
             self.dispatcher = dispatcher
         return self.dispatcher
@@ -380,6 +401,19 @@ class RuntimeEvents:
 
         if resolution is None:
             return
+        from utils.session_end import is_ending
+        from winws_runtime.health.post_mortem import KIND_SESSION_END
+
+        if is_ending() or getattr(resolution, "kind", "") == KIND_SESSION_END:
+            log("Windows завершает сеанс, повторный запуск движка не нужен", "INFO")
+            return
+        if not resolution.transient:
+            from winws_runtime.health.engine_crash import is_crash_code, report_engine_crash
+            from settings.mode import EXE_NAME_WINWS2
+
+            code = getattr(resolution, "exit_code", 0) or 0
+            if is_crash_code(code):
+                report_engine_crash(EXE_NAME_WINWS2, code)
 
         if resolution.transient and self._try_reserve_auto_restart():
             log(
@@ -397,6 +431,53 @@ class RuntimeEvents:
         # Single user-facing publication for this death event (ERROR → toast).
         log(message, "ERROR")
         self.runtime_service.mark_start_failed(message)
+
+    def wait_for_game_protection(self, action: str) -> bool:
+        """Продолжить, когда закроется игра, защита которой не даёт открыть фильтры.
+
+        ``action``: «start» — обход не запустился, включить его; «restart» —
+        обход работает по-старому, применить отложенное. False — такой защиты нет.
+        """
+        if self.protection_wait is None:
+            from winws_runtime.runtime.protection_wait import ProtectionWait
+
+            from PyQt6 import sip
+
+            dispatcher = self.ensure_dispatcher()
+
+            def resume():
+                if not sip.isdeleted(dispatcher):
+                    dispatcher.game_protection_ended.emit()
+
+            self.protection_wait = ProtectionWait(resume)
+        if not self.protection_wait.arm():
+            return False
+        self.after_protection = action
+        return True
+
+    def forget_game_protection(self) -> None:
+        """Человек сам остановил или запустил обход: ждать больше нечего."""
+        self.after_protection = ""
+        if self.protection_wait is not None:
+            self.protection_wait.cancel()
+
+    def handle_game_protection_ended(self) -> None:
+        from log.log import log
+
+        # Поздний сигнал предыдущего ожидания не должен запускать новое раньше времени.
+        if self.protection_wait and getattr(self.protection_wait, "waiting", lambda: False)():
+            return
+        action, self.after_protection = self.after_protection, ""
+        port = self.command_port
+        phase = self.runtime_service.snapshot().phase
+        if port is None:
+            return
+        if action == "start" and phase == "failed":
+            log("Игра больше не мешает — включаем обход", "INFO")
+            port.start()
+        elif action == "restart" and phase == "running":
+            log("Игра больше не мешает — применяем отложенные изменения", "INFO")
+            port.restart()
 
     def _try_reserve_auto_restart(self, *, now: float | None = None) -> bool:
         import time
@@ -511,6 +592,7 @@ class RuntimeCommandPort:
         skip_conflict_prompt: bool = False,
         startup_autostart: bool = False,
     ) -> bool:
+        self.owner.events.forget_game_protection()
         runtime_commands = self._runtime_commands()
         return bool(
             runtime_commands.start_dpi_async(
@@ -528,6 +610,7 @@ class RuntimeCommandPort:
         force_cleanup: bool = False,
         cleanup_services: bool = False,
     ) -> bool:
+        self.owner.events.forget_game_protection()
         runtime_commands = self._runtime_commands()
         return bool(
             runtime_commands.stop_dpi_async(
@@ -557,11 +640,13 @@ class RuntimeCommandPort:
         return bool(runtime_commands.switch_presets_async(runtime_feature=self.owner, method=method))
 
     def stop_and_exit(self) -> bool:
+        self.owner.events.forget_game_protection()
         runtime_commands = self._runtime_commands()
         self.owner.lifecycle.mark_stop_and_exit_requested()
         return bool(runtime_commands.stop_and_exit_async(runtime_feature=self.owner))
 
     def cleanup_threads(self) -> bool:
+        self.owner.events.forget_game_protection()
         runtime_commands = self._runtime_commands()
         return bool(runtime_commands.cleanup_launch_threads(runtime_feature=self.owner))
 
@@ -573,6 +658,7 @@ class RuntimeCommandPort:
         cleanup_services: bool = True,
         update_runtime_state: bool = True,
     ):
+        self.owner.events.forget_game_protection()
         runtime_commands = self._runtime_commands()
         return runtime_commands.shutdown_runtime_sync(
             runtime_feature=self.owner,

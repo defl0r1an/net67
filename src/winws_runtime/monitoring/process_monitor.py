@@ -86,7 +86,9 @@ class ProcessMonitorThread(QThread):
                     self.processDetailsChanged.emit(details)
 
                 foreign = scan.foreign_paths
-                if foreign != self._cur_foreign:
+                # Чужая копия могла появиться, когда свой движок ещё не работал.
+                # Получатель убирает повторы и учитывает окончание проверки BlockCheck.
+                if foreign or foreign != self._cur_foreign:
                     self._cur_foreign = foreign
                     self.foreignProcessesChanged.emit(foreign)
 

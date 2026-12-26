@@ -126,6 +126,13 @@ class UnexpectedExitHandlerTests(unittest.TestCase):
         events.runtime_service.mark_start_failed.assert_not_called()
         self.assertEqual(recorder.messages("ERROR"), [])
 
+    def test_do_not_restart_when_windows_closes_the_session(self) -> None:
+        events = self._make_events(command_port=Mock())
+        with patch("utils.session_end.is_ending", return_value=True):
+            events.handle_unexpected_process_exit(self._resolution(transient=True))
+        events.command_port.start.assert_not_called()
+        events.runtime_service.mark_start_failed.assert_not_called()
+
     def test_no_action_when_phase_is_not_active(self) -> None:
         events = self._make_events(phase="stopped")
         events.handle_unexpected_process_exit(self._resolution(transient=False))
@@ -303,6 +310,17 @@ class ForeignWinwsDetectionTests(unittest.TestCase):
         with patch("log.log.log", recorder):
             objects.observe_foreign_processes({123: r"c:\other\winws.exe"})
         self.assertEqual(recorder.messages("ERROR"), [])
+
+    def test_notification_excludes_process_paths_and_has_no_destructive_action(self) -> None:
+        objects = self._make_objects(running=True)
+        sent = []
+        objects.notify = sent.append
+        with patch("winws_runtime.runtime.scan_guard.is_external_winws_scan_active", return_value=False):
+            for _ in range(3):
+                objects.observe_foreign_processes({123: r"C:\PrivateFolder\winws.exe"})
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("PrivateFolder", str(sent))
+        self.assertFalse(sent[0].get("buttons"))
 
     def test_silent_while_external_scan_active(self) -> None:
         objects = self._make_objects(running=True)

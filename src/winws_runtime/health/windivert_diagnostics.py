@@ -21,6 +21,9 @@ from typing import Optional
 
 
 # --- Канонические Win32-коды ошибок WinDivert (единственная точка определения) ---
+# Windows не нашла файл драйвера (2) или его папку (3), когда загружала службу драйвера.
+_ERROR_FILE_NOT_FOUND = 2
+_ERROR_PATH_NOT_FOUND = 3
 _ERROR_ACCESS_DENIED = 5
 _ERROR_NOT_ENOUGH_MEMORY = 8
 _ERROR_GEN_FAILURE = 31
@@ -40,10 +43,10 @@ _ERROR_DRIVER_BLOCKED = 1275
 # EPT_S_NOT_REGISTERED: плавающая гонка SCM сразу после stop/cleanup.
 _ERROR_EPT_S_NOT_REGISTERED = 1753
 # Коды платформы фильтрации Windows (WFP), значения — из winerror.h.
-# Каждый winws открывает в WFP свой сеанс и ставит в нём фильтры; когда процесс
-# завершается, Windows убирает эти фильтры сама и не мгновенно. Пока они не
-# убраны (или пока их держит чужая программа на WinDivert), новый запуск
-# получает один из двух кодов:
+# Каждый winws открывает в WFP свой сеанс и ставит в нём фильтры; Windows может
+# отказать. Ожидание не лечит: по отчётам 2026-12-22 отказ 0x8032000A остаётся
+# и после паузы, и после полной выгрузки нашего драйвера, а встречается чаще у
+# людей с играми под защитой в ядре (см. game_protection). Коды отказа:
 # - FWP_E_ALREADY_EXISTS: "An object with that GUID or LUID already exists";
 # - FWP_E_IN_USE: "The object is referenced by other objects so cannot be deleted".
 # Сборка winws на Cygwin отдаёт кодом завершения только младший байт: 9 и 10.
@@ -51,9 +54,13 @@ _FWP_E_ALREADY_EXISTS = 0x80320009
 _FWP_E_IN_USE = 0x8032000A
 
 _WFP_LEFTOVERS_SOLUTION = (
-    "Подождите несколько секунд и запустите снова. Если не помогает — закройте другие "
-    "программы обхода блокировок (GoodbyeDPI, Zapret, VPN на базе WinDivert) "
-    "или перезагрузите компьютер"
+    "Закройте игры с защитой от читов и другие программы обхода блокировок (GoodbyeDPI, другая копия net67, "
+    "VPN на базе WinDivert) и запустите снова. Если не помогает — перезагрузите компьютер"
+)
+
+_DRIVER_FILE_NOT_FOUND_CAUSE = "Windows не нашла файл драйвера, когда загружала его"
+_DRIVER_FILE_NOT_FOUND_SOLUTION = (
+    "Перезагрузите компьютер и запустите снова. Если не помогает — проверьте файлы программы и переустановите её"
 )
 
 # Сколько ждать перед запуском, пока служба драйвера закончит выгружаться.
@@ -73,6 +80,16 @@ class WinDivertErrorRecord:
 WINDIVERT_ERROR_TABLE: dict[int, WinDivertErrorRecord] = {
     record.code: record
     for record in (
+        WinDivertErrorRecord(
+            code=_ERROR_FILE_NOT_FOUND,
+            cause=_DRIVER_FILE_NOT_FOUND_CAUSE,
+            solution=_DRIVER_FILE_NOT_FOUND_SOLUTION,
+        ),
+        WinDivertErrorRecord(
+            code=_ERROR_PATH_NOT_FOUND,
+            cause=_DRIVER_FILE_NOT_FOUND_CAUSE,
+            solution=_DRIVER_FILE_NOT_FOUND_SOLUTION,
+        ),
         WinDivertErrorRecord(
             code=_ERROR_ACCESS_DENIED,
             cause="Отказано в доступе к WinDivert",
@@ -100,9 +117,9 @@ WINDIVERT_ERROR_TABLE: dict[int, WinDivertErrorRecord] = {
         ),
         WinDivertErrorRecord(
             code=_ERROR_NO_SUCH_DEVICE,
-            cause="Сетевое устройство для WinDivert временно недоступно",
+            cause="Драйвер обхода (WinDivert) сейчас выгружается или ещё не готов, и открыть его нельзя",
             solution=(
-                "Подождите несколько секунд после смены сети и повторите запуск. "
+                "Закройте другие программы обхода блокировок и повторите запуск через несколько секунд. "
                 "Если не помогает — перезагрузите компьютер"
             ),
         ),
@@ -143,23 +160,17 @@ WINDIVERT_ERROR_TABLE: dict[int, WinDivertErrorRecord] = {
         ),
         WinDivertErrorRecord(
             code=_ERROR_DRIVER_BLOCKED,
-            cause="Политика безопасности Windows блокирует загрузку драйвера",
-            solution="Проверьте настройки Device Guard / WDAC или отключите Secure Boot",
+            cause="Windows не дала загрузить драйвер обхода",
+            solution="Проверьте журнал безопасности Windows и совместимость драйвера с вашим компьютером",
         ),
         WinDivertErrorRecord(
             code=_FWP_E_ALREADY_EXISTS,
-            cause=(
-                "Windows ещё не убрала фильтры WinDivert от прошлого запуска, "
-                "либо их держит другая программа"
-            ),
+            cause="Windows не приняла фильтры обхода (WinDivert): такие уже стоят, их держит другая программа",
             solution=_WFP_LEFTOVERS_SOLUTION,
         ),
         WinDivertErrorRecord(
             code=_FWP_E_IN_USE,
-            cause=(
-                "Фильтры WinDivert от прошлого запуска ещё заняты: Windows не успела "
-                "их убрать, либо их держит другая программа"
-            ),
+            cause="Windows не приняла фильтры обхода (WinDivert): отвечает, что они заняты",
             solution=_WFP_LEFTOVERS_SOLUTION,
         ),
         WinDivertErrorRecord(
@@ -196,6 +207,65 @@ def describe_windivert_error(code: int) -> str:
     return f"Ошибка WinDivert (код {code_text})"
 
 
+def driver_facts_line() -> str:
+    """Факты о драйвере одной строкой для журнала: по ней видно причину отказа WinDivert.
+
+    Без неё по журналу нельзя было отличить «файла нет», «служба указывает на
+    чужую папку» и «файл на месте, но его не отдаёт антивирус» (2026-12-22).
+    """
+    from config.runtime_layout import APPLICATION_PATHS
+    from winws_runtime.health.machine_facts import service_image_path
+    from winws_runtime.engine import driver, winapi
+
+    facts: list[str] = []
+    for name in ("WinDivert.dll", "Monkey64.sys"):
+        path = APPLICATION_PATHS.exe_dir / name
+        try:
+            with open(path, "rb") as stream:
+                facts.append(f"{name}: читается, {len(stream.read())} Б")
+        except OSError as exc:
+            facts.append(f"{name}: не читается ({exc.strerror or exc}, код {getattr(exc, 'winerror', None) or exc.errno})")
+
+    found = False
+    for name in driver.DRIVER_SERVICE_NAMES:
+        try:
+            info = winapi.query_service(name)
+        except Exception as exc:
+            facts.append(f"служба {name}: не удалось узнать ({exc})")
+            found = True
+            continue
+        if info is None:
+            continue
+        found = True
+        file_state = "файла нет" if driver.driver_file_is_missing(info.image_path) else "файл есть"
+        registry = "" if service_image_path(name) else ", записи в реестре нет"
+        facts.append(
+            f"служба {name}: состояние {info.state}, запуск {info.start_type}, "
+            f"путь {info.image_path or 'не указан'} ({file_state}{registry})"
+        )
+    if not found:
+        facts.append("служб драйвера нет")
+
+    try:
+        from winws_runtime.health.antivirus_detection import _detect_active_antivirus
+
+        facts.append(f"антивирус: {_detect_active_antivirus() or 'не найден'}")
+    except Exception:
+        pass
+    # «на объект ссылаются другие объекты» (0x8032000A) не проходит само: видно, чьи фильтры остались в Windows
+    # и работает ли рядом защита игры
+    from winws_runtime.health.game_protection import running_game_protection
+    from winws_runtime.health.wfp_holders import wfp_holders_facts
+
+    protection = running_game_protection()
+    facts.append(f"защита игр: {', '.join(protection) if protection else 'не работает'}")
+
+    held = wfp_holders_facts()
+    if held:
+        facts.append(held)
+    return "Драйвер: " + "; ".join(facts)
+
+
 # ---------------------------------------------------------------------------
 #  Проверка службы драйвера перед запуском
 # ---------------------------------------------------------------------------
@@ -227,8 +297,8 @@ def ensure_windivert_ready_before_spawn(
 ) -> WinDivertReadinessResult:
     """Проверяет перед запуском, что служба драйвера не застряла.
 
-    Проверка только читает состояние службы у диспетчера служб. Сам драйвер
-    программа не открывает и не ставит: это делает winws, у которого есть
+    Проверка читает состояние службы у диспетчера служб и убирает остановленную
+    запись, файла которой больше нет. Сам драйвер программа не открывает и не ставит: это делает winws, у которого есть
     своя защита от гонок запуска.
 
     Запуску мешают ровно два состояния (оба воспроизведены на живой Windows):

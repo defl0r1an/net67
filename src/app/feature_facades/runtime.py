@@ -90,6 +90,7 @@ class RuntimeFeature:
 
     def configure_notifications(self, *, notify) -> None:
         self.ui_port.configure_notifications(notify=notify)
+        self.objects.notify = notify
 
     def configure_installation_repair(self, *, updater_feature) -> None:
         from app.feature_facades.installation_repair import build_installation_repair_port

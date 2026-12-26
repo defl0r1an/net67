@@ -27,12 +27,36 @@ _BANNER_PATTERNS = (
     re.compile(r"^(?:github\s+)?version\s+\S+", re.IGNORECASE),
     # winws1/nfqws: "winws v70.3", "winws2.exe v1.0.3"
     re.compile(r"^(?:winws|nfqws)\d*(?:\.exe)?\s+v?\d", re.IGNORECASE),
+    # winws/winws2 перед проверкой пресета: "we have 54 user defined desync profile(s) and default low priority
+    # profile 0". Автоотчёты 2026-12-21: у 19 человек «причиной» отказа пресета показывалась эта строка, а настоящая
+    # («cannot access hostlist file …», «could not read tls_clienthello_18.bin») стояла ниже
+    # «… desync template(s)» — такая же строка о пресете
+    re.compile(r"^we have \d+ user defined desync (?:profile|template)", re.IGNORECASE),
 )
+
+# Ошибка одной стратегии на одном пакете: движок пропускает этот пакет без изменений и работает дальше. До 22.0.1.90
+# последняя такая строка называлась причиной, когда движок закрывали снаружи («код 1: desync ERROR. passing packet
+# unmodified.»). Ошибка загрузки скрипта (LUA ERROR без «desync ERROR» следом) причиной остаётся.
+_PACKET_ERROR = "desync error. passing packet"
+_LUA_ERROR = "lua error"
+
+
+def _drop_packet_errors(lines: list[str]) -> list[str]:
+    kept: list[str] = []
+    for line in lines:
+        if _PACKET_ERROR in line.lower():
+            while kept and _LUA_ERROR in kept[-1].lower():
+                kept.pop()
+            continue
+        kept.append(line)
+    return kept
+
 
 # Маркеры настоящей диагностики. Строка с ними никогда не считается служебной,
 # даже если формально похожа на баннер.
 _WINDIVERT_MARKERS = ("windivert:", "error opening filter")
-_ERROR_MARKERS = ("error", "ошибка")
+_ERROR_MARKERS = ("error", "ошибка", "cannot ", "could not", "can't", "no such file", "failed", "invalid", "unknown option",
+                  "not found", "not enough memory", "denied")
 
 FallbackLine = Literal["first", "last", "none"]
 
@@ -84,6 +108,7 @@ def relevant_error_line(output: str, *, fallback: FallbackLine = "first") -> str
     if not lines:
         return ""
 
+    lines = _drop_packet_errors(lines) or lines[:1]
     for line in reversed(lines):
         lower = line.lower()
         if any(marker in lower for marker in _WINDIVERT_MARKERS):

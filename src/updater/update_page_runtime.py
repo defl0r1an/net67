@@ -36,6 +36,7 @@ class UpdateDownloadState:
     handoff: object | None = None
     dpi_stopped_by_update: bool = False
     pending_after_dpi_stop: str = ""
+    waiting_for_game: bool = False
     installer_launched: bool = False
 
 
@@ -1275,10 +1276,35 @@ class UpdatePageRuntime(QObject):
             return
         self._request_update_dpi_stop(after_stop="installer")
 
+    def _wait_before_update_stop(self, after_stop: str) -> bool:
+        from winws_runtime.health.game_protection import refusing_protection
+
+        state = self._download_state
+        if state.waiting_for_game:
+            return True
+        protection = refusing_protection()
+        if not protection:
+            return False
+        state.waiting_for_game = True
+        self._view.update_download_status_text(f"Ждём закрытия игры с {protection}. Обновление продолжится само.")
+
+        def resume() -> None:
+            from PyQt6 import sip
+            if (sip.isdeleted(self) or self._cleanup_in_progress or self._download_state is not state
+                    or not state.is_installing or not state.waiting_for_game):
+                return
+            state.waiting_for_game = False
+            self._request_update_dpi_stop(after_stop=after_stop)
+
+        QTimer.singleShot(10000, resume)
+        return True
+
     def _request_update_dpi_stop(self, *, after_stop: str) -> None:
         if self._cleanup_in_progress:
             return
         if self._update_dpi_stop_runtime.is_running():
+            return
+        if self._wait_before_update_stop(after_stop):
             return
         self._download_state.pending_after_dpi_stop = str(after_stop or "")
         reason = (
@@ -1485,6 +1511,7 @@ class UpdatePageRuntime(QObject):
         self._view.mark_update_download_failed(message)
         self._on_download_failed(message)
         self._download_state.is_installing = False
+        self._download_state.waiting_for_game = False
         self._view.set_update_check_enabled(True)
         if self._download_state.dpi_stopped_by_update:
             self._download_state.dpi_stopped_by_update = False

@@ -28,10 +28,13 @@ from winws_runtime.health.windivert_diagnostics import (
     _ERROR_BAD_PATHNAME,
     _ERROR_DRIVER_BLOCKED,
     _ERROR_DRIVER_FAILED_PRIOR_UNLOAD,
+    _ERROR_FILE_NOT_FOUND,
     _ERROR_GEN_FAILURE,
     _ERROR_INVALID_IMAGE_HASH,
     _ERROR_INVALID_PARAMETER,
     _ERROR_NOT_ENOUGH_MEMORY,
+    _ERROR_NO_SUCH_DEVICE,
+    _ERROR_PATH_NOT_FOUND,
     _ERROR_PROCESS_ABORTED,
     _ERROR_SERVICE_DEPENDENCY_FAIL,
     _ERROR_SERVICE_DISABLED,
@@ -231,6 +234,9 @@ def diagnose_winws_exit(exit_code: int, stderr: str = "") -> Optional[WinDivertD
 
     # 2. Dispatch to specific handlers
     handler = _EXIT_CODE_HANDLERS.get(win32_error)
+    # 2 и 3 — слишком общие коды: о драйвере они говорят, только если winws сам назвал WinDivert
+    if win32_error in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND) and "error opening filter" in stderr_lower:
+        handler = _handle_driver_file_not_found
     if handler:
         diag = handler(exit_code, stderr)
         diag.exit_code = exit_code
@@ -239,7 +245,8 @@ def diagnose_winws_exit(exit_code: int, stderr: str = "") -> Optional[WinDivertD
         return diag
 
     # 3. Fallback: generic WinDivert error
-    if "windivert" in stderr_lower or "error opening filter" in stderr_lower:
+    # «windivert:» с двоеточием — так движок начинает свои ошибки; само слово есть и в путях к файлам фильтров
+    if "windivert:" in stderr_lower or "error opening filter" in stderr_lower:
         first_line = _extract_relevant_error_line(stderr)[:200]
         return WinDivertDiagnosis(
             cause=f"Ошибка WinDivert (код {format_windows_error_code(exit_code)})",
@@ -310,7 +317,40 @@ def _handle_access_denied(exit_code: int, stderr: str) -> WinDivertDiagnosis:
 
 
 def _handle_driver_blocked(exit_code: int, stderr: str) -> WinDivertDiagnosis:
+    from winws_runtime.health.machine_facts import is_arm64
+
+    if is_arm64():
+        return WinDivertDiagnosis(
+            cause="Этот комплект драйверов net67 не предназначен для Windows на ARM",
+            solution="На этом компьютере можно использовать прокси для отдельных приложений",
+        )
     return _diagnosis_from_table(_ERROR_DRIVER_BLOCKED)
+
+
+def _handle_driver_file_not_found(exit_code: int, stderr: str) -> WinDivertDiagnosis:
+    missing = _check_windivert_files()
+    if missing:
+        return WinDivertDiagnosis(
+            cause=f"В папке {APPLICATION_PATHS.exe_dir} нет файла {', '.join(missing)}",
+            solution="Проверьте журнал защиты Windows и восстановите установку net67",
+        )
+    from winws_runtime.engine import driver, winapi
+
+    try:
+        info = winapi.query_service(driver.OWN_DRIVER_SERVICE_NAME)
+    except OSError:
+        info = None
+    if info and info.image_path and not driver.is_own_driver(info.image_path, [str(APPLICATION_PATHS.root)]):
+        return WinDivertDiagnosis(
+            cause=f"Служба драйвера указывает на другой файл {driver.driver_file_on_disk(info.image_path)}",
+            solution="Закройте другую копию программы и повторите запуск",
+            cause_is_exact=False,
+        )
+    return WinDivertDiagnosis(
+        cause="Файлы драйвера на месте, но Windows не смогла их загрузить",
+        solution="Проверьте журнал защиты Windows и перезагрузите компьютер",
+        cause_is_exact=False,
+    )
 
 
 def _handle_driver_prior_unload(exit_code: int, stderr: str) -> WinDivertDiagnosis:
@@ -450,12 +490,36 @@ def _handle_process_aborted(exit_code: int, stderr: str) -> WinDivertDiagnosis:
 
 
 def _diagnose_wfp_leftovers(code: int) -> WinDivertDiagnosis:
-    """Фильтры WFP от прошлого запуска ещё не убраны или их держит чужая программа.
+    """Windows отказалась ставить фильтры обхода.
 
-    Базовый текст общий, а подсказка о конфликте называет виновника по имени,
-    если его удалось найти.
+    Базовый текст общий; если найден другой обход или работает защита игры, подсказка называет их по имени. Защита игры —
+    предположение, а не доказанная причина, поэтому «возможно».
     """
     diagnosis = _diagnosis_from_table(code)
+    hint = describe_windivert_conflict_hint()
+    if hint:
+        diagnosis.solution = f"{hint}. {diagnosis.solution}"
+        return diagnosis
+    from winws_runtime.health.game_protection import refusing_protection, running_game_protection
+
+    refusing = refusing_protection() if code == _FWP_E_IN_USE else ""
+    if refusing:
+        diagnosis.solution = (
+            f"Открыта игра с защитой {refusing}: пока она работает, Windows не принимает новые фильтры. "
+            "Закройте игру — обход включится сам. Чтобы играть с обходом, включайте net67 до запуска игры"
+        )
+        return diagnosis
+    protection = running_game_protection()
+    if protection:
+        diagnosis.solution = (
+            f"Сейчас работает защита игр от читов ({', '.join(protection)}) — возможно, мешает она. {diagnosis.solution}"
+        )
+    return diagnosis
+
+
+def _handle_no_such_device(exit_code: int, stderr: str) -> WinDivertDiagnosis:
+    """433: драйвер останавливают, пока им кто-то пользуется (отчёт 2026-12-22: рядом работал чужой winws.exe)."""
+    diagnosis = _diagnosis_from_table(_ERROR_NO_SUCH_DEVICE)
     hint = describe_windivert_conflict_hint()
     if hint:
         diagnosis.solution = f"{hint}. {diagnosis.solution}"
@@ -484,6 +548,7 @@ _EXIT_CODE_HANDLERS = {
     _ERROR_INVALID_PARAMETER: _handle_invalid_parameter,
     _ERROR_BAD_PATHNAME: _handle_bad_pathname,
     _ERROR_PROCESS_ABORTED: _handle_process_aborted,
+    _ERROR_NO_SUCH_DEVICE: _handle_no_such_device,
     _FWP_E_ALREADY_EXISTS: _handle_fwp_already_exists,
     _FWP_E_IN_USE: _handle_fwp_in_use,
 }
@@ -631,17 +696,9 @@ def _check_bfe_service() -> bool:
 
 def _check_secure_boot() -> bool:
     """Return True if Secure Boot is ENABLED (via registry)."""
-    try:
-        import winreg
-        key = winreg.OpenKey(
-            winreg.HKEY_LOCAL_MACHINE,
-            r"SYSTEM\CurrentControlSet\Control\SecureBoot\State",
-        )
-        val, _ = winreg.QueryValueEx(key, "UEFISecureBootEnabled")
-        winreg.CloseKey(key)
-        return val == 1
-    except Exception:
-        return False  # key doesn't exist = Secure Boot not available
+    from winws_runtime.health.machine_facts import secure_boot_enabled
+
+    return secure_boot_enabled()
 
 
 def _find_stuck_windivert_driver_service() -> Optional[str]:
