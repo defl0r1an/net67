@@ -81,6 +81,19 @@ def _apply(feature, root: str, *, fakes_catalog_loader=_fakes_catalog, **kwargs)
 
 
 class StrategyScanApplyTests(unittest.TestCase):
+    def test_native_preset_is_not_edited_by_regular_apply(self):
+        source = (
+            "# net67:native-selection:v1\n--wf-tcp-out=443\n"
+            "--filter-tcp=443\n--lua-desync=orchestra:key=tls:db=user/orchestra/orchestra.sqlite\n"
+        )
+        with TemporaryDirectory() as temp_dir:
+            for prefix in ("", "\ufeff"):
+                feature = _PresetFeature(prefix + source)
+                with self.assertRaisesRegex(ValueError, "выберите обычный пресет"):
+                    _apply(feature, temp_dir)
+                self.assertEqual(feature.save_count, 0)
+                self.assertEqual(feature.text, prefix + source)
+
     def test_best_pair_is_written_together_or_not_at_all(self):
         from blockcheck.strategy_search.probe_profile import build_probe_profile
 

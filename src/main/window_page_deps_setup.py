@@ -29,6 +29,7 @@ def build_window_page_deps_sources(*, features, state, page_actions) -> PageDeps
             "open_folder": page_actions.open_folder,
             "open_preset_raw_editor": page_actions.open_preset_raw_editor,
             "open_profile_setup": page_actions.open_profile_setup,
+            "open_native_site": page_actions.open_native_site,
             "request_exit": page_actions.request_exit,
             "set_status": page_actions.set_status,
             "show_active_mode_control_page": page_actions.show_active_mode_control_page,

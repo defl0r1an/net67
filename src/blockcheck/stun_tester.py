@@ -9,6 +9,7 @@ from blockcheck.config import STUN_TIMEOUT
 from utils.net_failure import FAILURE_RESET, FAILURE_TIMEOUT, FAILURE_UNREACHABLE, classify
 from blockcheck.models import SingleTestResult, TestStatus, TestType
 from utils.net_resolve import DEFAULT_DNS_TIMEOUT, resolve_addrinfo
+from utils.socket_cancel import SocketCancel
 
 
 def build_stun_request() -> bytes:
@@ -158,6 +159,7 @@ def test_stun(
     timeout: int = STUN_TIMEOUT,
     retries: int = 2,
     family: socket.AddressFamily | None = None,
+    cancel: SocketCancel | None = None,
 ) -> SingleTestResult:
     """Test a STUN server via UDP with retries, return SingleTestResult.
 
@@ -170,13 +172,27 @@ def test_stun(
         timeout: Total timeout budget in seconds.
         retries: Number of retry rounds.
         family: Optional forced address family (AF_INET / AF_INET6).
+        cancel: «Стоп» прогона: закрывает сокет сразу; итог — error_code "CANCELLED".
     """
+    token = cancel or SocketCancel()
     start = time.monotonic()
     target_name = f"{host}:{port}"
 
+    def cancelled() -> SingleTestResult:
+        return SingleTestResult(
+            target_name=target_name, test_type=TestType.STUN,
+            status=TestStatus.ERROR, error_code="CANCELLED",
+            time_ms=round((time.monotonic() - start) * 1000, 2),
+            detail="Проверку остановили",
+        )
+
+    if token.cancelled:
+        return cancelled()
     try:
         addresses = _resolve_udp_addresses(host, port, family=family)
     except (socket.gaierror, OSError):
+        if token.cancelled:
+            return cancelled()
         return SingleTestResult(
             target_name=target_name, test_type=TestType.STUN,
             status=TestStatus.FAIL, error_code="DNS_ERR",
@@ -184,6 +200,8 @@ def test_stun(
             detail=f"DNS resolution failed for {host}",
         )
 
+    if token.cancelled:
+        return cancelled()
     if not addresses:
         return SingleTestResult(
             target_name=target_name,
@@ -217,12 +235,25 @@ def test_stun(
             sock = None
             try:
                 sock = socket.socket(af, socktype, proto)
-                sock.settimeout(min(per_attempt, max(0.5, remaining)))
+                if not token.track(sock):
+                    break
+                sock.settimeout(min(per_attempt, remaining))
 
                 request = build_stun_request()
                 sock.sendto(request, target_addr)
 
-                response, _addr = sock.recvfrom(1024)
+                response, sender = sock.recvfrom(1024)
+                if token.cancelled:
+                    return cancelled()
+                # Сокет UDP не соединён. Посторонний пакет и запоздалый
+                # ответ на предыдущую пробу ничего не говорят об этой.
+                if sender[:2] != target_addr[:2] or (
+                    len(response) >= 20 and response[4:8] == request[4:8] and response[8:20] != request[8:20]
+                ):
+                    last_error = "Пришёл ответ на другой запрос"
+                    last_code = "UNRELATED"
+                    last_status = TestStatus.ERROR
+                    continue
                 elapsed = (time.monotonic() - start) * 1000
                 parsed = parse_stun_response(response)
 
@@ -276,13 +307,22 @@ def test_stun(
                 break
             finally:
                 if sock:
+                    token.release(sock)
                     try:
                         sock.close()
                     except Exception:
                         pass
 
-        if stop_scan:
+        if stop_scan or token.cancelled:
             break
+
+    if token.cancelled:
+        return cancelled()
+    if not last_family:
+        # Поиск адреса мог занять весь отведённый срок. Запрос не уходил.
+        last_error = "Не хватило времени на проверку UDP"
+        last_code = "NOT_SENT"
+        last_status = TestStatus.ERROR
 
     return SingleTestResult(
         target_name=target_name, test_type=TestType.STUN,

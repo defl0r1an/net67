@@ -248,9 +248,15 @@ def plan_selected_preset_strategy_apply(
     """
     from copy import deepcopy
 
+    from orchestra.public import is_native_config
     from profile.parser import parse_preset_text
-    from profile.serializer import append_profile_from_template
+    from profile.serializer import append_profile_from_template, serialize_preset
     from settings.mode import ENGINE_WINWS2
+
+    # Между подбором и нажатием «Применить» пользователь мог сменить
+    # пресет. Проверка нужна внутри общей операции чтения и записи.
+    if is_native_config(serialize_preset(source)):
+        raise ValueError("Активен автоподбор для сайтов. Чтобы записать стратегию, выберите обычный пресет.")
 
     updated = deepcopy(source)
     cleaned_strategy_lines = [line.strip() for line in strategy_lines if line and line.strip()]

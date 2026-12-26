@@ -214,6 +214,7 @@ def build_blockcheck_page_kwargs(
     notify=None,
     presets_feature=None,
     open_profile_setup=None,
+    open_native_site=None,
 ) -> dict:
     _ = page_name
 
@@ -249,7 +250,9 @@ def build_blockcheck_page_kwargs(
             file_name = presets_feature.get_stored_source_preset_file_name(method)
             return presets_feature.get_preset_source_path_by_file_name(method, file_name) if file_name else None
 
-        return open_profile(action, selected_path=_selected_path, navigate=open_profile_setup)
+        return open_profile(
+            action, selected_path=_selected_path, navigate=open_profile_setup, navigate_native=open_native_site,
+        )
 
     return {
         "blockcheck_feature": blockcheck_feature,

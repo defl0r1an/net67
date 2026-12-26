@@ -3,10 +3,9 @@
 Discord и Telegram звонят по UDP. STUN-сервер — самый простой способ узнать,
 проходит ли UDP: отправляем короткий запрос и ждём любой ответ.
 
-Раньше «ответ пришёл, но разобрать не удалось» записывалось как «заблокирован»,
-хотя сам факт ответа и значит, что UDP проходит. Здесь любой ответ — «UDP
-работает», а «звонки могут не работать» пишется, только если не ответил ни
-один сервер.
+Раньше «ответ пришёл, но разобрать не удалось» записывалось как «заблокирован».
+Даже необычный ответ от проверяемого узла подтверждает обмен по UDP.
+Пакет от другого отправителя или к другому запросу исключается из оценки.
 """
 
 from __future__ import annotations
@@ -16,13 +15,11 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 
 from diagnostics.verdict import Level
+from utils.socket_cancel import SocketCancel
 
 __all__ = ["VoiceReport", "VoiceServer", "check_voice", "summarize_voice"]
 
 GROUP_TELEGRAM = "telegram"
-
-# Коды ``SingleTestResult.error_code`` из ``blockcheck.stun_tester``.
-_ANSWERED_CODES = {"", "PARSE_ERR"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,43 +60,52 @@ def _describe(result) -> tuple[bool, str, bool]:
     code = str(getattr(result, "error_code", "") or "")
     if status == "ok":
         return True, "отвечает", True
-    if code in _ANSWERED_CODES:
+    if code == "PARSE_ERR":
         return True, "отвечает (ответ необычный, но UDP проходит)", True
     if code == "TIMEOUT":
-        return False, "не ответил — UDP до него не доходит", True
+        return False, "не ответил за отведённое время", True
     if code == "DNS_ERR":
         return False, "не удалось узнать адрес сервера — проверить его не вышло", False
     if code == "RESET":
         return False, "сервер отклонил запрос (порт закрыт)", True
+    if code == "CANCELLED":
+        return False, "проверку сняли", False
     if code == "UNREACHABLE":
         # Нет маршрута (часто — нет IPv6 или сети вовсе): о закрытом UDP это ничего не говорит.
         return False, "до адреса сервера нет дороги — проверить его не вышло", False
-    return False, str(getattr(result, "detail", "") or "ошибка проверки"), False
+    if code == "UNRELATED":
+        return False, "пришёл ответ на другой запрос", False
+    if code == "NOT_SENT":
+        return False, "не хватило времени на проверку UDP", False
+    return False, "не удалось выполнить проверку", False
 
 
-def check_voice(submit: Callable[..., Future], wait: Callable[[Future], object]) -> tuple[VoiceServer, ...]:
-    """Опрашивает все STUN-серверы параллельно. ``submit``/``wait`` — от прогона."""
+def check_voice(
+    submit: Callable[..., Future], wait: Callable[[Future], object], *, cancel: SocketCancel | None = None
+) -> tuple[VoiceServer, ...]:
+    """Опрашивает все STUN-серверы параллельно. ``submit``/``wait``/``cancel`` — от прогона."""
     from blockcheck.data_lists import STUN_TARGETS
     from blockcheck.stun_tester import test_stun
 
     planned = []
     for target in STUN_TARGETS:
+        if cancel is not None and cancel.cancelled:
+            break
         host, port = _parse_target(target["value"])
-        planned.append((target["name"], host, target.get("group", "general"), submit(test_stun, host, port)))
+        planned.append((target["name"], host, target.get("group", "general"), submit(test_stun, host, port, cancel=cancel)))
 
     servers: list[VoiceServer] = []
     for name, host, group, future in planned:
         try:
             answered, text, decided = _describe(wait(future))
-        except Exception as exc:  # отдельный сервер не должен ронять отчёт
-            answered, text, decided = False, f"ошибка проверки ({exc})", False
+        except Exception:  # отдельный сервер не должен ронять отчёт
+            answered, text, decided = False, "не удалось выполнить проверку", False
         servers.append(VoiceServer(name=name, host=host, answered=answered, text=text, decided=decided, group=group))
     return tuple(servers)
 
 
 def summarize_voice(servers: tuple[VoiceServer, ...]) -> VoiceReport:
-    """Итог по звонкам. Серверы Telegram судятся отдельно: если молчат только
-    они, это блокировка звонков Telegram, а не «UDP вообще не проходит»."""
+    """Молчание только серверов Telegram не переносим на остальные приложения."""
     if not servers:
         return VoiceReport(Level.UNKNOWN, "Голосовые серверы не проверялись", servers)
     # Судим только по серверам, проверка которых состоялась: «не узнали адрес» — не «UDP закрыт».
@@ -107,16 +113,16 @@ def summarize_voice(servers: tuple[VoiceServer, ...]) -> VoiceReport:
     if not decided:
         return VoiceReport(
             Level.UNKNOWN,
-            "Голосовые серверы проверить не удалось: не получилось узнать их адреса",
+            "Не удалось проверить доступность голосовых серверов",
             servers,
-            ("Повторите проверку. Если повторяется — проверьте DNS в разделе «Настройка DNS».",),
+            ("Повторите проверку. Если не удаётся узнать адреса серверов, проверьте настройки DNS.",),
         )
     telegram = [item for item in decided if item.group == GROUP_TELEGRAM]
     general = [item for item in decided if item not in telegram]
     general_ok = any(item.answered for item in general) if general else True
     telegram_ok = any(item.answered for item in telegram) if telegram else True
     strategy_advice = (
-        "Подберите стратегию для звонков: «Подбор стратегии» → «Голосовые звонки Discord и Telegram (STUN)».",
+        "Нажмите «Подобрать стратегию для звонков» — нужный пункт «Голосовые звонки» выберется сам.",
     )
     if not general_ok:
         return VoiceReport(

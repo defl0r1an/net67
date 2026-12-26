@@ -13,6 +13,7 @@ class WindowPageActions:
     show_page: Callable[..., Any]
     show_active_mode_control_page: Callable[..., Any]
     open_profile_setup: Callable[..., Any]
+    open_native_site: Callable[[str], bool]
     on_profile_setup_changed: Callable[..., Any]
     open_preset_raw_editor: Callable[..., Any]
     open_custom_dns_server: Callable[..., Any]
@@ -57,6 +58,12 @@ def open_profile_setup_for_method(window, method, profile_key, *, allow_internal
     from main.window_page_presenters import open_profile_setup_for_method as _open_profile_setup_for_method
 
     return bool(_open_profile_setup_for_method(window, method, profile_key, allow_internal=allow_internal))
+
+
+def open_native_site(window, host: str) -> bool:
+    from presets.ui.native_selection import open_native_site as _open_native_site
+
+    return bool(_open_native_site(window, host))
 
 
 def apply_profile_setup_change_for_method(
@@ -169,6 +176,7 @@ def build_window_page_actions(*, window, appearance_actions) -> WindowPageAction
             window,
             allow_internal=allow_internal,
         ),
+        open_native_site=lambda host: open_native_site(window, host),
         open_profile_setup=lambda method, profile_key: open_profile_setup_for_method(
             window,
             method,

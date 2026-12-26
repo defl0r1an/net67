@@ -253,7 +253,9 @@ def target_rows(item: dict) -> tuple[ViewRow, ...]:
         rows.append(ViewRow(FAIL, "Как блокируют", str(item["cause_text"])))
     preset_profile = item.get("preset_profile")
     if isinstance(preset_profile, dict) and preset_profile.get("text"):
-        rows.append(ViewRow(INFO, "Профиль пресета", str(preset_profile["text"])))
+        action = preset_profile.get("action")
+        auto = isinstance(action, dict) and action.get("native_site")
+        rows.append(ViewRow(INFO, "Автоподбор" if auto else "Профиль пресета", str(preset_profile["text"])))
     rows.extend(video_node_rows(item.get("video_node")))
     if "registry" in item:
         rows.append(ViewRow(INFO, "Реестр РКН", _registry_text(item)))
