@@ -131,6 +131,11 @@ class InstallerRuntimeSwapTests(unittest.TestCase):
         self.assertIn("not DirExists(LiveDir) and DirExists(BackupDir)", recovery)
         self.assertIn("TryRenameRuntimeDirectory(BackupDir, LiveDir)", recovery)
 
+    def test_silent_setup_reports_a_failed_swap_to_the_caller(self) -> None:
+        # Inno может записать успех ещё до замены папки и вернуть 0 после RaiseException.
+        on_exit = _routine(self.iss, "GetCustomSetupExitCode")
+        self.assertRegex(on_exit, r"if RuntimeSwapSucceeded then\s+Result := 0\s+else\s+Result := 67;")
+
     def test_failed_swap_stops_finalization(self) -> None:
         step_changed = _routine(self.iss, "CurStepChanged")
         failure_branch = step_changed[step_changed.index("if not RuntimeSwapSucceeded then"):]
