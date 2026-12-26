@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import os
 import sys
-import time
 import unittest
 from pathlib import Path
 
@@ -64,14 +63,14 @@ class ModeResizeTests(unittest.TestCase):
         self.addCleanup(window.deleteLater)
         return window
 
-    def _drain(self, seconds: float, collect=lambda: None) -> list:
-        values = []
-        deadline = time.time() + seconds
-        while time.time() < deadline:
-            _APP.processEvents()
-            values.append(collect())
-            time.sleep(0.01)
-        return values
+    def _wait_for_finish(self, window) -> None:
+        from PyQt6.QtTest import QSignalSpy
+
+        # Округление размера может дать нужную ширину ещё до сигнала finished.
+        animation = window._net67_mode_resize
+        self.assertIsNotNone(animation)
+        self.assertTrue(QSignalSpy(animation.finished).wait(3000))
+        self.assertIsNone(window._net67_mode_resize)
 
     def test_shrinking_goes_through_frames(self) -> None:
         """Иначе это тот же скачок, только через анимацию."""
@@ -80,9 +79,15 @@ class ModeResizeTests(unittest.TestCase):
         window = self._window(self.advanced_size, self.advanced_min)
 
         self.assertTrue(animate_window_size_for_mode(window, False))
-        widths = self._drain(0.8, lambda: window.width())
+        animation = window._net67_mode_resize
+        widths = [window.width()]
+        for frame in (1, 2, 3):
+            animation.setCurrentTime(animation.duration() * frame // 3)
+            widths.append(window.width())
 
         self.assertGreaterEqual(len(set(widths)), 3)
+        self.assertEqual(widths, sorted(widths, reverse=True))
+        self.assertEqual(widths[-1], self.simple_size[0])
 
     def test_shrinking_arrives_exactly(self) -> None:
         """Минимум прежнего режима держал бы окно на полпути."""
@@ -91,7 +96,7 @@ class ModeResizeTests(unittest.TestCase):
         window = self._window(self.advanced_size, self.advanced_min)
 
         animate_window_size_for_mode(window, False)
-        self._drain(0.8)
+        self._wait_for_finish(window)
 
         self.assertEqual((window.width(), window.height()), tuple(self.simple_size))
         self.assertEqual(window.minimumWidth(), self.simple_min[0])
@@ -103,8 +108,9 @@ class ModeResizeTests(unittest.TestCase):
         window = self._window(self.simple_size, self.simple_min)
 
         self.assertTrue(animate_window_size_for_mode(window, True))
-        _APP.processEvents()
+        window._net67_mode_resize.setCurrentTime(16)
 
+        self.assertGreater(window.width(), self.simple_size[0])
         self.assertLess(window.width(), self.advanced_size[0])
         self.assertEqual(window.minimumWidth(), self.simple_min[0])
 
@@ -115,7 +121,7 @@ class ModeResizeTests(unittest.TestCase):
         window = self._window(self.simple_size, self.simple_min)
 
         animate_window_size_for_mode(window, True)
-        self._drain(0.8)
+        self._wait_for_finish(window)
 
         self.assertEqual((window.width(), window.height()), tuple(self.advanced_size))
         self.assertEqual(window.minimumWidth(), self.advanced_min[0])
@@ -128,7 +134,7 @@ class ModeResizeTests(unittest.TestCase):
         calls = []
 
         animate_window_size_for_mode(window, False, on_finished=lambda: calls.append(1))
-        self._drain(0.9)
+        self._wait_for_finish(window)
 
         self.assertEqual(calls, [1])
 
@@ -169,16 +175,64 @@ class ModeResizeTests(unittest.TestCase):
         self.assertFalse(animate_window_size_for_mode(window, False))
         self.assertEqual(window.width(), self.advanced_size[0])
 
+    def test_switching_back_before_the_first_frame_cancels_the_old_target(self) -> None:
+        from PyQt6.QtCore import QEvent, QPropertyAnimation
+
+        from ui.window_mode_geometry import animate_window_size_for_mode
+
+        for advanced, size, minimum in (
+            (True, self.advanced_size, self.advanced_min),
+            (False, self.simple_size, self.simple_min),
+        ):
+            with self.subTest(advanced=advanced):
+                window = self._window(size, minimum)
+                calls = []
+                self.assertTrue(animate_window_size_for_mode(window, not advanced, on_finished=lambda: calls.append(1)))
+                first = window._net67_mode_resize
+                # Оба клика попадают в одну очередь до первого кадра изменения размера.
+                self.assertTrue(animate_window_size_for_mode(window, advanced, on_finished=lambda: calls.append(2)))
+                self.assertEqual(first.state(), QPropertyAnimation.State.Stopped)
+                self.assertIsNone(window._net67_mode_resize)
+                self.assertEqual(calls, [2])
+                self.assertEqual((window.width(), window.height()), tuple(size))
+                self.assertEqual((window.minimumWidth(), window.minimumHeight()), tuple(minimum))
+                _APP.sendPostedEvents(first, QEvent.Type.DeferredDelete)
+                self.assertEqual(window.findChildren(QPropertyAnimation), [])
+
+    def test_instant_resize_cancels_an_animated_resize(self) -> None:
+        from PyQt6.QtCore import QPropertyAnimation
+
+        from ui.window_mode_geometry import animate_window_size_for_mode, apply_window_size_for_mode
+
+        window = self._window(self.advanced_size, self.advanced_min)
+        calls = []
+        self.assertTrue(animate_window_size_for_mode(window, False, on_finished=lambda: calls.append(1)))
+        first = window._net67_mode_resize
+        first.setCurrentTime(60)
+        apply_window_size_for_mode(window, True)
+
+        self.assertEqual(first.state(), QPropertyAnimation.State.Stopped)
+        self.assertIsNone(window._net67_mode_resize)
+        self.assertEqual((window.width(), window.height()), tuple(self.advanced_size))
+        self.assertEqual(window.minimumWidth(), self.advanced_min[0])
+        self.assertEqual(calls, [])
+
     def test_second_switch_wins(self) -> None:
         """Две анимации тянули бы размер в разные стороны."""
         from ui.window_mode_geometry import animate_window_size_for_mode
 
         window = self._window(self.advanced_size, self.advanced_min)
 
-        animate_window_size_for_mode(window, False)
-        self._drain(0.1)
-        animate_window_size_for_mode(window, True)
-        self._drain(0.9)
+        calls = []
+        self.assertTrue(animate_window_size_for_mode(window, False, on_finished=lambda: calls.append(1)))
+        first = window._net67_mode_resize
+        first.setCurrentTime(100)
+        self.assertLess(window.width(), self.advanced_size[0])
+        self.assertTrue(animate_window_size_for_mode(window, True, on_finished=lambda: calls.append(2)))
+        # Даже запоздалый сигнал старого перехода не должен сбросить новый.
+        first.finished.emit()
+        self._wait_for_finish(window)
+        self.assertEqual(calls, [2])
 
         self.assertEqual((window.width(), window.height()), tuple(self.advanced_size))
 

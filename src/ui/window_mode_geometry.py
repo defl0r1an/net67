@@ -48,17 +48,30 @@ def _apply_min_size(window, min_width: int, min_height: int) -> bool:
         return False
 
 
+def _cancel_mode_resize(window) -> None:
+    # До первого кадра размер ещё совпадает с исходным. При возврате в этот
+    # режим новой анимации не будет, но старая всё равно поменяет размер.
+    previous = getattr(window, "_net67_mode_resize", None)
+    if previous is None:
+        return
+    window._net67_mode_resize = None
+    try:
+        previous.stop()
+    except RuntimeError:
+        # Qt мог уже удалить остановленную анимацию.
+        pass
+
+
 def animate_window_size_for_mode(window, advanced: bool, *, on_finished=None) -> bool:
     """Плавно подгоняет размер окна под режим.
 
-    False — движения не будет: окно развёрнуто, анимации отключены,
-    размер уже нужный. Тогда размер ставит apply_window_size_for_mode,
-    как раньше, и вызывающий обязан её позвать: молча оставить окно
-    прежнего размера хуже, чем поменять его рывком.
+    При отказе возвращает False, чтобы вызывающий код выставил размер сразу.
+    Если окно уже нужного размера, применяет минимум и сообщает о завершении.
     """
     if window is None:
         return False
 
+    _cancel_mode_resize(window)
     advanced = bool(advanced)
 
     # Развёрнутое окно не трогаем: пользователь сам его развернул.
@@ -98,25 +111,10 @@ def animate_window_size_for_mode(window, advanced: bool, *, on_finished=None) ->
     if not growing and not _apply_min_size(window, min_width, min_height):
         return False
 
-    previous = getattr(window, "_net67_mode_resize", None)
-    if previous is not None:
-        # Второе переключение до конца первого: старую анимацию надо
-        # снять, иначе две тянут размер в разные стороны.
-        try:
-            previous.stop()
-        except Exception:
-            pass
-
-    settled = []
-
     def _settle() -> None:
-        if settled:
+        if getattr(window, "_net67_mode_resize", None) is not animation:
             return
-        settled.append(True)
-        try:
-            window._net67_mode_resize = None
-        except Exception:
-            pass
+        window._net67_mode_resize = None
         if growing:
             _apply_min_size(window, min_width, min_height)
         if on_finished is not None:
@@ -129,18 +127,14 @@ def animate_window_size_for_mode(window, advanced: bool, *, on_finished=None) ->
         animation.setDuration(RESIZE_MS)
         animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         animation.finished.connect(_settle)
+        window._net67_mode_resize = animation
     except Exception as exc:
         log(f"[WINDOW] размер окна не анимирован: {exc}", "DEBUG")
         return False
 
-    try:
-        window._net67_mode_resize = animation
-    except Exception:
-        pass
+    start_managed_animation(animation, QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
 
-    start_managed_animation(animation)
-
-    if animation.duration() <= 0:
+    if window._net67_mode_resize is animation and animation.duration() <= 0:
         # Анимации выключили между проверкой и запуском.
         try:
             window.resize(target)
@@ -163,6 +157,8 @@ def apply_window_size_for_mode(window, advanced: bool, *, resize: bool = True) -
     if window is None:
         return
 
+    if resize:
+        _cancel_mode_resize(window)
     advanced = bool(advanced)
     min_width, min_height = get_min_size_for_mode(advanced)
 

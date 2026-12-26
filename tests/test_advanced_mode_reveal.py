@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import os
 import sys
-import time
 import unittest
 from pathlib import Path
 
@@ -76,11 +75,14 @@ class TabRevealTests(unittest.TestCase):
         self.addCleanup(bar.deleteLater)
         return bar
 
-    def _settle(self, seconds: float = 0.6) -> None:
-        deadline = time.time() + seconds
-        while time.time() < deadline:
-            _APP.processEvents()
-            time.sleep(0.01)
+    def _wait_for_reveal(self, bar, *names: str) -> None:
+        from PyQt6.QtTest import QSignalSpy
+
+        # Вкладки стартуют с разной задержкой. Пока ждём первую, вторая
+        # тоже может завершиться, поэтому подписываемся на все сразу.
+        signals = {name: QSignalSpy(bar.tabs[name]._net67_reveal.finished) for name in names}
+        for name, signal in signals.items():
+            self.assertTrue(len(signal) or signal.wait(3000), name)
 
     def test_new_tabs_start_invisible(self) -> None:
         bar = self._bar()
@@ -99,7 +101,7 @@ class TabRevealTests(unittest.TestCase):
         bar.set_groups(["root"])
         # Ждём: первая вкладка тоже появилась и тоже проявляется. Нас
         # интересует второй заход, когда она уже стоит на экране.
-        self._settle()
+        self._wait_for_reveal(bar, "root")
 
         bar.set_groups(["root", "system"])
 
@@ -111,7 +113,7 @@ class TabRevealTests(unittest.TestCase):
         _APP.processEvents()
         bar.set_groups(["root", "system", "diagnostics"])
 
-        self._settle()
+        self._wait_for_reveal(bar, "system", "diagnostics")
 
         for name in ("system", "diagnostics"):
             with self.subTest(tab=name):
