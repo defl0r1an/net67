@@ -162,6 +162,40 @@ def _inline(text: str, accent_hex: str) -> str:
     return _CODE_RE.sub(r"<span style='font-family: Consolas, monospace;'>\1</span>", escaped)
 
 
+def _table_cells(line: str) -> list[str]:
+    line = line.strip()
+    if not (line.startswith("|") and line.endswith("|") and len(line) > 2):
+        return []
+    return [cell.strip().replace(r"\|", "|") for cell in re.split(r"(?<!\\)\|", line[1:-1])]
+
+
+def _table_html(lines: list[str], start: int, accent_hex: str) -> tuple[str, int]:
+    # Вертикальная черта встречается и в обычном тексте. Таблицу отличает строка под заголовком.
+    header = _table_cells(lines[start])
+    if not header or start + 1 >= len(lines):
+        return "", start
+    separator = _table_cells(lines[start + 1])
+    if len(separator) != len(header) or not all(re.fullmatch(r":?-{3,}:?", cell) for cell in separator):
+        return "", start
+
+    def row(cells: list[str], tag: str) -> str:
+        content = "".join(f"<{tag} align='left'>{_inline(cell, accent_hex)}</{tag}>" for cell in cells)
+        return f"<tr>{content}</tr>"
+
+    rows = [row(header, "th")]
+    end = start + 2
+    while end < len(lines):
+        cells = _table_cells(lines[end])
+        if len(cells) != len(header):
+            break
+        rows.append(row(cells, "td"))
+        end += 1
+    return (
+        "<table border='1' cellspacing='0' cellpadding='5' style='margin: 4px 0 8px; border-collapse: collapse;'>"
+        + "".join(rows) + "</table>", end,
+    )
+
+
 def notes_html(notes: object, *, accent_hex: str) -> str:
     """Текст одного выпуска: «- …» — список, «# …» — подзаголовок, остальное — абзацы."""
     blocks: list[str] = []
@@ -172,7 +206,18 @@ def notes_html(notes: object, *, accent_hex: str) -> str:
             blocks.append("<ul style='margin: 2px 0 6px 0;'>" + "".join(items) + "</ul>")
             items.clear()
 
-    for raw in str(notes or "").replace("\r\n", "\n").split("\n"):
+    lines = str(notes or "").replace("\r\n", "\n").split("\n")
+    index = 0
+    while index < len(lines):
+        raw = lines[index]
+        if raw.lstrip().startswith("|"):
+            table, following = _table_html(lines, index, accent_hex)
+            if table:
+                flush()
+                blocks.append(table)
+                index = following
+                continue
+        index += 1
         line = raw.strip()
         if not line:
             flush()

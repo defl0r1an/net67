@@ -241,7 +241,7 @@ class UpdateStatusCard(CardWidget):
 
         if plan.check_enabled is not None:
             self.check_btn.setEnabled(plan.check_enabled)
-            self._update_accessibility()
+        self._update_accessibility()
 
     def set_check_enabled(self, enabled: bool) -> None:
         self.check_btn.setEnabled(bool(enabled))

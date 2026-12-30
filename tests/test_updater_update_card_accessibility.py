@@ -94,6 +94,14 @@ class UpdaterUpdateCardAccessibilityTests(unittest.TestCase):
         )
         self.assertIn("дождитесь завершения", card.check_btn.accessibleDescription().lower())
 
+    def test_button_accessibility_matches_visible_state_after_check(self):
+        card = UpdateStatusCard(language="ru")
+        card.start_checking()
+        card.stop_checking()
+        self.assertTrue(card.check_btn.isEnabled())
+        self.assertEqual(card.check_btn.accessibleName(), card.check_btn.text())
+        self.assertNotIn("недоступно", card.check_btn.property("screenReaderStateText").lower())
+
     def test_disabled_update_check_button_reports_unavailable_state(self) -> None:
         card = UpdateStatusCard(language="ru")
 

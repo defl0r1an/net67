@@ -27,6 +27,7 @@ class ServerCheckRecoveryState:
     retry_running: bool = False
     dpi_stopped: bool = False
     online_source_seen: bool = False
+    failed_version_source: bool = False
 
 
 @dataclass(slots=True)
@@ -1682,6 +1683,8 @@ class UpdatePageRuntime(QObject):
             return
         if str(status.get("status") or "").lower() == "online":
             self._server_check_recovery.online_source_seen = True
+        elif status.get("status") == "error" and not status.get("quota_only"):
+            self._server_check_recovery.failed_version_source = True
 
     def _maybe_retry_server_check_without_dpi(self) -> bool:
         recovery = self._server_check_recovery
@@ -1690,6 +1693,8 @@ class UpdatePageRuntime(QObject):
             or recovery.attempted
             or recovery.retry_running
             or recovery.online_source_seen
+            # Ошибка запроса квоты ничего не говорит о доступности файла версии.
+            or not recovery.failed_version_source
         ):
             return False
 

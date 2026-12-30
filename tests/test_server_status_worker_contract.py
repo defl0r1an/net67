@@ -14,6 +14,96 @@ if str(PROJECT_SRC) not in sys.path:
 
 
 class ServerStatusWorkerContractTests(unittest.TestCase):
+    def test_bad_reply_does_not_replace_valid_version_data(self):
+        from updater.server_status_workers import ServerCheckWorker
+
+        valid = {"version": "0.35.67", "release_notes": "Текст"}
+        for reply, expected in (
+            (["error"], None),
+            ({"stable": {"version": "oops"}}, None),
+            ({"dev": None, "stable": valid}, {"stable": valid}),
+        ):
+            with self.subTest(reply=reply), patch("updater.proxy_bypass.request_get_bypass_proxy") as request:
+                request.return_value.status_code = 200
+                request.return_value.json.return_value = reply
+                data, reason, _route = ServerCheckWorker._request_versions_json(
+                    "https://example.invalid", timeout=1, verify_ssl=True,
+                )
+                self.assertEqual(data, expected)
+                self.assertEqual(bool(reason), expected is None)
+
+    def test_partial_worker_crash_does_not_leave_rows_pending(self):
+        from updater.server_status_workers import ServerCheckWorker
+
+        widget = ServerCheckWorker()
+        pool = SimpleNamespace(servers=[{"name": "Primary"}])
+        states = {}
+        ended = []
+        widget.server_checked.connect(lambda name, state: states.update({name: state["status"]}))
+        widget.all_complete.connect(lambda: ended.append(True))
+        with (
+            patch("updater.server_pool.get_server_pool", return_value=pool),
+            patch("updater.telegram_updater.is_telegram_available", return_value=False),
+            patch("updater.server_status_workers.log"),
+        ):
+            widget.run()
+        self.assertEqual(states, {"Primary": "incomplete", "GitHub API": "incomplete", "Telegram Bot": "offline"})
+        self.assertEqual(ended, [True])
+
+    def test_servers_are_listed_before_probe_and_github_time_is_measured(self):
+        from updater import server_status_workers as workers
+
+        updates = []
+        worker = workers.ServerCheckWorker()
+        worker.server_checked.connect(lambda name, state: updates.append((name, state)))
+        pool = SimpleNamespace(servers=[])
+        clock = SimpleNamespace(perf_counter=Mock(side_effect=[10.0, 10.125]))
+        with (
+            patch("updater.server_pool.get_server_pool", return_value=pool),
+            patch("updater.telegram_updater.is_telegram_available", return_value=False),
+            patch.object(workers, "_time", clock),
+            patch("updater.github_release.check_rate_limit", return_value={"remaining": 0, "limit": 60}),
+        ):
+            worker.run()
+        self.assertEqual([(n, s["status"]) for n, s in updates[:2]],
+                         [("Telegram Bot", "pending"), ("GitHub API", "pending")])
+        status = updates[-1][1]
+        self.assertEqual(status["status"], "online")
+        self.assertEqual(status["rate_limit"], 0)
+        self.assertEqual(status["response_time"], 0.125)
+
+    def test_failed_quota_request_never_creates_a_fictitious_online_server(self):
+        from updater import server_status_workers as workers
+
+        for error in (TimeoutError(), SimpleNamespace(status_code=503)):
+            updates = []
+            worker = workers.ServerCheckWorker()
+            worker.server_checked.connect(lambda name, state: updates.append((name, state)))
+            with (
+                patch("updater.server_pool.get_server_pool", return_value=SimpleNamespace(servers=[])),
+                patch("updater.telegram_updater.is_telegram_available", return_value=False),
+                patch("updater.github_release.request_get_bypass_proxy", side_effect=[error]),
+            ):
+                worker.run()
+            name, status = updates[-1]
+            self.assertEqual((name, status["status"]), ("GitHub API", "error"))
+            self.assertFalse(status["is_current"])
+            self.assertTrue(status["quota_only"])
+            self.assertNotIn("rate_limit", status)
+            self.assertNotIn("response_time", status)
+
+    def test_cancellation_before_thread_start_sends_completion_once_without_network(self):
+        from updater.server_status_workers import ServerCheckWorker
+
+        worker = ServerCheckWorker()
+        finished = []
+        worker.all_complete.connect(lambda: finished.append(True))
+        worker.stop()
+        with patch("updater.server_pool.get_server_pool") as pool:
+            worker.run()
+        pool.assert_not_called()
+        self.assertEqual(finished, [True])
+
     def test_background_server_check_does_not_stop_running_dpi_on_network_error(self) -> None:
         from updater import server_status_workers
 
@@ -261,6 +351,21 @@ class UpdatePageRuntimeServerRecoveryTests(unittest.TestCase):
 
         runtime_feature.restart.assert_called_once_with()
         self.assertEqual(results, [(9, True)])
+
+    def test_unavailable_quota_alone_does_not_stop_bypass(self):
+        runtime, _view, actions = self._make_runtime()
+        with (
+            patch.object(runtime, "_start_server_check_workflow"),
+            patch.object(runtime, "_request_server_retry_without_dpi") as retry,
+            patch.object(runtime, "_start_version_check_workflow") as versions,
+        ):
+            runtime._continue_start_checks(telegram_only=False, keep_existing_rows=False)
+            runtime._on_server_checked("Telegram Bot", {"status": "offline"})
+            runtime._on_server_checked("GitHub API", {"status": "error", "quota_only": True})
+            runtime._on_servers_complete()
+        retry.assert_not_called()
+        actions.shutdown_sync.assert_not_called()
+        versions.assert_called_once()
 
     def test_page_runtime_retries_server_check_without_dpi_after_full_source_failure(self) -> None:
         runtime, _view, runtime_feature = self._make_runtime()

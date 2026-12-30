@@ -154,10 +154,11 @@ def check_rate_limit() -> Dict[str, Any]:
                 'reset': core_limit['reset'],
                 'reset_dt': datetime.fromtimestamp(core_limit['reset'])
             }
-    except Exception as e:
-        log(f"Ошибка проверки rate limit: {e}", "⚠️ RATE_LIMIT")
-    
-    return {'limit': 60, 'remaining': 0, 'reset': 0}
+        return {"error": f"HTTP {resp.status_code}"}
+    except Exception as exc:
+        # Нулевой остаток квоты имеет смысл только после ответа GitHub.
+        log(f"GitHub не сообщил лимит запросов ({type(exc).__name__})", "INFO")
+        return {"error": "Не удалось получить лимит"}
 
 def _get_cached_or_fetch(url: str, timeout: int = 10) -> Optional[Dict[str, Any]]:
     """Получает данные из кэша или делает запрос"""

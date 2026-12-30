@@ -101,17 +101,9 @@ def _tr(language: str, key: str, default: str) -> str:
     return tr_catalog(key, language=language, default=default)
 
 def make_links_clickable(text: str, accent_hex: str) -> str:
-    import re
+    from updater.release_notes import notes_html
 
-    url_pattern = r'(https?://[^\s<>"\']+)'
-
-    def replace_url(match):
-        url = match.group(1)
-        while url and url[-1] in '.,;:!?)':
-            url = url[:-1]
-        return f'<a href="{url}" style="color: {accent_hex};">{url}</a>'
-
-    return re.sub(url_pattern, replace_url, text)
+    return notes_html(text, accent_hex=accent_hex)
 
 def build_update_status_card_plan(
     *,
@@ -238,14 +230,17 @@ def build_server_row_plan(
     elif state == "blocked":
         status_text = tr("page.servers.table.status.blocked", "● Блок")
         status_color = (230, 180, 100)
-    elif state == "skipped":
-        status_text = tr("page.servers.table.status.waiting", "● Ожидание")
+    elif state == "pending":
+        status_text = tr("page.servers.table.status.pending", "● Проверяем")
+        status_color = (160, 160, 160)
+    elif state in ("skipped", "incomplete"):
+        status_text = tr("page.servers.table.status.unchecked", "● Не проверен")
         status_color = (160, 160, 160)
     else:
         status_text = tr("page.servers.table.status.offline", "● Офлайн")
         status_color = (220, 130, 130)
 
-    if status.get("response_time"):
+    if status.get("response_time") is not None and (status.get("response_time") or state == "online"):
         time_text = tr("page.servers.table.time.ms_template", "{ms}мс").format(
             ms=f"{status.get('response_time', 0) * 1000:.0f}"
         )

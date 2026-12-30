@@ -2937,6 +2937,14 @@ TEXTS: dict[str, dict[str, str]] = {
         "ru": "● Онлайн",
         "en": "● Online",
     },
+    "page.servers.table.status.pending": {
+        "ru": "● Проверяем",
+        "en": "● Checking",
+    },
+    "page.servers.table.status.unchecked": {
+        "ru": "● Не проверен",
+        "en": "● Not checked",
+    },
     "page.servers.table.status.blocked": {
         "ru": "● Блок",
         "en": "● Blocked",

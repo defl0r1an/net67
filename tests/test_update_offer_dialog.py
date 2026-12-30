@@ -80,6 +80,20 @@ class HistoryTests(unittest.TestCase):
 
 
 class NotesTextTests(unittest.TestCase):
+    def test_table_between_a_list_and_plain_text_escapes_cells(self):
+        text = "- пункт\n| Имя | Ответ |\n| :--- | ---: |\n| **Сеть** | <img src=x> \\| код |\nЕщё текст"
+        html = release_notes.notes_html(text, accent_hex="#00aaff")
+        self.assertIn("</ul><table", html)
+        self.assertEqual(html.count("<tr>"), 2)
+        self.assertIn("<b>Сеть</b>", html)
+        self.assertIn("&lt;img src=x&gt; | код", html)
+        self.assertNotIn("<img", html)
+        self.assertLess(html.index("</table>"), html.index("Ещё текст"))
+
+    def test_pipes_without_matching_separator_are_text(self):
+        for line in ("| A | B |\n| владелец | сайт |", "| A | B |\n|---|", "A | B"):
+            self.assertNotIn("<table", release_notes.notes_html(line, accent_hex="#00aaff"))
+
     def test_lines_github_adds_itself_are_dropped(self) -> None:
         notes = "- важное\n\n**Full Changelog**: https://github.com/a/b/compare/v1...v2"
 
