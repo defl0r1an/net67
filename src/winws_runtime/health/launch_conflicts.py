@@ -134,7 +134,7 @@ def find_windivert_holder_processes() -> List[Dict[str, str]]:
             )
             log(
                 f"Обнаружен чужой процесс с WinDivert.dll: {proc_name} (PID {pid}, {exe_path})",
-                "WARNING",
+                "INFO",
             )
     except Exception as e:
         log(f"Ошибка поиска процессов с WinDivert.dll: {e}", "DEBUG")
@@ -170,7 +170,7 @@ def find_foreign_windivert_service_paths() -> List[str]:
             foreign_paths.append(driver_path)
             log(
                 f"Служба {service_name} указывает на чужой драйвер WinDivert: {driver_path}",
-                "WARNING",
+                "INFO",  # сведение к разбору: о беде говорит сам отказ запуска
             )
 
     return foreign_paths

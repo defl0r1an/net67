@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import threading
 
 
 # Флаг скрытия консольного окна. На Windows любой subprocess без него
@@ -213,6 +214,19 @@ def remember_cache_entry(cache: dict, key, value, max_entries: int = 128) -> Non
 
 
 AT_CONFIG_MAX_FILES = 64
+_recent_configs: dict[str, None] = {}
+_recent_configs_lock = threading.Lock()
+
+
+def _remember_config(path: str) -> set[str]:
+    # Время файла не меняется при повторном использовании. Между проверкой и
+    # запуском другой поток может принять активный конфиг за самый старый.
+    with _recent_configs_lock:
+        _recent_configs.pop(path, None)
+        _recent_configs[path] = None
+        while len(_recent_configs) > 16:
+            _recent_configs.pop(next(iter(_recent_configs)))
+        return set(_recent_configs)
 
 
 def prune_at_config_cache(
@@ -229,7 +243,7 @@ def prune_at_config_cache(
         limit = AT_CONFIG_MAX_FILES
 
     # Проверка --dry-run может вытеснить самый старый файл, который нужен сразу после неё.
-    keep = {os.path.normcase(os.path.abspath(keep_path))}
+    keep = _remember_config(os.path.normcase(os.path.abspath(keep_path)))
     if launch_path:
         # В аргументе движка бывает короткое имя 8.3, а scandir отдаёт длинное.
         keep.add(os.path.normcase(os.path.abspath(launch_path)))
@@ -269,10 +283,13 @@ def prune_at_config_cache(
         norm = os.path.normcase(os.path.abspath(path))
         if norm in allowed:
             continue
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+        with _recent_configs_lock:
+            if norm in _recent_configs:
+                continue
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 def at_config_launch_arg(config_path: str, work_dir: str) -> str:

@@ -9,6 +9,7 @@ streaming into the startup-output file until death.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from log.log import log
@@ -27,10 +28,20 @@ from winws_runtime.runners.spawn_failure import (
 
 _STATUS_ACCESS_VIOLATION = 0xC0000005
 _STATUS_STACK_BUFFER_OVERRUN = 0xC0000409
+_STATUS_STACK_OVERFLOW = 0xC00000FD
+_CRASH_CODES = (_STATUS_ACCESS_VIOLATION, _STATUS_STACK_BUFFER_OVERRUN, _STATUS_STACK_OVERFLOW)
 # с этим кодом Windows закрывает программы при выходе из системы и выключении компьютера
 _DBG_TERMINATE_PROCESS = 0x40010004
-# с такими кодами процесс закрывают снаружи: диспетчер задач и команды Windows — 1, программы на .NET — -1
-_CLOSED_FROM_OUTSIDE_CODES = (1, 0xFFFFFFFF)
+# с такими кодами процесс закрывают снаружи: диспетчер задач и команды Windows — 1, программы на Python — 15, на .NET — -1
+_CLOSED_FROM_OUTSIDE_CODES = (1, 15, 0xFFFFFFFF)
+
+_CONSOLE_EVENT_RE = re.compile(r"stop asked by Windows: console event \d+ \(([^)]*)\)")
+
+
+def is_outside_exit_code(code) -> bool:
+    """С таким кодом движок закрывают снаружи; сам winws2 с 1 выходит только при ошибке, и о ней он пишет."""
+    return (int(code) & 0xFFFFFFFF) in _CLOSED_FROM_OUTSIDE_CODES
+
 
 KIND_SESSION_END = "session_end"
 KIND_CLOSED_FROM_OUTSIDE = "closed_from_outside"
@@ -69,21 +80,27 @@ def _format_exit_code(exit_code: int) -> str:
 
 def _closed_from_outside(code: int, output: str, prefix: str) -> PostMortemDiagnosis | None:
     """Движок закрыли снаружи: код говорит об этом, а сам движок ни на что не жаловался.
-
-    До 22.0.1.85 такие случаи назывались «Ошибка WinDivert (код 1). we have 0 user defined desync template(s)»
-    (больше 30 человек в отчётах 2026-12-22): причиной показывалась первая строка обычного запуска.
     """
+    from winws_runtime.engine.process_control import ENGINE_KILL_EXIT_CODE
+
     value = code & 0xFFFFFFFF
+    if value == ENGINE_KILL_EXIT_CODE:
+        # этот код ставит в том числе net67, но эта копия движок не закрывала
+        return PostMortemDiagnosis(
+            message=f"{prefix}: его закрыла другая программа с тем же кодом остановки (код {value}). Оставьте одну копию",
+            kind=KIND_CLOSED_FROM_OUTSIDE,
+        )
     if value != _DBG_TERMINATE_PROCESS and value not in _CLOSED_FROM_OUTSIDE_CODES:
         return None
-    if not has_diagnostic_output(output) or relevant_error_line(output, fallback="none"):
-        return None  # вывода, кроме версии, нет — причину ищут пробы молчаливого отказа; есть ошибка — говорит она
     code_text = _format_exit_code(value)
     if value == _DBG_TERMINATE_PROCESS:
+        # Windows завершает сеанс независимо от старых предупреждений движка.
         return PostMortemDiagnosis(
             message=f"{prefix}: Windows закрыла его вместе с сеансом — выход из системы или выключение компьютера (код {code_text})",
             kind=KIND_SESSION_END,
         )
+    if not has_diagnostic_output(output) or relevant_error_line(output, fallback="none"):
+        return None  # вывода, кроме версии, нет — причину ищут пробы молчаливого отказа; есть ошибка — говорит она
     return PostMortemDiagnosis(
         message=(
             f"{prefix}: похоже, его закрыла другая программа или диспетчер задач (код {code_text}), сам он об ошибке не "
@@ -93,12 +110,24 @@ def _closed_from_outside(code: int, output: str, prefix: str) -> PostMortemDiagn
     )
 
 
+def _stopped_by_command(code: int, output: str, prefix: str) -> PostMortemDiagnosis | None:
+    """В журнале движка есть штатная остановка без команды из этого окна."""
+    if code != 0 or "TERM received" not in output:
+        return None
+    asked = _CONSOLE_EVENT_RE.search(output)
+    if asked:
+        return PostMortemDiagnosis(
+            message=f"{prefix}: его попросила закрыться сама Windows ({asked.group(1)})", kind=KIND_CLOSED_FROM_OUTSIDE)
+    return PostMortemDiagnosis(
+        message=f"{prefix}. Движку поступила команда остановиться извне. Проверьте, не запущена ли ещё одна копия net67.",
+        kind=KIND_CLOSED_FROM_OUTSIDE,
+    )
+
+
 def closed_at_start_message(exit_code, output: str) -> str:
     """Движок закрыли снаружи сразу после запуска; пусто — не этот случай.
 
-    Код 1 здесь не показателен: с ним winws2 и сам выходит при ошибке настроек. Свой код -1 у него не бывает
-    (отчёт 22.0.1.88: «winws2 завершился сразу (код 4294967295): Loading hostlist …/github.txt» — причиной
-    называлась последняя строка обычной загрузки).
+    Код 1 возможен при ошибке настроек. Код -1 для самого движка не характерен.
     """
     try:
         code = int(exit_code) & 0xFFFFFFFF
@@ -131,7 +160,15 @@ def diagnose_unexpected_winws_exit(
     exe = str(exe_name or "winws").strip() or "winws"
     prefix = f"{exe} неожиданно завершился во время работы"
 
-    closed = _closed_from_outside(code, output_text, prefix)
+    # Подробности аварии полезны в журнале, но не объясняют причину пользователю.
+    for line in output_text.splitlines():
+        if line.startswith("CRASH "):
+            log(f"{exe}: {line.strip()}", "WARNING")
+    if code & 0xFFFFFFFF in _CRASH_CODES and "CRASH " not in output_text:
+        last = next((x.strip() for x in reversed(output_text.splitlines()) if x.strip()), "")
+        log(f"{exe}: записи о падении движок не оставил (его вывод: {len(output_text)} символов, последняя строка: {last[:200]})", "WARNING")
+
+    closed = _closed_from_outside(code, output_text, prefix) or _stopped_by_command(code, output_text, prefix)
     if closed is not None:
         return closed
 
@@ -163,7 +200,7 @@ def diagnose_unexpected_winws_exit(
             message=f"{prefix}. {detail}",
             kind=SpawnFailureKind.SILENT_EXIT.value,
         )
-    if code in (_STATUS_ACCESS_VIOLATION, _STATUS_STACK_BUFFER_OVERRUN):
+    if code & 0xFFFFFFFF in _CRASH_CODES:
         return PostMortemDiagnosis(
             message=(
                 f"{prefix}: аварийное завершение (код {_format_exit_code(code)}). "

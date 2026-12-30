@@ -32,6 +32,9 @@ _ERROR_BAD_PATHNAME = 161
 # ERROR_NO_SUCH_DEVICE: сетевой стек/WFP ещё переинициализируется — типично
 # сразу после переключения сети или выхода из сна.
 _ERROR_NO_SUCH_DEVICE = 433
+# Антивирус счёл драйвер угрозой: файл не открывается (225) или уже удалён (226).
+_ERROR_VIRUS_INFECTED = 225
+_ERROR_VIRUS_DELETED = 226
 _ERROR_INVALID_IMAGE_HASH = 577
 _ERROR_DRIVER_FAILED_PRIOR_UNLOAD = 654
 _ERROR_SERVICE_DISABLED = 1058
@@ -39,9 +42,12 @@ _ERROR_SERVICE_DOES_NOT_EXIST = 1060
 _ERROR_PROCESS_ABORTED = 1067
 _ERROR_SERVICE_DEPENDENCY_FAIL = 1068
 _ERROR_SERVICE_MARKED_FOR_DELETE = 1072
+_ERROR_NOT_SAFEBOOT_SERVICE = 1084
 _ERROR_DRIVER_BLOCKED = 1275
 # EPT_S_NOT_REGISTERED: плавающая гонка SCM сразу после stop/cleanup.
 _ERROR_EPT_S_NOT_REGISTERED = 1753
+# RPC_X_BAD_STUB_DATA возникает на этапе создания службы драйвера.
+_ERROR_BAD_STUB_DATA = 1783
 # Коды платформы фильтрации Windows (WFP), значения — из winerror.h.
 # Каждый winws открывает в WFP свой сеанс и ставит в нём фильтры; Windows может
 # отказать. Ожидание не лечит: по отчётам 2026-12-22 отказ 0x8032000A остаётся
@@ -123,6 +129,16 @@ WINDIVERT_ERROR_TABLE: dict[int, WinDivertErrorRecord] = {
                 "Если не помогает — перезагрузите компьютер"
             ),
         ),
+        *(
+            WinDivertErrorRecord(
+                code=code,
+                cause="Антивирус считает драйвер обхода (WinDivert) угрозой и не даёт его открыть",
+                solution=(
+                    "Проверьте журнал защиты и источник файла Monkey64.sys. При повреждении переустановите net67 из проверенного пакета."
+                ),
+            )
+            for code in (_ERROR_VIRUS_INFECTED, _ERROR_VIRUS_DELETED)
+        ),
         WinDivertErrorRecord(
             code=_ERROR_INVALID_IMAGE_HASH,
             cause="Подпись драйвера WinDivert не прошла проверку",
@@ -157,6 +173,18 @@ WINDIVERT_ERROR_TABLE: dict[int, WinDivertErrorRecord] = {
             code=_ERROR_SERVICE_MARKED_FOR_DELETE,
             cause="Служба WinDivert помечена на удаление",
             solution="Подождите несколько секунд и повторите запуск, либо перезагрузите компьютер",
+        ),
+        WinDivertErrorRecord(
+            code=_ERROR_NOT_SAFEBOOT_SERVICE,
+            cause="Windows запущена в безопасном режиме, драйвер обхода в нём не работает",
+            solution="Перезагрузите компьютер в обычном режиме",
+        ),
+        WinDivertErrorRecord(
+            code=_ERROR_BAD_STUB_DATA,
+            cause="Windows не смогла обработать запрос на создание службы драйвера",
+            solution=(
+                "Перезагрузите компьютер. Если отказ повторяется, проверьте журнал Windows и целостность установки net67."
+            ),
         ),
         WinDivertErrorRecord(
             code=_ERROR_DRIVER_BLOCKED,

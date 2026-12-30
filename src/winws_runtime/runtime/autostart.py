@@ -18,6 +18,9 @@ def start_dpi_autostart(
 
     runtime_snapshot = runtime_feature.objects.runtime_service.snapshot()
     initial_phase = str(getattr(runtime_snapshot, "phase", "") or "").strip().lower()
+    if initial_phase in {"starting", "stopping"}:
+        # Ручная команда могла опередить отложенную проверку автозапуска.
+        return
     if bool(getattr(runtime_snapshot, "running", False)) and initial_phase == "running":
         log("Автозапуск DPI: активный процесс уже опубликован монитором", "INFO")
         return

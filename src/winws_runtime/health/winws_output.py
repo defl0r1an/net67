@@ -52,6 +52,14 @@ def _drop_packet_errors(lines: list[str]) -> list[str]:
     return kept
 
 
+# Загрузка и предупреждения (nonfatal) встречаются и при исправной работе.
+_NORMAL_WORK_RE = re.compile(r"^loaded in \d+ ms\b|\(nonfatal\)", re.IGNORECASE)
+
+
+def _is_no_reason(line: str) -> bool:
+    return bool(_NORMAL_WORK_RE.search(line))
+
+
 # Маркеры настоящей диагностики. Строка с ними никогда не считается служебной,
 # даже если формально похожа на баннер.
 _WINDIVERT_MARKERS = ("windivert:", "error opening filter")
@@ -78,7 +86,8 @@ def iter_diagnostic_lines(output: str) -> Iterator[str]:
     """Непустые строки вывода без служебного баннера версии."""
     for raw_line in str(output or "").splitlines():
         line = raw_line.strip()
-        if line and not is_banner_line(line):
+        # Стек и замеры нагрузки нужны в журнале, но не объясняют причину остановки.
+        if line and not is_banner_line(line) and not line.startswith(("CRASH ", "load: ")):
             yield line
 
 
@@ -105,6 +114,10 @@ def relevant_error_line(output: str, *, fallback: FallbackLine = "first") -> str
     показать, когда содержательного текста нет.
     """
     lines = diagnostic_lines(output)
+    if not lines:
+        return ""
+
+    lines = [line for line in lines if not _is_no_reason(line)]
     if not lines:
         return ""
 

@@ -53,6 +53,13 @@ class WinDivertRuntimeProbeResult:
     stage: str = ""
 
 
+def wait_leaving_engines_runtime(timeout: float) -> tuple[int, ...]:
+    from winws_runtime.engine.process_control import wait_leaving_processes
+    from winws_runtime.runtime.process_probe import leaving_engine_pids
+
+    return wait_leaving_processes(leaving_engine_pids(), timeout)
+
+
 def own_engine_exe_paths() -> list[str]:
     """Полные пути к winws.exe и winws2.exe нашей установки."""
     from winws_runtime.runtime.process_probe import get_expected_winws_paths

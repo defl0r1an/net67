@@ -7,6 +7,7 @@ Handler-функции берут базовые тексты причин/ре�
 драйвера, антивирус, сетевые адаптеры).
 """
 
+import re
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -26,6 +27,7 @@ from winws_runtime.health.windivert_diagnostics import (
     _FWP_E_ALREADY_EXISTS,
     _FWP_E_IN_USE,
     _ERROR_BAD_PATHNAME,
+    _ERROR_BAD_STUB_DATA,
     _ERROR_DRIVER_BLOCKED,
     _ERROR_DRIVER_FAILED_PRIOR_UNLOAD,
     _ERROR_FILE_NOT_FOUND,
@@ -33,7 +35,10 @@ from winws_runtime.health.windivert_diagnostics import (
     _ERROR_INVALID_IMAGE_HASH,
     _ERROR_INVALID_PARAMETER,
     _ERROR_NOT_ENOUGH_MEMORY,
+    _ERROR_NOT_SAFEBOOT_SERVICE,
     _ERROR_NO_SUCH_DEVICE,
+    _ERROR_VIRUS_DELETED,
+    _ERROR_VIRUS_INFECTED,
     _ERROR_PATH_NOT_FOUND,
     _ERROR_PROCESS_ABORTED,
     _ERROR_SERVICE_DEPENDENCY_FAIL,
@@ -151,6 +156,7 @@ _STDERR_TO_WIN32: List[Tuple[str, int]] = [
     ("hash for file is not valid", _ERROR_INVALID_IMAGE_HASH),
     ("invalid image hash", _ERROR_INVALID_IMAGE_HASH),
     ("disable secure boot", _ERROR_INVALID_IMAGE_HASH),
+    ("contains a virus or potentially unwanted software", _ERROR_VIRUS_DELETED),
     ("driver blocked", _ERROR_DRIVER_BLOCKED),
     ("blocked from loading", _ERROR_DRIVER_BLOCKED),
     ("driver failed prior unload", _ERROR_DRIVER_FAILED_PRIOR_UNLOAD),
@@ -168,6 +174,10 @@ _STDERR_TO_WIN32: List[Tuple[str, int]] = [
     ("parameter is incorrect", _ERROR_INVALID_PARAMETER),
     ("a device attached to the system is not functioning", _ERROR_GEN_FAILURE),
 ]
+
+
+# Файл Lua может стать недоступным после успешной проверки пресета.
+_LUA_FILE_RE = re.compile(r"(?:could not (?:open|unzip) lua file|LUA file) '([^']+)'", re.IGNORECASE)
 
 
 def diagnose_winws_exit(exit_code: int, stderr: str = "") -> Optional[WinDivertDiagnosis]:
@@ -211,6 +221,18 @@ def diagnose_winws_exit(exit_code: int, stderr: str = "") -> Optional[WinDivertD
             exit_code=int(exit_code),
             win32_error=None,
             cause_is_exact=False,
+        )
+
+    lua_file = _LUA_FILE_RE.search(stderr or "")
+    if lua_file:
+        return WinDivertDiagnosis(
+            cause=f"Движок не смог прочитать файл «{lua_file.group(1)}»",
+            solution=(
+                "Проверьте наличие файла и права чтения папки lua. При необходимости восстановите файлы из установщика net67."
+            ),
+            severity="critical",
+            exit_code=int(exit_code),
+            win32_error=None,
         )
 
     # 1. Resolve the real Win32 error from stderr text (more reliable)
@@ -549,6 +571,10 @@ _EXIT_CODE_HANDLERS = {
     _ERROR_BAD_PATHNAME: _handle_bad_pathname,
     _ERROR_PROCESS_ABORTED: _handle_process_aborted,
     _ERROR_NO_SUCH_DEVICE: _handle_no_such_device,
+    _ERROR_VIRUS_INFECTED: lambda exit_code, stderr: _diagnosis_from_table(_ERROR_VIRUS_INFECTED),
+    _ERROR_VIRUS_DELETED: lambda exit_code, stderr: _diagnosis_from_table(_ERROR_VIRUS_DELETED),
+    _ERROR_NOT_SAFEBOOT_SERVICE: lambda exit_code, stderr: _diagnosis_from_table(_ERROR_NOT_SAFEBOOT_SERVICE),
+    _ERROR_BAD_STUB_DATA: lambda exit_code, stderr: _diagnosis_from_table(_ERROR_BAD_STUB_DATA),
     _FWP_E_ALREADY_EXISTS: _handle_fwp_already_exists,
     _FWP_E_IN_USE: _handle_fwp_in_use,
 }

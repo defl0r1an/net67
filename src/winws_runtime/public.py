@@ -22,6 +22,7 @@ from winws_runtime.runtime.commands import (
     shutdown_runtime_sync,
     switch_presets_async,
 )
+from winws_runtime.runners.engine_spawn import spawn_engine
 from winws_runtime.runners.constants import CREATE_NO_WINDOW, ENGINE_CREATION_FLAGS, STARTF_USESHOWWINDOW, SW_HIDE
 
 
@@ -87,6 +88,7 @@ __all__ = [
     "LaunchRuntimeSnapshot",
     "CREATE_NO_WINDOW",
     "ENGINE_CREATION_FLAGS",
+    "spawn_engine",
     "STARTF_USESHOWWINDOW",
     "SW_HIDE",
     "at_config_launch_arg",

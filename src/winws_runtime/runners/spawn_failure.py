@@ -87,6 +87,18 @@ _HARD_1058_CAUSE_MARKERS = (
 )
 
 
+# Драйвер выгрузится после закрытия последнего дескриптора.
+_ERROR_NO_SUCH_DEVICE = 433
+
+
+def is_leaving_driver(exit_code) -> bool:
+    """Драйвер уже выгружают, но его ещё держат: новый движок к нему не попадёт, пока старый работает."""
+    try:
+        return int(exit_code) == _ERROR_NO_SUCH_DEVICE
+    except (TypeError, ValueError):
+        return False
+
+
 class SpawnFailureKind(Enum):
     TRANSIENT_DLL_INIT = "transient_dll_init"
     WINDIVERT_CONFLICT = "windivert_conflict"
@@ -154,6 +166,17 @@ def is_silent_exit(exit_code, stderr: str = "") -> bool:
     if code not in _SILENT_EXIT_EXIT_CODES:
         return False
     return not has_diagnostic_output(stderr)
+
+
+# Эти сбои при пробном запуске могут быть разовыми. Повторяем только саму проверку.
+_RANDOM_CRASH_CODES = frozenset({0xC0000005, 0xC0000374, 0xC0000409})
+
+
+def is_random_crash(exit_code) -> bool:
+    try:
+        return (int(exit_code) & 0xFFFFFFFF) in _RANDOM_CRASH_CODES
+    except (TypeError, ValueError):
+        return False
 
 
 def classify_spawn_failure(exit_code, stderr: str = "") -> SpawnFailureClassification:

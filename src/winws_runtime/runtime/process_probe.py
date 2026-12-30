@@ -14,7 +14,7 @@ from settings.mode import (
     exe_path_for_launch_method,
 )
 from utils.windows_process_probe import iter_process_records_winapi
-from winws_runtime.engine.process_control import normalize_image_path as _normalize_path
+from winws_runtime.engine.process_control import normalize_image_path as _normalize_path, process_is_leaving
 
 _WINWS_NAMES = ALL_WINWS_EXE_NAMES
 _WINWS_NAME_SET = frozenset(_WINWS_NAMES)
@@ -66,11 +66,24 @@ def get_expected_winws_paths() -> dict[str, str]:
     return {name: path for name, path in paths.items() if path}
 
 
-def _iter_winws_process_entries() -> list[tuple[int, str]]:
+def _listed_winws_entries() -> list[tuple[int, str]]:
     return [
         (int(pid), name)
         for pid, raw_name in iter_process_records_winapi()
         if (name := str(raw_name or "").strip().lower()) in _WINWS_NAME_SET
+    ]
+
+
+def _iter_winws_process_entries() -> list[tuple[int, str]]:
+    # После выхода Windows ещё показывает имя и путь процесса, хотя фильтры уже не работают.
+    return [(pid, name) for pid, name in _listed_winws_entries() if not process_is_leaving(pid)]
+
+
+def leaving_engine_pids() -> list[int]:
+    expected = get_expected_winws_paths()
+    return [
+        pid for pid, name in _listed_winws_entries()
+        if process_is_leaving(pid) and expected.get(name) and _query_process_image_path(pid) == expected[name]
     ]
 
 

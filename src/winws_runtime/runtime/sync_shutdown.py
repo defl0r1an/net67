@@ -11,6 +11,7 @@ class RuntimeShutdownResult:
     stop_ok: bool
     cleanup_ok: bool
     still_running: bool
+    leaving: tuple[int, ...] = ()  # завершены, но Windows их так и не закрыла: файлы движка ещё заняты
 
 
 def _resolve_launch_method(runtime_feature) -> str:
@@ -72,11 +73,15 @@ def shutdown_runtime_sync(
     cleanup_services: bool = True,
     update_runtime_state: bool = True,
     keep_runner: bool = False,
+    late_exit_wait: float = 0.0,
 ) -> RuntimeShutdownResult:
     """Синхронно останавливает DPI.
 
     `keep_runner=True` — для остановки прямо перед новым запуском: runner
     остаётся тем же, и следующий запуск берёт уже собранный им @config.
+
+    `late_exit_wait` — сколько секунд ждать движок, который уже завершён, но
+    которого Windows ещё закрывает. Только для фоновых потоков.
     """
     launch_method = _resolve_launch_method(runtime_feature)
     runtime_api = _resolve_runtime_api(runtime_feature, launch_method)
@@ -88,6 +93,18 @@ def shutdown_runtime_sync(
 
     if reason:
         log(f"Sync runtime shutdown requested: {reason}", "INFO")
+
+    # До остановки общего движка его владелец должен узнать о штатном выключении.
+    try:
+        orchestra_feature = runtime_feature.dependencies.orchestra_feature
+        if orchestra_feature is not None:
+            try:
+                stop_ok = bool(orchestra_feature.stop_runner()) and stop_ok
+            except Exception as e:
+                stop_ok = False
+                log(f"Ошибка остановки оркестратора при синхронном завершении: {e}", "DEBUG")
+    except Exception:
+        pass
 
     try:
         from winws_runtime.runners.runner_factory import get_current_runner, invalidate_strategy_runner
@@ -110,17 +127,6 @@ def shutdown_runtime_sync(
         log(f"Ошибка доступа к runner в sync shutdown: {e}", "DEBUG")
 
     try:
-        orchestra_feature = runtime_feature.dependencies.orchestra_feature
-        if orchestra_feature is not None:
-            try:
-                stop_ok = bool(orchestra_feature.stop_runner()) and stop_ok
-            except Exception as e:
-                stop_ok = False
-                log(f"Ошибка остановки оркестратора при синхронном завершении: {e}", "DEBUG")
-    except Exception:
-        pass
-
-    try:
         # Runner обычно уже добил все winws; второй круг с паузами нужен,
         # только если что-то осталось (или runner-а не было вовсе).
         if runtime_api.has_residual_processes(silent=True):
@@ -128,6 +134,13 @@ def shutdown_runtime_sync(
     except Exception as e:
         stop_ok = False
         log(f"Ошибка stop_all_processes в sync shutdown: {e}", "DEBUG")
+
+    leaving: tuple[int, ...] = ()
+    try:
+        if late_exit_wait > 0:
+            leaving = tuple(runtime_api.wait_leaving_engines(late_exit_wait))
+    except Exception as e:
+        log(f"Ошибка ожидания закрытия движка в sync shutdown: {e}", "DEBUG")
 
     if include_cleanup:
         try:
@@ -150,4 +163,5 @@ def shutdown_runtime_sync(
         stop_ok=stop_ok,
         cleanup_ok=cleanup_ok,
         still_running=still_running,
+        leaving=leaving,
     )

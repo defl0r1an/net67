@@ -13,6 +13,7 @@ import subprocess
 import time
 import threading
 from collections.abc import Callable
+from copy import replace
 from typing import Optional, TypeVar
 
 from log.log import log
@@ -22,6 +23,8 @@ from .runner_base import StrategyRunnerBase, _PROCESS_STOP_TIMEOUT_SECONDS
 from .spawn_failure import (
     STATUS_DLL_INIT_FAILED,
     classify_spawn_failure,
+    is_leaving_driver,
+    is_random_crash,
     is_silent_exit,
 )
 from .preset_runner_support import (
@@ -40,6 +43,7 @@ from .preset_runner_support import (
     remember_cache_entry,
 )
 from .constants import ENGINE_CREATION_FLAGS
+from .engine_spawn import run_engine_check, spawn_engine
 from winws_runtime.health.engine_crash import report_check_crash
 
 
@@ -86,6 +90,7 @@ from winws_runtime.health.silent_exit_probe import (
 )
 from winws_runtime.health.winws_output import relevant_error_line, explain_list_registration_failure
 from winws_runtime.engine.process_control import stop_process
+from winws_runtime.engine.driver import wait_leaving_drivers
 from winws_runtime.engine.startup import (
     DEFAULT_SETTLE_SECONDS,
     REASON_ALIVE_WITHOUT_MARKER,
@@ -492,7 +497,7 @@ class Winws2StrategyRunner(StrategyRunnerBase):
         """Кладёт весь стартовый вывод winws2 в общий лог при неудачном старте."""
         text = str(output or "").strip()
         if not text:
-            log(f"{ENGINE_WINWS2} не оставил стартового вывода", "WARNING")
+            log(f"{ENGINE_WINWS2} не оставил стартового вывода", "INFO")
             return
         if len(text) > _STARTUP_OUTPUT_LOG_LIMIT:
             # версия движка стоит в начале, а причина отказа — в конце: у пресета с десятками списков до неё 5 КБ,
@@ -501,7 +506,7 @@ class Winws2StrategyRunner(StrategyRunnerBase):
             text_kept = f"{text[:head]} […] {text[-(_STARTUP_OUTPUT_LOG_LIMIT - head):]}"
         else:
             text_kept = text
-        log(f"{ENGINE_WINWS2} startup output ({len(text)} B): {text_kept.replace(chr(10), ' | ')}", "WARNING")
+        log(f"{ENGINE_WINWS2} startup output ({len(text)} B): {text_kept.replace(chr(10), ' | ')}", "INFO")
 
     def _publish_silent_exit_error(self, exit_code, *, lifetime_seconds: float | None = None) -> None:
         """Диагноз молчаливого отказа: только то, что удалось проверить."""
@@ -876,9 +881,10 @@ class Winws2StrategyRunner(StrategyRunnerBase):
         ensure_writable_dirs(getattr(artifact, "normalized_text", ""), self.work_dir)
         cmd = [self.winws_exe, *dry_run_artifact.launch_args]
         attempts = _TRANSIENT_DRY_RUN_RETRIES + 1
+        crashed = 0
         for attempt in range(attempts):
             try:
-                result = subprocess.run(
+                result = run_engine_check(
                     cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -896,9 +902,9 @@ class Winws2StrategyRunner(StrategyRunnerBase):
                 message = f"Preset dry-run failed: {exc}"
                 self._last_spawn_exit_code = None
                 self._last_spawn_stderr = message
-                log(message, "WARNING")
+                log(message, "INFO")
                 diagnosis = diagnose_startup_error(exc, self.winws_exe, only_checking=True)
-                log(diagnosis, "WARNING")
+                log(diagnosis, "INFO")  # ошибку с этой же причиной говорит конец всей операции
                 self._set_last_error(f"{EXE_NAME_WINWS2} не запустился. {diagnosis_sentence(diagnosis)}", notify=False)
                 return False
 
@@ -913,7 +919,18 @@ class Winws2StrategyRunner(StrategyRunnerBase):
             self._last_spawn_exit_code = int(getattr(result, "returncode", -1))
             self._last_spawn_stderr = output
             if self._last_spawn_exit_code == 0:
+                if crashed:
+                    log(f"Проверка пресета прошла со второй попытки: {ENGINE_WINWS2} не повторил сбой", "INFO")
                 return True
+            if is_random_crash(self._last_spawn_exit_code):
+                crashed += 1
+                if crashed == 1:
+                    report_check_crash(EXE_NAME_WINWS2, self._last_spawn_exit_code)
+                    said = f"его последние слова: {output[-300:]}" if output else "до своей первой строки"
+                    log(f"{ENGINE_WINWS2} упал на проверке пресета (0x{self._last_spawn_exit_code & 0xFFFFFFFF:08X}), {said} — "
+                        "проверяем ещё раз", "WARNING")
+                    continue
+                break
             if (
                 attempt < attempts - 1
                 and self._should_retry_dry_run_exit_code(self._last_spawn_exit_code)
@@ -927,7 +944,8 @@ class Winws2StrategyRunner(StrategyRunnerBase):
                 continue
             break
 
-        report_check_crash(EXE_NAME_WINWS2, self._last_spawn_exit_code)
+        if not crashed:
+            report_check_crash(EXE_NAME_WINWS2, self._last_spawn_exit_code)
         output_summary = self._summarize_startup_output(output)
         # Аргументы и cwd в лог обязательно. Когда winws2 не понимает путь
         # к @config, он печатает только свой баннер версии — по такому
@@ -1090,14 +1108,6 @@ class Winws2StrategyRunner(StrategyRunnerBase):
             return False
 
         ensure_writable_dirs(getattr(artifact, "normalized_text", ""), self.work_dir)
-        cmd = [self.winws_exe, *artifact.launch_args]
-        start_label = "Preset switch" if preset_switch else "Starting"
-
-        log(f"{start_label}: starting from preset {artifact.preset_path}", "INFO")
-        self._log_winws2_launch_command(cmd=cmd, artifact=artifact)
-        if not preset_switch:
-            log(f"Strategy: {strategy_name}", "INFO")
-
         if not self._run_preset_dry_run_locked(
             artifact,
             strategy_name,
@@ -1105,6 +1115,25 @@ class Winws2StrategyRunner(StrategyRunnerBase):
             notify_failure=notify_failure,
         ):
             return False
+
+        # Между пробой и стартом очистка временных файлов могла убрать @config.
+        # При занятом имени запись вернёт другой путь. Запускаем именно его.
+        if (getattr(artifact, "normalized_text", "") and len(artifact.launch_args) == 1
+                and artifact.launch_args[0].startswith("@") and not self._config_matches(artifact)):
+            try:
+                restored = self._write_winws2_at_config(artifact.preset_path, artifact.normalized_text)
+                artifact = replace(artifact, launch_args=(at_config_launch_arg(restored, self.work_dir),))
+            except OSError as exc:
+                self._set_last_error(f"Не удалось восстановить файл запуска движка. {exc}", notify=False)
+                return False
+            log("Восстановлен файл запуска движка после проверки пресета", "INFO")
+        cmd = [self.winws_exe, *artifact.launch_args]
+        start_label = "Preset switch" if preset_switch else "Starting"
+
+        log(f"{start_label}: starting from preset {artifact.preset_path}", "INFO")
+        self._log_winws2_launch_command(cmd=cmd, artifact=artifact)
+        if not preset_switch:
+            log(f"Strategy: {strategy_name}", "INFO")
 
         pending_monitor = None
         try:
@@ -1139,7 +1168,7 @@ class Winws2StrategyRunner(StrategyRunnerBase):
                     if native and getattr(self, "_native_monitor", None) is None:
                         pending_monitor = NativeMonitor(self.work_dir)
                         pending_monitor.start()
-                self.running_process = subprocess.Popen(
+                self.running_process = spawn_engine(
                     cmd,
                     stdout=startup_stdout,
                     stderr=startup_stderr,
@@ -1174,7 +1203,7 @@ class Winws2StrategyRunner(StrategyRunnerBase):
                     log(
                         f"{ENGINE_WINWS2} жив, но не сообщил о готовности за "
                         f"{start_outcome.elapsed:.1f} с; считаем запуск состоявшимся",
-                        "WARNING",
+                        "INFO",
                     )
                 else:
                     log(
@@ -1210,27 +1239,28 @@ class Winws2StrategyRunner(StrategyRunnerBase):
                 exit_code = -1
             lifetime_seconds = max(0.0, time.monotonic() - spawned_at)
             # A single failed attempt is not yet a failed operation: retries may
-            # follow, so log at WARNING and defer user-facing publication to
+            # follow, so log at INFO and defer the one ERROR (the program reports every
+            # WARNING and ERROR by itself, with the lines around it) to
             # _publish_final_launch_failure at the end of the whole operation.
             if preset_switch:
                 if self._should_retry_fast_switch_spawn_exit_code(int(exit_code or -1)):
                     log(
                         f"{self._format_windows_process_init_failure(exit_code)}. "
                         "Процесс завершился сразу после старта",
-                        "WARNING",
+                        "INFO",
                     )
                 else:
-                    log(f"Preset switch failed: process exited (code: {exit_code})", "WARNING")
+                    log(f"Preset switch failed: process exited (code: {exit_code})", "INFO")
             else:
-                log(f"Strategy '{strategy_name}' exited immediately (code: {exit_code})", "WARNING")
+                log(f"Strategy '{strategy_name}' exited immediately (code: {exit_code})", "INFO")
 
             stderr_output = self._read_startup_output_file(startup_output_path)
             startup_summary = self._summarize_startup_output(stderr_output)
             if startup_summary:
-                log(f"Error: {startup_summary[:500]}", "WARNING")
+                log(f"Error: {startup_summary[:500]}", "INFO")
             # Полный вывод — единственный шанс разобрать обращение постфактум:
             # файл tmp/winws2_startup_output перезаписывается следующим стартом,
-            # а лог остаётся у пользователя. Путь отказа редкий, WARNING оправдан.
+            # а лог остаётся у пользователя.
             self._log_full_startup_output(stderr_output)
 
             self._last_spawn_exit_code = int(exit_code)
@@ -1259,9 +1289,9 @@ class Winws2StrategyRunner(StrategyRunnerBase):
             return False
 
         except Exception as e:
-            diagnosis = diagnose_startup_error(e, self.winws_exe)
-            for line in diagnosis.split('\n'):
-                log(line, "WARNING")
+            # в смене пресета прежний движок ещё работает, и это не помеха
+            diagnosis = diagnose_startup_error(e, self.winws_exe, only_checking=preset_switch)
+            log(diagnosis, "INFO")  # одной строкой: ошибку с этой же причиной говорит конец всей операции
             try:
                 self._set_last_error(diagnosis_sentence(diagnosis), notify=False)
             except Exception:
@@ -1376,6 +1406,8 @@ class Winws2StrategyRunner(StrategyRunnerBase):
                         strategy_name=old_strategy_name,
                         strategy_args=old_strategy_args,
                     )
+                    if is_leaving_driver(self._last_spawn_exit_code) and not self._others_hold_driver():
+                        return self._switch_after_driver_leaves_locked(preset_path, strategy_name)
                     if not self._should_retry_fast_switch_spawn_exit_code(
                         int(self._last_spawn_exit_code or -1)
                     ):
@@ -1420,6 +1452,20 @@ class Winws2StrategyRunner(StrategyRunnerBase):
             if success:
                 self._last_applied_base_launch_args = tuple(artifact.launch_args)
         return success
+
+    @staticmethod
+    def _others_hold_driver() -> bool:
+        from winws_runtime.health.launch_conflicts import find_windivert_holder_processes
+
+        return bool(find_windivert_holder_processes())
+
+    def _switch_after_driver_leaves_locked(self, preset_path: str, strategy_name: str) -> bool:
+        """Новый фильтр не откроется, пока предыдущий процесс держит выгружаемый драйвер."""
+        log("Драйвер обхода выгружается, и держит его только прежний движок: останавливаем его и запускаем новый", "INFO")
+        if not self._stop_process_only_locked():
+            return False
+        wait_leaving_drivers()
+        return self._start_from_preset_file_locked(preset_path, strategy_name, force_cleanup=True, retry_count=1)
 
     def _fast_switch_process_init_retry_allowed(self, exit_code: int) -> bool:
         """Hook общего fast-switch retry: winws2 повторяет и DLL-init провалы."""
@@ -1637,7 +1683,7 @@ class Winws2StrategyRunner(StrategyRunnerBase):
             log(
                 "WinDivert conflict detected, retrying after recovery "
                 f"({retry_count + 1}/{self._WINDIVERT_CONFLICT_MAX_RETRIES})",
-                "WARNING",
+                "INFO",
             )
             return self._relaunch_after_failed_spawn_locked(
                 preset_path,

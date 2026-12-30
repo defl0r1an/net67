@@ -234,9 +234,9 @@ def _close_job(job) -> None:
 
 def _hidden_popen(command, **kwargs) -> subprocess.Popen:
     """Процесс без окна, как обычный запуск winws2 программой."""
-    from winws_runtime.public import ENGINE_CREATION_FLAGS, STARTF_USESHOWWINDOW, SW_HIDE
+    from winws_runtime.public import ENGINE_CREATION_FLAGS, STARTF_USESHOWWINDOW, SW_HIDE, spawn_engine
 
     startupinfo = subprocess.STARTUPINFO()
     startupinfo.dwFlags = STARTF_USESHOWWINDOW
     startupinfo.wShowWindow = SW_HIDE
-    return subprocess.Popen(command, startupinfo=startupinfo, creationflags=ENGINE_CREATION_FLAGS, **kwargs)
+    return spawn_engine(command, startupinfo=startupinfo, creationflags=ENGINE_CREATION_FLAGS, **kwargs)

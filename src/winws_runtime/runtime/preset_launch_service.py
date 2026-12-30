@@ -185,10 +185,11 @@ class PresetLaunchService:
         if not is_preset_file or not preset_path or skip_stop:
             return True
         try:
-            from profile.launch_validation import preset_has_enabled_profiles_for_launch
+            from profile.launch_validation import NO_ENABLED_PROFILES, preset_has_enabled_profiles_for_launch
             from winws_runtime.runners.runner_factory import get_strategy_runner
 
             try:
+                preset_path = self._recover_replaced_preset_path(preset_path)
                 preset_text = read_preset_file_text(preset_path)
             except Exception as e:
                 self.last_error_message = f"Ошибка чтения preset: {e}"
@@ -196,8 +197,8 @@ class PresetLaunchService:
                 return False
 
             if not preset_has_enabled_profiles_for_launch(self.launch_method, preset_text):
-                message = "В выбранном preset нет включённых profile для запуска"
-                log(message, "❌ ERROR")
+                message = NO_ENABLED_PROFILES
+                log(message, "INFO")
                 self.last_error_message = message
                 self._progress(message)
                 return False
@@ -249,6 +250,8 @@ class PresetLaunchService:
         # Остановка подтверждается сигналом Windows о выходе процесса, поэтому
         # пауз после неё нет: если процесс не вышел, это ошибка, а не повод
         # подождать ещё.
+        from winws_runtime.engine.process_control import LATE_EXIT_WAIT_SECONDS
+
         shutdown_result = shutdown_runtime_sync(
             runtime_feature=self._runtime_feature,
             reason=f"preset_launch_service_prelaunch:{self.launch_method}",
@@ -256,6 +259,7 @@ class PresetLaunchService:
             cleanup_services=False,
             update_runtime_state=False,
             keep_runner=True,
+            late_exit_wait=LATE_EXIT_WAIT_SECONDS,
         )
         if shutdown_result.still_running:
             log("⚠️ Предыдущий процесс winws не остановился", "WARNING")

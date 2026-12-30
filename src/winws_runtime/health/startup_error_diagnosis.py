@@ -6,6 +6,7 @@ import re
 from typing import Optional
 
 from log.log import log
+from profile.launch_validation import NO_ENABLED_PROFILES
 from settings.mode import EXE_NAME_WINWS1, EXE_NAME_WINWS2
 
 from winws_runtime.health.antivirus_detection import _detect_active_antivirus
@@ -23,8 +24,16 @@ def publish_startup_diagnosis(diagnosis: str) -> str:
     text = str(diagnosis or "").strip()
     if not text:
         return ""
-    log(text, "WARNING")
+    log(text, "INFO" if text == NO_ENABLED_PROFILES else "WARNING")
     return diagnosis_sentence(text)
+
+
+_REFUSED_BY_ANTIVIRUS = "АНТИВИРУС НЕ ДАЛ ЗАПУСТИТЬ ФАЙЛ"
+
+
+def refused_by_antivirus(reason: str | None) -> bool:
+    """Причина отказа (диагноз или его строка для человека) — антивирус: повторный запуск ничего не даст."""
+    return _REFUSED_BY_ANTIVIRUS.casefold() in str(reason or "").casefold()
 
 
 def diagnosis_sentence(diagnosis: str) -> str:
@@ -55,8 +64,8 @@ def diagnose_startup_error(error: Exception, exe_path: str = None, *, only_check
     Args:
         error: Исключение которое произошло
         exe_path: Путь к exe файлу (опционально)
-        only_checking: ошибка случилась при проверке пресета. Рядом может работать прежний движок, это нормально:
-            его не ищем как помеху и не останавливаем
+        only_checking: ошибка случилась при проверке или смене пресета. Рядом работает прежний движок, это нормально:
+            его не ищем как помеху
 
     Returns:
         str: Понятное сообщение об ошибке с рекомендациями
@@ -69,10 +78,16 @@ def diagnose_startup_error(error: Exception, exe_path: str = None, *, only_check
     # Определяем тип ошибки
     diagnostics = []
 
+    # ========== Все профили выключил сам человек: права и антивирус ни при чём ==========
+    if NO_ENABLED_PROFILES in error_str:
+        return NO_ENABLED_PROFILES
+
     # ========== WinError 5: Отказано в доступе ==========
-    if error_code == 5 or "WinError 5" in error_str or "отказано в доступе" in error_str.lower() or "access is denied" in error_str.lower():
+    if error_code == 5 or (error_code not in (32, 225, 226, 4551) and (
+        "[WinError 5]" in error_str or "отказано в доступе" in error_str.lower() or "access is denied" in error_str.lower()
+    )):
         diagnostics.append("🚫 ОТКАЗАНО В ДОСТУПЕ")
-        diagnostics.append("")
+        diagnostics.append(f"Ответ Windows: {error_str}")
 
         # Проверка 1: Права администратора
         try:
@@ -101,10 +116,17 @@ def diagnose_startup_error(error: Exception, exe_path: str = None, *, only_check
         av_blocking = _check_antivirus_blocking(exe_path)
         if av_blocking:
             diagnostics.append(f"❌ Причина: {av_blocking}")
-            diagnostics.append("   Решение: Добавьте папку программы в исключения антивируса")
+            diagnostics.append("   Решение: Проверьте журнал защиты Windows")
             return "\n".join(diagnostics)
 
-        # Проверка 4: Файл заблокирован другим процессом
+        # Запущенный exe Windows запрещает открывать на запись, поэтому сначала проверяем процесс.
+        running_winws = None if only_checking else _check_winws_already_running()
+        if running_winws:
+            diagnostics.append(f"❌ Причина: Уже запущен процесс winws (PID: {running_winws})")
+            diagnostics.append("   Решение: Остановите обход и запустите его снова")
+            return "\n".join(diagnostics)
+
+        # Проверка 5: Файл заблокирован другим процессом
         if exe_path and not only_checking and os.path.exists(exe_path):
             locked_by = _check_file_locked(exe_path)
             if locked_by:
@@ -112,34 +134,36 @@ def diagnose_startup_error(error: Exception, exe_path: str = None, *, only_check
                 diagnostics.append("   Решение: Закройте указанный процесс или перезагрузите компьютер")
                 return "\n".join(diagnostics)
 
-        # Проверка 5: Предыдущий winws ещё работает
-        running_winws = None if only_checking else _check_winws_already_running()
-        if running_winws:
-            diagnostics.append(f"❌ Причина: Уже запущен процесс winws (PID: {running_winws})")
-            diagnostics.append("   Пытаемся автоматически завершить...")
-
-            # Пробуем автоматически завершить (только процессы из нашей папки)
-            try:
-                from winws_runtime.runtime.system_ops import stop_own_winws_processes_runtime
-
-                if stop_own_winws_processes_runtime():
-                    diagnostics.append("   ✅ Процесс завершён. Попробуйте запустить снова")
-                else:
-                    diagnostics.append("   ❌ Не удалось завершить процесс")
-                    diagnostics.append("   Решение: Перезагрузите компьютер")
-            except Exception as kill_err:
-                diagnostics.append(f"   ❌ Ошибка завершения: {kill_err}")
-                diagnostics.append("   Решение: Перезагрузите компьютер")
-
-            return "\n".join(diagnostics)
-
         # Точную причину установить не удалось. Диагностика только называет
         # возможные причины: менять состояние системы «на всякий случай» —
         # не её дело.
         diagnostics.append("❌ Причина не определена")
         diagnostics.append("   Возможные решения:")
-        diagnostics.append("   1. Добавьте папку программы в исключения антивируса")
+        diagnostics.append("   1. Проверьте журнал защиты Windows")
         diagnostics.append("   2. Перезагрузите компьютер")
+        return "\n".join(diagnostics)
+
+    # ========== WinError 32: файл держит другая программа. Права тут ни при чём ==========
+    if error_code == 32 or "WinError 32" in error_str:
+        diagnostics.append("🔒 ФАЙЛ ЗАНЯТ ДРУГОЙ ПРОГРАММОЙ")
+        diagnostics.append(f"Ответ Windows: {error_str}")
+        name = _exe_name(exe_path)
+        holders = _file_holders(exe_path)
+        if holders:
+            diagnostics.append(f"❌ Причина: {name} держит открытым {', '.join(holders)}")
+            diagnostics.append("   Решение: Закройте эту программу и повторите")
+        else:
+            diagnostics.append(f"❌ Причина: {name} занят другой программой")
+            diagnostics.append("   Решение: Повторите запуск после завершения проверки файла")
+        return "\n".join(diagnostics)
+
+    # ========== WinError 225 и 226: антивирус принял файл за вирус ==========
+    if error_code in (225, 226) or "WinError 225" in error_str or "WinError 226" in error_str:
+        antivirus = _antivirus_name()
+        diagnostics.append(f"🛡 {_REFUSED_BY_ANTIVIRUS}")
+        diagnostics.append(f"Ответ Windows: {error_str}")
+        diagnostics.append(f"❌ Причина: {antivirus or 'Антивирус'} принимает {_exe_name(exe_path)} за вирус")
+        diagnostics.append("   Решение: Проверьте журнал защиты и источник файла. Если файл повреждён, переустановите net67 из проверенного пакета")
         return "\n".join(diagnostics)
 
     # ========== WinError 2: Файл не найден ==========
@@ -193,6 +217,15 @@ def diagnose_startup_error(error: Exception, exe_path: str = None, *, only_check
         diagnostics.append("   Решение: Переустановите программу")
         return "\n".join(diagnostics)
 
+    # ========== Windows запретила файл (Smart App Control, политика организации) ==========
+    if error_code == 4551:
+        diagnostics.append("🛡 WINDOWS ЗАПРЕТИЛА ЗАПУСК ФАЙЛА")
+        diagnostics.append("")
+        diagnostics.append("❌ Причина: Включено «Интеллектуальное управление приложениями» Windows 11 или политика организации")
+        diagnostics.append("   Решение: Проверьте сведения о блокировке в журнале безопасности Windows или обратитесь к администратору.")
+        diagnostics.append(f"   Ответ Windows: {error_str}")
+        return "\n".join(diagnostics)
+
     # ========== OSError с кодом ==========
     if isinstance(error, OSError) and error_code:
         diagnostics.append(f"⚠️ СИСТЕМНАЯ ОШИБКА (код {error_code})")
@@ -214,10 +247,34 @@ def diagnose_startup_error(error: Exception, exe_path: str = None, *, only_check
     return "\n".join(diagnostics)
 
 
+def _exe_name(exe_path: str = None) -> str:
+    return re.split(r"[\\/]", str(exe_path or ""))[-1] or f"{EXE_NAME_WINWS2} или {EXE_NAME_WINWS1}"
+
+
+def _antivirus_name() -> str:
+    try:
+        return str(_detect_active_antivirus() or "")
+    except Exception:
+        return ""
+
+
+def _file_holders(exe_path: str = None) -> list[str]:
+    """Названия программ, которые держат файл (их знает Windows). Путь не пишем: в нём бывает имя пользователя.
+
+    Сам движок не в счёт: запущенный exe тоже «открыт», но запустить его второй раз это не мешает."""
+    if not exe_path:
+        return []
+    try:
+        from .file_locks import lock_holders
+        return [f"«{name}»" for name in lock_holders(exe_path)[:3]]
+    except Exception:
+        return []
+
+
 def _check_antivirus_blocking(exe_path: str = None) -> Optional[str]:
     """Проверяет, не блокирует ли антивирус файл"""
     try:
-        exe_name = re.split(r"[\\/]", str(exe_path or ""))[-1] or f"{EXE_NAME_WINWS2} или {EXE_NAME_WINWS1}"
+        exe_name = _exe_name(exe_path)
         antivirus_name = _detect_active_antivirus()
         if antivirus_name:
             normalized = str(antivirus_name or "").casefold()

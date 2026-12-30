@@ -185,7 +185,7 @@ class StrategyRunnerBase(ABC):
             exit_code = None
         log(
             f"Watched winws process exited unexpectedly (code: {exit_code}); notifying runtime",
-            "WARNING",
+            "INFO",
         )
         self.notify_unexpected_process_exit()
 
@@ -235,7 +235,26 @@ class StrategyRunnerBase(ABC):
         path = str(getattr(self, "_last_startup_output_path", "") or "")
         if not path:
             return ""
-        return self._read_startup_output_file(path)
+        return self._read_output_ends(path)
+
+    @staticmethod
+    def _read_output_ends(path: str, part: int = 64 * 1024) -> str:
+        """Начало и конец вывода движка: о своём падении он пишет в самом конце, а за сессию вывод перерастает 64 КБ.
+
+        Последняя строка с причиной сбоя может быть далеко от начала журнала."""
+        try:
+            with open(path, "rb") as f:
+                size = f.seek(0, os.SEEK_END)
+                f.seek(0)
+                data = f.read(part * 2 if size <= part * 2 else part)
+                if size > part * 2:
+                    f.seek(size - part)
+                    tail = f.read(part)
+                    # обе половины режутся по строкам: обрывок строки не должен стать «причиной»
+                    data = data.rpartition(b"\n")[0] + b"\n" + tail.partition(b"\n")[2]
+            return data.decode("utf-8", errors="replace").strip()
+        except Exception:
+            return ""
 
     def build_post_mortem_snapshot(self) -> dict | None:
         """Exit facts for a tracked process that died unexpectedly.
@@ -750,7 +769,10 @@ class StrategyRunnerBase(ABC):
         is_running = poll_result is None
 
         if not is_running and self.current_launch_label:
-            log(f"Strategy process exited (code: {poll_result})", "WARNING")
+            # Опрос повторяется часто, причину завершения отдельно установит диагностика.
+            if getattr(self, "_exit_logged", None) is not self.running_process:
+                self._exit_logged = self.running_process
+                log(f"Strategy process exited (code: {poll_result})", "INFO")
 
         return is_running
 

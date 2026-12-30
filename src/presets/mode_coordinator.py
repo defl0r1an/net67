@@ -6,6 +6,7 @@ import time
 from typing import Callable
 
 from core.paths import AppPaths
+from log.log import log
 from settings.mode import (
     DEFAULT_PRESET_FILE_NAME_BY_ENGINE,
     ENGINE_BY_LAUNCH_METHOD,
@@ -15,8 +16,11 @@ from settings.mode import (
 from presets.file_store import PresetFileStore
 from presets.models import PresetManifest
 from presets.selection_service import PresetSelectionService
-from profile.launch_validation import preset_has_enabled_profiles_for_launch
+from profile.launch_validation import NO_ENABLED_PROFILES, preset_has_enabled_profiles_for_launch
 from utils.atomic_text import read_preset_file_text
+
+
+_CHOOSE_AGAIN_PAUSES_S = (0.0, 0.1, 0.3)
 
 
 class PresetModeError(RuntimeError):
@@ -109,22 +113,28 @@ class PresetModeCoordinator:
         method = self._normalize_method(launch_method)
         label = str(timing_label or f"preset_mode.{method}.startup_snapshot")
 
-        t_selected = time.perf_counter()
-        selected = self._ensure_selected_source_manifest(
-            method,
-            timing_callback=timing_callback,
-            timing_label=label,
-        )
-        self._emit_timing(timing_callback, f"{label}.selected_manifest", t_selected)
+        # Обновление может заменить копию встроенным файлом между выбором и проверкой пути.
+        for pause in (*_CHOOSE_AGAIN_PAUSES_S, None):
+            t_selected = time.perf_counter()
+            selected = self._ensure_selected_source_manifest(
+                method,
+                timing_callback=timing_callback,
+                timing_label=label,
+            )
+            self._emit_timing(timing_callback, f"{label}.selected_manifest", t_selected)
 
-        t_path = time.perf_counter()
-        preset_path = self._get_source_preset_path(
-            self._METHOD_TO_ENGINE[method],
-            selected.file_name,
-        )
-        self._emit_timing(timing_callback, f"{label}.selected_source_path", t_path)
-        if not preset_path.exists():
-            raise PresetModeError(f"Selected source preset not found: {preset_path}")
+            t_path = time.perf_counter()
+            preset_path = self._get_source_preset_path(
+                self._METHOD_TO_ENGINE[method],
+                selected.file_name,
+            )
+            self._emit_timing(timing_callback, f"{label}.selected_source_path", t_path)
+            if preset_path.is_file():
+                break
+            if pause is None:
+                raise PresetModeError(f"Не найден файл выбранного пресета — {preset_path}")
+            log(f"Файл пресета исчез, пока его выбирали: {preset_path}. Выбираем заново", "INFO")
+            time.sleep(pause)
 
         if require_filters:
             text = ""
@@ -137,7 +147,7 @@ class PresetModeCoordinator:
 
             t_filters = time.perf_counter()
             if not self._has_required_filters(method, text):
-                raise PresetModeError("В выбранном preset нет включённых profile для запуска")
+                raise PresetModeError(NO_ENABLED_PROFILES)
             self._emit_timing(timing_callback, f"{label}.filter_validation", t_filters)
 
         self._emit_timing(timing_callback, f"{label}.total", started_at)

@@ -543,6 +543,10 @@ class Winws2LaunchPresetValidationTests(unittest.TestCase):
             )
 
             def fake_popen(*_args, **_kwargs):
+                # Исходный @config отсутствует. Движок должен получить путь к восстановленной копии.
+                restored = at_config_path_from(_args[0][1], runner.work_dir)
+                self.assertTrue(restored.is_file())
+                self.assertEqual(restored.read_text(encoding="utf-8").strip(), "--wf-tcp-out=443")
                 events.append("spawn")
                 return fake_process
 
