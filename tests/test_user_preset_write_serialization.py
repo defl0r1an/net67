@@ -40,6 +40,29 @@ class _ActivationWorker(_Worker):
 
 
 class UserPresetWriteSerializationTests(unittest.TestCase):
+    def test_import_error_is_logged_once_with_its_actual_severity(self) -> None:
+        from presets.preset_file_ops import NotAPresetError
+        from presets.user_presets_action_workers import UserPresetBulkActionWorker
+
+        page = SimpleNamespace(
+            _preset_bulk_action_request_id=3, _config=SimpleNamespace(tr_prefix="presets"),
+            _tr=lambda key, default, **fields: default.format(**fields), window=lambda: None,
+        )
+        for error, severity in ((NotAPresetError("не тот файл"), "INFO"), (OSError("ошибка чтения"), "ERROR")):
+            worker = UserPresetBulkActionWorker(3, Mock(side_effect=error), Mock(), action="import", file_path="test.txt")
+            failure = Mock()
+            worker.failed.connect(failure)
+            with self.subTest(error=error), patch("presets.user_presets_action_workers.log") as log, \
+                    patch("presets.ui.common.user_presets_page.log") as ui_log, \
+                    patch("presets.ui.common.user_presets_page.InfoBar.error") as message:
+                worker.run()
+                failure.assert_called_once()
+                UserPresetsPageBase._on_preset_bulk_action_failed(page, *failure.call_args.args)
+                log.assert_called_once()
+                self.assertEqual(log.call_args.args[1], severity)
+                ui_log.assert_not_called()
+                self.assertIn(str(error), message.call_args.kwargs["content"])
+
     def test_preset_write_queue_lives_in_queued_worker_state(self) -> None:
         import inspect
         from ui.queued_worker_state import QueuedWorkerState

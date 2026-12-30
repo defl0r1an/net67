@@ -37,6 +37,21 @@ class _Runtime:
 
 
 class UserProfileOperationQueueTests(unittest.TestCase):
+    def test_profile_validation_and_storage_errors_have_different_severity(self) -> None:
+        from profile.profile_setup_loader import ProfileUserProfileCreateWorker, ProfileUserProfileUpdateWorker
+        from profile.user_profiles import ProfileInputError
+
+        for error, level in ((ProfileInputError("повтор имени"), "INFO"), (ValueError("ошибка настроек"), "ERROR")):
+            for kind, extra in ((ProfileUserProfileCreateWorker, {}), (ProfileUserProfileUpdateWorker, {"profile_id": "p"})):
+                worker = kind(9, Mock(side_effect=error), Mock(), name="test", protocol="tcp", ports="443", **extra)
+                failure = Mock()
+                worker.failed.connect(failure)
+                with self.subTest(error=error, worker=kind), patch("profile.profile_setup_loader.log") as log:
+                    worker.run()
+                    failure.assert_called_once_with(9, str(error))
+                    log.assert_called_once()
+                    self.assertEqual(log.call_args.args[1], level)
+
     def test_user_profile_operations_queue_while_worker_runs(self) -> None:
         page = PresetSetupPageBase.__new__(PresetSetupPageBase)
         page._user_profile_create_runtime = _Runtime(running=True)

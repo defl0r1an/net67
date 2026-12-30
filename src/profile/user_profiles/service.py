@@ -32,6 +32,10 @@ _RU_TRANSLIT = str.maketrans({
 })
 
 
+class ProfileInputError(ValueError):
+    """Ошибка заполнения формы. Ошибки чтения настроек тоже бывают ValueError."""
+
+
 def create_user_profile(paths: AppPaths, *, name: str, protocol: str, ports: str) -> str:
     clean_name = _clean_name(name)
     clean_protocol = _clean_protocol(protocol)
@@ -225,14 +229,14 @@ def _profile_text(row: object, *, engine: str) -> str:
 def _clean_name(value: object) -> str:
     text = str(value or "").strip()
     if not text:
-        raise ValueError("Название profile не должно быть пустым")
+        raise ProfileInputError("Введите название профиля")
     return text
 
 
 def _clean_protocol(value: object) -> str:
     protocol = str(value or "").strip().lower()
     if protocol not in {"tcp", "udp", "l7"}:
-        raise ValueError("Тип profile должен быть TCP, UDP или L7")
+        raise ProfileInputError("Выберите тип профиля TCP, UDP или L7")
     return protocol
 
 
@@ -296,7 +300,7 @@ def _clean_ports(value: object, protocol: str = "tcp") -> str:
     text = str(value or "").strip().replace(" ", "")
     error = validate_user_profile_filter(protocol, text)
     if error:
-        raise ValueError(error)
+        raise ProfileInputError(error)
     return text
 
 
@@ -389,11 +393,11 @@ def _validate_unique_profile_name(
         if str(profile_id or "").strip() == excluded:
             continue
         if isinstance(row, dict) and _name_key(row.get("name")) == wanted:
-            raise ValueError("Пользовательский profile с таким названием уже есть")
+            raise ProfileInputError("Пользовательский профиль с таким названием уже есть")
 
     for system_name in system_names:
         if _name_key(system_name) == wanted:
-            raise ValueError("Такое название уже занято системным profile-ом")
+            raise ProfileInputError("Такое название уже занято системным профилем")
 
 
 def _system_profile_names(paths: AppPaths) -> set[str]:
