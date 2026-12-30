@@ -5,6 +5,7 @@ from enum import Enum
 import hashlib
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 
@@ -51,6 +52,14 @@ def _split_launch_line(raw_line: str) -> list[str]:
     if not stripped.startswith("--"):
         return [stripped]
     return [part.strip() for part in _INLINE_ARG_SPLIT_RE.split(stripped) if part.strip()]
+
+
+def winws2_config_text(prepared_text: str) -> str:
+    """Проба и постоянный запуск должны передать движку одинаковые аргументы, включая Lua с пробелами."""
+    args = launch_args_from_preset_text(prepared_text)
+    if not args:
+        return ""
+    return "\n".join(shlex.quote(arg) for arg in args) + "\n"
 
 
 def launch_args_from_preset_text(content: str) -> list[str]:

@@ -104,6 +104,17 @@ def begin_user_run(name: str) -> int:
     return token
 
 
+def try_begin_exclusive_run(name: str) -> int | None:
+    """Подбор с перезапусками движка испортил бы уже идущие измерения."""
+    with _LOCK:
+        # try_background повторно сверяет _user_runs после захвата своей блокировки.
+        if _user_runs or _BACKGROUND.locked():
+            return None
+        token = next(_ids)
+        _user_runs[token] = str(name)
+        return token
+
+
 def end_user_run(token: int) -> None:
     """Прогон закончился; повторный вызов безвреден."""
     with _LOCK:

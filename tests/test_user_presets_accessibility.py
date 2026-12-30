@@ -115,7 +115,7 @@ class UserPresetsAccessibilityTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._app = QApplication.instance() or QApplication([])
 
-    def _build_widgets(self, *, on_preset_list_action=None, on_native_clicked=None):
+    def _build_widgets(self, *, on_preset_list_action=None, on_native_clicked=None, on_scan_clicked=None):
         parent = _PageHost()
         widgets = build_user_presets_page_shell(
             parent=parent,
@@ -135,6 +135,7 @@ class UserPresetsAccessibilityTests(unittest.TestCase):
             # ошибке, а на своей устарелости.
             on_create_clicked=lambda: None,
             on_native_clicked=on_native_clicked,
+            on_scan_clicked=on_scan_clicked,
             on_import_clicked=lambda: None,
             on_open_folder_clicked=lambda: None,
             on_reset_all_presets_clicked=lambda: None,
@@ -166,6 +167,46 @@ class UserPresetsAccessibilityTests(unittest.TestCase):
         widgets.native_btn.click()
         self.assertEqual(calls, [1])
         parent.deleteLater()
+
+    def test_preset_scan_is_separate_from_per_site_selection(self) -> None:
+        calls = []
+        parent, widgets = self._build_widgets(
+            on_native_clicked=lambda: calls.append("sites"), on_scan_clicked=lambda: calls.append("presets"),
+        )
+        self.assertEqual(widgets.scan_btn.accessibleName(), "Подобрать пресет")
+        self.assertIn("BlockCheck", widgets.scan_btn.toolTip())
+        widgets.scan_btn.click()
+        self.assertEqual(calls, ["presets"])
+        widgets.native_btn.click()
+        self.assertEqual(calls, ["presets", "sites"])
+        parent.deleteLater()
+
+    def test_picker_does_not_push_toolbar_controls_out_of_view(self) -> None:
+        parent, widgets = self._build_widgets(on_native_clicked=lambda: None, on_scan_clicked=lambda: None)
+        toolbar = widgets.toolbar_layout
+        title = StrongBodyLabel("Мои пресеты", parent)
+        title.setFixedSize(180, 32)
+        toolbar.set_leading_widget(title)
+        parent.layout.addWidget(toolbar.container)
+        parent.layout.addStretch(1)
+        parent.show()
+        try:
+            for width in (740, 1280, 740):
+                parent.setFixedSize(width, 420)
+                self._app.processEvents()
+                toolbar.refresh_for_viewport(width, parent.layout.contentsMargins())
+                self._app.processEvents()
+                bounds = toolbar.container.rect()
+                others = []
+                for control in (title, *toolbar._buttons, widgets.preset_search_input):
+                    self.assertTrue(control.isVisible())
+                    rect = control.rect().translated(control.mapTo(toolbar.container, control.rect().topLeft()))
+                    self.assertTrue(bounds.contains(rect), (width, bounds, rect, control.accessibleName()))
+                    self.assertFalse(any(rect.intersects(prev) for prev in others))
+                    others.append(rect)
+        finally:
+            parent.close()
+            parent.deleteLater()
 
     def test_toolbar_controls_have_screen_reader_text(self) -> None:
         _parent, widgets = self._build_widgets()

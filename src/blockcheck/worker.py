@@ -75,9 +75,15 @@ class BlockcheckWorker(QObject):
         self._running = True
         report = None
         # Пропуск шлюза проб: пока идёт проверка, фоновые проверки сети ждут.
-        from utils.probe_gate import begin_user_run, end_user_run
+        from utils.probe_gate import end_user_run, try_begin_exclusive_run
 
-        probe_run = begin_user_run("blockcheck")
+        probe_run = try_begin_exclusive_run("blockcheck")
+        if probe_run is None:
+            self._running = False
+            message = "Уже идёт проверка сети. Дождитесь её завершения."
+            self.log_message.emit(message)
+            self.finished.emit({"failed": True, "error": message})
+            return
         gate = SignalGate(on_late=lambda: logger.info("BlockCheck отбросил поздний ответ завершённой проверки"))
         try:
             from diagnostics.engine import run_blockcheck

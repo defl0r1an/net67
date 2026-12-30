@@ -4,6 +4,13 @@ from __future__ import annotations
 def build_window_page_deps_sources(*, features, state, page_actions) -> PageDepsSources:
     from ui.page_deps.common import PageDepsSources
 
+    def create_preset_scan_worker(*, all_presets):
+        from blockcheck.preset_scan_worker import PresetScan, PresetScanWorker
+
+        return PresetScanWorker(PresetScan(
+            presets=features.presets, runtime=features.runtime, all_presets=all_presets,
+        ))
+
     return PageDepsSources(
         feature_deps={
             "blockcheck": features.blockcheck,
@@ -28,6 +35,7 @@ def build_window_page_deps_sources(*, features, state, page_actions) -> PageDeps
             "open_hosts_service": page_actions.open_hosts_service,
             "open_folder": page_actions.open_folder,
             "open_preset_raw_editor": page_actions.open_preset_raw_editor,
+            "create_preset_scan_worker": create_preset_scan_worker,
             "open_profile_setup": page_actions.open_profile_setup,
             "open_native_site": page_actions.open_native_site,
             "request_exit": page_actions.request_exit,

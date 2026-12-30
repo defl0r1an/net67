@@ -85,9 +85,17 @@ class StrategyScanWorker(QObject):
         self._running = True
         report = None
         # Пропуск шлюза проб: пока идёт подбор, фоновые проверки сети ждут.
-        from utils.probe_gate import begin_user_run, end_user_run
+        from utils.probe_gate import end_user_run, try_begin_exclusive_run
 
-        probe_run = begin_user_run("strategy_scan")
+        probe_run = try_begin_exclusive_run("strategy_scan")
+        if probe_run is None:
+            # Задача могла ждать в очереди, пока уже начался подбор целого пресета.
+            self.cancel_runtime_restore()
+            self._running = False
+            self.scan_log.emit("Уже идёт проверка сети. Дождитесь её завершения.")
+            self.scan_finished.emit(None)
+            self.finished.emit(None)
+            return
         try:
             self._start_run_log()
             probe_host = self._resolve_probe_host()

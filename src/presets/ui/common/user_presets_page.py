@@ -127,6 +127,7 @@ class UserPresetsPageBase(BasePage):
         create_preset_storage_action_worker,
         create_preset_remote_sync_worker=None,
         prepare_native_preset=None,
+        create_preset_scan_worker=None,
         load_preset_folder_state,
         open_preset_raw_editor,
         notify=None,
@@ -151,6 +152,8 @@ class UserPresetsPageBase(BasePage):
         self._create_preset_storage_action_worker_fn = create_preset_storage_action_worker
         self._create_preset_remote_sync_worker_fn = create_preset_remote_sync_worker
         self._prepare_native_preset = prepare_native_preset
+        self._create_preset_scan_worker = create_preset_scan_worker
+        self._preset_picker = None
         self._load_preset_folder_state_fn = load_preset_folder_state
         self._open_preset_raw_editor_callback = open_preset_raw_editor
         self._notify = notify
@@ -594,6 +597,7 @@ class UserPresetsPageBase(BasePage):
             get_cached_qta_pixmap_fn=get_cached_qta_pixmap,
             on_create_clicked=self._on_create_clicked,
             on_native_clicked=self._on_native_clicked if callable(self._prepare_native_preset) else None,
+            on_scan_clicked=self._on_scan_clicked if callable(self._create_preset_scan_worker) else None,
             on_import_clicked=self._on_import_clicked,
             on_open_folder_clicked=self._open_presets_folder,
             on_reset_all_presets_clicked=self._on_reset_all_presets_clicked,
@@ -611,6 +615,7 @@ class UserPresetsPageBase(BasePage):
         )
         self._toolbar_layout = shell.toolbar_layout
         self.native_btn = getattr(shell, "native_btn", None)
+        self.scan_btn = getattr(shell, "scan_btn", None)
         self.create_btn = shell.create_btn
         self.import_btn = shell.import_btn
         self.open_folder_btn = shell.open_folder_btn
@@ -1017,6 +1022,29 @@ class UserPresetsPageBase(BasePage):
 
     def _on_preset_edit_action_worker_finished(self, worker) -> None:
         self._schedule_next_preset_write_action_after_finish("_preset_edit_action_request_id", worker)
+
+    def _on_scan_clicked(self):
+        from presets.ui.preset_picker import PresetPickerDialog
+
+        if self._preset_picker is not None:
+            return
+        if self._preset_write_action_running() or self._has_pending_preset_write_action():
+            self._show_preset_page_notification(
+                level="warning", title="Пресеты ещё меняются",
+                content="Дождитесь сохранения изменений и повторите подбор.", source="presets.scan",
+            )
+            return
+        dialog = PresetPickerDialog(self.window(), create_worker=self._create_preset_scan_worker)
+        self._preset_picker = dialog
+        try:
+            if dialog.exec() and dialog.file_name and not self._cleanup_in_progress:
+                self._on_activate_preset(dialog.file_name)
+        finally:
+            self._preset_picker = None
+
+    def request_exit_restore(self, on_done) -> bool:
+        dialog = self.__dict__.get("_preset_picker")
+        return dialog is not None and dialog.request_exit_restore(on_done)
 
     def _on_native_clicked(self):
         from presets.ui.native_selection import NativeSelectionDialog
@@ -3215,6 +3243,9 @@ class UserPresetsPageBase(BasePage):
             runtime.cancel()
 
     def cleanup(self) -> None:
+        dialog = self.__dict__.get("_preset_picker")
+        if dialog is not None:
+            dialog.reject()
         self._stop_action_workers_for_cleanup()
         cleanup_user_presets_page(
             set_cleanup_in_progress_fn=lambda value: setattr(self, "_cleanup_in_progress", value),

@@ -34,6 +34,7 @@ class UserPresetsPageBuildWidgets:
     presets_model: object
     presets_delegate: object
     native_btn: object = None
+    scan_btn: object = None
 
 
 def wire_preset_search_keyboard_activation(preset_search_input, presets_list) -> None:
@@ -95,6 +96,7 @@ def build_user_presets_page_shell(
     on_preset_list_action,
     ui_language: str = "ru",
     on_native_clicked=None,
+    on_scan_clicked=None,
 ):
     # Карточка со ссылкой на GitHub Discussions автора исходного проекта
     # удалена вместе с виджетами configs_card, configs_icon,
@@ -188,15 +190,22 @@ def build_user_presets_page_shell(
         preset_search_input=preset_search_input,
     )
 
+    scan_btn = None
+    if callable(on_scan_clicked):
+        scan_btn = toolbar_layout.create_action_button("Подобрать пресет", FluentIcon.SEARCH)
+        set_tooltip(scan_btn, "Сравнить встроенные пресеты на всех сайтах BlockCheck")
+        scan_btn.clicked.connect(on_scan_clicked)
+
     native_btn = None
     if callable(on_native_clicked):
-        native_btn = toolbar_layout.create_action_button("Автоподбор", FluentIcon.SYNC)
+        native_btn = toolbar_layout.create_action_button("Автоподбор для сайтов", FluentIcon.SYNC)
         native_btn.setAccessibleName("Автоподбор для сайтов")
         set_tooltip(native_btn, "Выбрать пресет с автоподбором или посмотреть решения для сайтов")
         native_btn.clicked.connect(on_native_clicked)
 
     toolbar_layout.set_buttons([
         create_btn,
+        scan_btn,
         native_btn,
         import_btn,
         open_folder_btn,
@@ -268,6 +277,7 @@ def build_user_presets_page_shell(
     return UserPresetsPageBuildWidgets(
         toolbar_layout=toolbar_layout,
         native_btn=native_btn,
+        scan_btn=scan_btn,
         create_btn=create_btn,
         import_btn=import_btn,
         open_folder_btn=open_folder_btn,

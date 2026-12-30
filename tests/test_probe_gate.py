@@ -137,6 +137,18 @@ class ProbeGateTests(unittest.TestCase):
         self.assertIsNotNone(later)
         later.release()
 
+    def test_preset_scan_and_background_check_cannot_overlap(self) -> None:
+        clock = _Clock()
+        with clock.ask():
+            self.assertIsNone(probe_gate.try_begin_exclusive_run("preset_scan"))
+        token = probe_gate.try_begin_exclusive_run("preset_scan")
+        self.assertIsNotNone(token)
+        try:
+            self.assertIsNone(probe_gate.try_begin_exclusive_run("strategy_scan"))
+            self.assertIsNone(_Clock().ask())
+        finally:
+            probe_gate.end_user_run(token)
+
     def test_nested_and_parallel_button_runs_are_counted(self) -> None:
         started = threading.Event()
         finish = threading.Event()

@@ -9,7 +9,6 @@ starts, stops, and switches to the concrete preset file it is given.
 import hashlib
 import os
 import re
-import shlex
 import subprocess
 import time
 import threading
@@ -31,7 +30,7 @@ from .preset_runner_support import (
     PresetRunnerState,
     PresetRunnerStateMachine,
     dry_run_timeout_text,
-    launch_args_from_preset_text,
+    winws2_config_text,
     preset_cache_key,
     matches_at_config,
     write_at_config,
@@ -452,10 +451,7 @@ class Winws2StrategyRunner(StrategyRunnerBase):
         return prepared.text
 
     def _build_winws2_at_config_text(self, prepared_text: str) -> str:
-        args = launch_args_from_preset_text(prepared_text)
-        if not args:
-            return ""
-        return "\n".join(shlex.quote(arg) for arg in args) + "\n"
+        return winws2_config_text(prepared_text)
 
     def _winws2_at_config_dir(self) -> str:
         return os.path.join(str(self.work_dir or ""), "tmp", "winws2_at_config")
