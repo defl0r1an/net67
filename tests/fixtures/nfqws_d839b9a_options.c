@@ -1,5 +1,5 @@
-// Таблица опций поставляемого winws2, коммит 92c8b39392d9924ee020f3d25742bad575143973.
-// https://raw.githubusercontent.com/zapret-discordyoutube/zapret2-fork/92c8b39392d9924ee020f3d25742bad575143973/nfq2/nfqws.c
+// Таблица опций поставляемого winws2, коммит d839b9af7ccf0f2c25453ac8d266bcbad3a11030.
+// https://raw.githubusercontent.com/zapret-discordyoutube/zapret2-fork/d839b9af7ccf0f2c25453ac8d266bcbad3a11030/nfq2/nfqws.c
 static const struct option long_options[] = {
 	[IDX_DEBUG] = {"debug", optional_argument, 0, 0},
 	[IDX_DRY_RUN] = {"dry-run", no_argument, 0, 0},
@@ -19,6 +19,7 @@ static const struct option long_options[] = {
 	[IDX_DAEMON] = {"daemon", no_argument, 0, 0},
 	[IDX_CHDIR] = {"chdir", optional_argument, 0, 0},
 	[IDX_PIDFILE] = {"pidfile", required_argument, 0, 0},
+	[IDX_READY_FD] = {"ready-fd", required_argument, 0, 0},
 #ifndef __CYGWIN__
 	[IDX_USER] = {"user", required_argument, 0, 0},
 	[IDX_UID] = {"uid", required_argument, 0, 0},

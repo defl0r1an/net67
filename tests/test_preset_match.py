@@ -49,6 +49,29 @@ class PresetMatchTests(unittest.TestCase):
         self.assertEqual((hit.number, hit.title, hit.own), (2, "Общий", False))
         self.assertIn("www.castingcall.club есть в его списке general.txt", hit.reason)
 
+    def test_program_filter_does_not_claim_a_browser_or_blockcheck_request(self) -> None:
+        from blockcheck.preset_match import https_profile_matches
+        from profile.parser import parse_preset_text
+
+        for condition in ("--filter-applist=tankix", "--filter-app-status=unknown"):
+            with self.subTest(condition=condition):
+                source = (
+                    "--wf-tcp-out=443\n--applist=tankix:tankix.exe\n"
+                    f"--name=Игра\n--filter-tcp=80,443-65535\n{condition}\n--lua-desync=pass\n--new\n"
+                    "--name=Сайт\n--filter-tcp=443\n--hostlist-domains=test.club\n--lua-desync=fake\n"
+                )
+                hit = first_profile_for(source, "test.club", ["192.0.2.1"], lists_dir=self.lists)
+                self.assertEqual(hit.title, "Сайт")
+                preset = parse_preset_text(source, engine="winws2", source_name="test.txt")
+                [match] = https_profile_matches(preset, [("test.club", "192.0.2.1")], lists_dir=self.lists)
+                self.assertEqual(match[0].display_name, "Сайт")
+
+    def test_inverted_program_list_is_not_limited_to_the_named_program(self) -> None:
+        from profile.match_filters import is_program_scoped
+
+        self.assertFalse(is_program_scoped(["--filter-applist=games", "--filter-applist-neg"]))
+        self.assertTrue(is_program_scoped(["--filter-applist=games", "--filter-applist-neg=0"]))
+
     def test_exception_in_the_list_lets_the_site_reach_its_own_profile(self) -> None:
         lists = _lists(**{"ipset-ru__txt": "77.88.0.0/18\n", "general__txt": "club\n!castingcall.club\n"})
         hit = first_profile_for(PRESET, "www.castingcall.club", ["104.21.32.151"], lists_dir=lists)

@@ -8,6 +8,15 @@ from typing import Iterable, Literal
 _TCP_L7: frozenset[str] = frozenset({"http", "tls", "xmpp", "mtproto", "bt"})
 
 
+def is_program_scoped(match_lines: Iterable[str]) -> bool:
+    """Проба сайта не запускает игру. В инвертированный список она, наоборот, может попасть."""
+    lines = {line.strip().lower() for line in match_lines}
+    if "--filter-app-status=unknown" in lines:
+        return True
+    negated = lines.intersection({"--filter-applist-neg", "--filter-applist-neg=1"})
+    return not negated and any(line.startswith("--filter-applist=") for line in lines)
+
+
 def l7_transport(values: Iterable[str]) -> Literal["tcp", "udp"] | None:
     """Транспорт для значений --filter-l7: "tcp", если все имена TCP-протоколы.
 

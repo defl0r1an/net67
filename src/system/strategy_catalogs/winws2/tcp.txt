@@ -380,15 +380,15 @@ name = Fake + MultiDisorder
 old_name = fake + multidisorder
 author = loop-uh
 blobs = tls_google
---lua-desync=fake:blob=tls_google:ip_ttl=-1,3-20:ip6_autottl=-1,3-20
---lua-desync=multidisorder:pos=1,midsld:seqovl=680:seqovl_pattern=tls_google:ip_ttl=-1,3-20:ip6_ttl=-1,3-20
+--lua-desync=fake:blob=tls_google:ip_autottl=-1,3-20:ip6_autottl=-1,3-20
+--lua-desync=multidisorder:pos=1,midsld:seqovl=680:seqovl_pattern=tls_google:ip_autottl=-1,3-20:ip6_autottl=-1,3-20
 
 [multidisorder_680_seqovl]
 name = MultiDisorder 680
 old_name = multidisorder 680
 author = loop-uh
 blobs = tls_google
---lua-desync=multidisorder:pos=1,midsld:seqovl=680:seqovl_pattern=tls_google:tls_mod=rnd,rndsni,dupsid:ip_ttl=-1,3-20:ip6_ttl=-1,3-20
+--lua-desync=multidisorder:pos=1,midsld:seqovl=680:seqovl_pattern=tls_google:tls_mod=rnd,rndsni,dupsid:ip_autottl=-1,3-20:ip6_autottl=-1,3-20
 
 [censorliber_google_syndata_tcpack]
 name = Censorliber Google + Syndata + TCP ACK
@@ -398,7 +398,7 @@ description = Моя стратегия с паттерном Google TLS ClientH
 blobs = tls_google
 --lua-desync=send:repeats=2
 --lua-desync=syndata:blob=tls_google
---lua-desync=multidisorder:pos=1,midsld:seqovl=680:seqovl_pattern=tls_google:tls_mod=rnd,rndsni,dupsid:tcp_ack=-66000:ip_ttl=-1,3-20:ip6_ttl=-1,3-20
+--lua-desync=multidisorder:pos=1,midsld:seqovl=680:seqovl_pattern=tls_google:tls_mod=rnd,rndsni,dupsid:tcp_ack=-66000:ip_autottl=-1,3-20:ip6_autottl=-1,3-20
 
 [alt11]
 name = General ALT11
@@ -3304,6 +3304,23 @@ author = Flowseal
 label = experimental
 --lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:tcp_ts_up
 
+# --- Default + YouTube no QUIC + wssize ---
+[wssize_1_1_multidisorder_complex]
+name = MultiDisorder Complex + WSSize 1:1 · из googlevideo.com
+author = builtin
+label = experimental
+description = Для узлов googlevideo, которые принимают приветствие и не отвечают: окно TCP 1:1 до первых данных, потом MultiDisorder Complex. Работает только по TCP, поэтому QUIC для YouTube выключают. Из пресета Default + YouTube no QUIC + wssize.
+--lua-desync=wssize:wsize=1:scale=1
+--lua-desync=multidisorder:pos=1,host+2,sld+2,sld+5,sniext+1,sniext+2,endhost-2:seqovl=1
+
+[wssize_1_1_multisplit_complex]
+name = MultiSplit Complex + WSSize 1:1 · из googlevideo.com
+author = builtin
+label = experimental
+description = Для узлов googlevideo, которые принимают приветствие и не отвечают: окно TCP 1:1 до первых данных, потом MultiSplit Complex. Работает только по TCP, поэтому QUIC для YouTube выключают. Из пресета Default + YouTube no QUIC + wssize (game filter).
+--lua-desync=wssize:wsize=1:scale=1
+--lua-desync=multisplit:pos=1,host+2,sld+2,sld+5,sniext+1,sniext+2,endhost-2:seqovl=1
+
 # --- Составные стратегии встроенных пресетов (несколько веток --payload) ---
 # Одна запись — одна стратегия целиком: строки --payload разделяют ветки для
 # разных типов пакетов, --in-range/--out-range допустимы только после первой
@@ -4281,3 +4298,53 @@ description = Составная стратегия: свои действия �
 --lua-desync=slowsplit:pos=1,midsld:delay=60:disorder
 --payload=http_req
 --lua-desync=slowsplit:pos=method+2,midsld:delay=60:disorder
+
+[wssize_ramp_multidisorder_complex]
+name = MultiDisorder Complex + WSSize Ramp · из googlevideo.com
+author = builtin
+label = experimental
+description = Составная стратегия: для узлов googlevideo, которые принимают приветствие и молчат. Окно приёма 1 байт только на начало ответа сервера, потом настоящее (wssize_ramp), поэтому скорость не падает в десятки раз, как у обычного wssize 1:1. Нужен --wf-tcp-empty=1 в пресете. Работает только по TCP, поэтому QUIC для YouTube выключают. Из пресета Default + YouTube no QUIC + wssize_ramp.
+--lua-desync=wssize_ramp:wsize=1:scale=1
+--out-range=-d8
+--lua-desync=multidisorder:pos=1,host+2,sld+2,sld+5,sniext+1,sniext+2,endhost-2:seqovl=1
+
+[wssize_ramp_multisplit_complex]
+name = MultiSplit Complex + WSSize Ramp · из googlevideo.com
+author = builtin
+label = experimental
+description = Составная стратегия: для узлов googlevideo, которые принимают приветствие и молчат. Окно приёма 1 байт только на начало ответа сервера, потом настоящее (wssize_ramp), поэтому скорость не падает в десятки раз, как у обычного wssize 1:1. Нужен --wf-tcp-empty=1 в пресете. Работает только по TCP, поэтому QUIC для YouTube выключают. Из пресета Default + YouTube no QUIC + wssize_ramp (game filter).
+--lua-desync=wssize_ramp:wsize=1:scale=1
+--out-range=-d8
+--lua-desync=multisplit:pos=1,host+2,sld+2,sld+5,sniext+1,sniext+2,endhost-2:seqovl=1
+
+[wssize_fixer_multidisorder_complex]
+name = MultiDisorder Complex + WSSize Fixer · из googlevideo.com
+author = builtin
+label = experimental
+description = Составная стратегия для узлов googlevideo, которые принимают приветствие и молчат. Окно приёма 1 байт только на начало соединения, потом функция автора zapret2 wssize_fixer возвращает настоящее окно до конца соединения, поэтому скорость не падает в десятки раз, как у обычного wssize 1:1 (потолок около 128 КБ окна). Нужен --wf-tcp-empty=1 в пресете, процессор работает больше. Работает только по TCP, поэтому QUIC для YouTube выключают. Из пресета Default + YouTube no QUIC + wssize_fixer.
+--lua-desync=wssize_fixer:wsize=1:scale=1
+--out-range=-d8
+--lua-desync=multidisorder:pos=1,host+2,sld+2,sld+5,sniext+1,sniext+2,endhost-2:seqovl=1
+
+[wssize_fixer_multisplit_complex]
+name = MultiSplit Complex + WSSize Fixer · из googlevideo.com
+author = builtin
+label = experimental
+description = Составная стратегия для узлов googlevideo, которые принимают приветствие и молчат. Окно приёма 1 байт только на начало соединения, потом функция автора zapret2 wssize_fixer возвращает настоящее окно до конца соединения, поэтому скорость не падает в десятки раз, как у обычного wssize 1:1 (потолок около 128 КБ окна). Нужен --wf-tcp-empty=1 в пресете, процессор работает больше. Работает только по TCP, поэтому QUIC для YouTube выключают. Из пресета Default + YouTube no QUIC + wssize_fixer (game filter).
+--lua-desync=wssize_fixer:wsize=1:scale=1
+--out-range=-d8
+--lua-desync=multisplit:pos=1,host+2,sld+2,sld+5,sniext+1,sniext+2,endhost-2:seqovl=1
+
+[fake_stun2_tls_max_multisplit_664_tcp]
+name = Fake stun2 + tls_max + MultiSplit seqovl 664
+author = Custom
+label = experimental
+description = Фейки stun2 и tls_max (8 повторов, tcp_ts назад), для HTTP — tls_max, для остального — fake_unknown_256; затем multisplit с перекрытием 664 из tls_max
+blobs = stun2,tls_max,fake_unknown_256
+--lua-desync=fake:blob=stun2:tcp_ts=-600000:tcp_ts_up:repeats=8
+--lua-desync=fake:blob=tls_max:tcp_ts=-600000:tcp_ts_up:repeats=8
+--payload=http_req
+--lua-desync=fake:blob=tls_max:tcp_ts=-600000:tcp_ts_up:repeats=8
+--payload=all
+--lua-desync=fake:blob=fake_unknown_256:tcp_ts=-600000:tcp_ts_up:repeats=8:payload=~empty,tls_client_hello,http_req
+--lua-desync=multisplit:pos=1:seqovl=664:seqovl_pattern=tls_max:payload=~empty

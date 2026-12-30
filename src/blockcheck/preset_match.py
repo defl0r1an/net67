@@ -25,6 +25,8 @@ import ipaddress
 import os
 from dataclasses import dataclass
 
+from profile.match_filters import is_program_scoped
+
 __all__ = ["ProfileHit", "first_profile_for", "https_profile_matches"]
 
 
@@ -144,6 +146,8 @@ def _check(profile, host: str, addresses, lists: _Lists, port: int, protocol: st
     """Почему профиль берёт сайт; пусто — не берёт."""
     match = profile.match
     filters = match.filter_lines
+    if is_program_scoped(filters):
+        return ""
     if not _l7_ok(filters, protocol) or not _port_ok(filters, port, udp=protocol == "quic"):
         return ""
     ipset_files = _values(match.ipset_lines, "--ipset")
@@ -217,6 +221,8 @@ def _profile_for_https(preset, host: str, address: str, lists: _Lists):
         if not profile.enabled:
             continue
         filters = profile.match.filter_lines
+        if is_program_scoped(filters):
+            continue
         ports = _values(filters, "--filter-tcp")
         if any(_port_bounds(token) is None for token in ports):
             return None

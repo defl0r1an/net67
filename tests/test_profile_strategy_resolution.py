@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 
 from core.paths import AppPaths
-from profile.match_filters import strategy_catalog_from_match_lines
+from profile.match_filters import is_program_scoped, strategy_catalog_from_match_lines
 from profile.parser import parse_preset_text
 from profile.derived_cache import (
     basic_strategy_entries,
@@ -24,6 +24,8 @@ def _has_all_sites_tcp_profile(preset):
         if not profile.enabled:
             continue
         lines = list(profile.match.all_lines())
+        if is_program_scoped(lines):
+            continue
         if any(re.match(r"^--(?:hostlist|ipset|hostlist-domains|ipset-ip)=", line) for line in lines):
             continue
         for line in lines:

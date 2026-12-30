@@ -62,7 +62,7 @@ _POPULAR_OPTIONS = (
     "wf-tcp-out", "wf-udp-out", "wf-raw-part", "lua-init", "blob", "ctrack-disable",
     "ipcache-lifetime", "ipcache-hostname", "debug",
 )
-_RARE_OPTIONS = frozenset({"version", "dry-run", "fuzz", "daemon", "wf-save", "nlm-list", "pidfile"})
+_RARE_OPTIONS = frozenset({"version", "dry-run", "fuzz", "daemon", "wf-save", "nlm-list", "pidfile", "ready-fd"})
 
 
 def _filter(items: list[CompletionItem], prefix: str) -> tuple[CompletionItem, ...]:

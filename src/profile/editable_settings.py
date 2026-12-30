@@ -6,6 +6,7 @@ from pathlib import PureWindowsPath
 
 from settings.mode import ENGINE_WINWS1, ENGINE_WINWS2
 
+from .match_filters import is_program_scoped
 from .models import Preset, Profile, ProfileSegment
 from .parser import parse_preset_text
 from .serializer import serialize_preset
@@ -89,7 +90,8 @@ def with_editable_profile_settings(
     profile = updated.profiles[int(profile_index)]
     current = read_editable_profile_settings(profile)
     filter_kind = str(settings.filter_kind or "").strip().lower()
-    if filter_kind not in {"hostlist", "ipset"}:
+    # Диапазоны можно менять и у профиля, у которого вообще нет файла со списком.
+    if current.filter_editable and filter_kind not in {"hostlist", "ipset"}:
         raise ValueError("filter_kind must be hostlist or ipset")
     filter_role = str(settings.filter_role or "primary").strip().lower()
     if filter_role not in {"primary", "exclude"}:
@@ -246,6 +248,7 @@ def _is_catch_all_profile(profile: Profile) -> bool:
         or match.hostlist_domains_lines
         or match.ipset_lines
         or match.inline_ipset_lines
+        or is_program_scoped(match.filter_lines)
     )
 
 

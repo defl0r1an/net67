@@ -84,6 +84,7 @@ WINWS2_OPTIONS: tuple[OptionSpec, ...] = (
     _o("chdir", "optional", "global", "path",
        "Сменить рабочую папку; без значения — папка exe. Влияет на все следующие относительные пути."),
     _o("pidfile", "required", "global", "file", "Записать номер процесса в файл."),
+    _o("ready-fd", "required", "global", "int", "Передать номер процесса в заданный дескриптор, когда движок готов."),
     _o("user", "required", "global", "text", "Сбросить права до пользователя.", platform="unix"),
     _o("uid", "required", "global", "text", "Сбросить права до uid[:gid,...].", platform="unix"),
     _o("ctrack-timeouts", "required", "global", "ctrack_timeouts",
