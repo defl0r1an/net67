@@ -206,6 +206,15 @@ def test_activation_during_initial_pass_cannot_be_interrupted(state, monkeypatch
     assert state.runtime.running and not state.scan.restore()
 
 
+def test_control_outage_during_repeat_does_not_stop_working_engine(state, monkeypatch):
+    passes = iter([("ok", "a"), ()])
+    monkeypatch.setattr(worker, "measure_sites", lambda p, _stop: p.sites.coverage(next(passes)))
+    state.run()
+    assert "перестали отвечать" in state.scan.error
+    assert not state.runtime.shutdowns and not state.launched
+    assert not state.scan.restore() and state.runtime.running
+
+
 def test_new_override_even_with_identical_text_blocks_apply(state):
     state.run()
     assert state.scan.choice_is_current()

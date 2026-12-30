@@ -191,9 +191,15 @@ class PresetScan:
         progress("Получаем адреса всех сайтов BlockCheck", 0, len(candidates))
         prepared = prepare_sites(self._stop.is_set)
         current = None
+        current_repeat = None
         if self._was_running:
             progress("Проверяем текущий пресет", 0, len(candidates))
             current = measure_sites(prepared, self._stop.is_set)
+            if current.controls and not prepared.sites.covered_by(current):
+                progress("Перепроверяем текущий пресет", 0, len(candidates))
+                current_repeat = measure_sites(prepared, self._stop.is_set)
+                if not current_repeat.controls:
+                    raise ScanError("Контрольные сайты перестали отвечать. Проверьте сеть и повторите подбор.")
 
         def check_unchanged():
             self._check_stop()
@@ -215,6 +221,7 @@ class PresetScan:
                 sites=prepared.sites,
                 candidates=candidates,
                 current=current,
+                current_repeat=current_repeat,
                 measure=measure,
                 progress=progress,
             )

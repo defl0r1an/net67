@@ -123,10 +123,17 @@ def compare_presets(
     sites: Sites,
     candidates: list[Candidate],
     current: Coverage | None,
+    current_repeat: Coverage | None = None,
     measure: Callable[[Candidate | None], Coverage | None],
     progress: Callable[[str, int, int], None],
 ) -> ScanReport:
     """Выбор по подтверждённым ответам. Неполные прогоны не участвуют в сравнении."""
+    # Разовый ответ не считаем ни надёжной работой, которую нельзя потерять,
+    # ни отсутствием связи, которое можно записать в заслуги новому пресету.
+    seen_current = current.hits if current is not None else frozenset()
+    if current is not None and current_repeat is not None:
+        seen_current |= current_repeat.hits
+        current = sites.coverage(current.hits & current_repeat.hits)
     report = ScanReport(sites, current=current)
     total = len(candidates)
 
@@ -152,7 +159,7 @@ def compare_presets(
         # Если кандидат объединяет оба набора, он лучше каждого по отдельности.
         extra = sites.improvements(result, known)
         if extra and current is not None:
-            return sites.improvements(result, current.hits)
+            return sites.improvements(result, seen_current)
         return extra
 
     scored = []
@@ -181,7 +188,8 @@ def compare_presets(
     progress("Повторяем проверку без обхода", total, total)
     repeat = direct_pass()
     known |= repeat.hits
-    keep = (direct.hits & repeat.hits) | (current.hits if current is not None else frozenset())
+    report.direct = sites.coverage(direct.hits & repeat.hits)
+    keep = report.direct.hits | (current.hits if current is not None else frozenset())
     for item in sorted(scored, key=lambda row: row.coverage.score, reverse=True):
         # Повторный замер может только уменьшить число подтверждённых ответов.
         if report.winner and report.winner.coverage.score >= item.coverage.score:

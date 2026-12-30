@@ -75,6 +75,7 @@ class PresetPickerDialog(MessageBoxBase):
         )
         self.note.show()
         self.note.setToolTip("")
+        self.description.setToolTip("")
 
     def validate(self) -> bool:
         if self._busy or self._closing:
@@ -185,6 +186,7 @@ class PresetPickerDialog(MessageBoxBase):
         if report.winner:
             counts.append(f"С найденным {len(report.winner.coverage.hits)}")
         self.description.setText(f"Ответили по HTTPS (из {len(report.sites.hosts)} адресов)\n" + " · ".join(counts))
+        set_tooltip(self.description, "Если проверка повторялась, учитываем адреса, ответившие оба раза.")
         notes = []
         details = []
         if report.winner:

@@ -25,7 +25,7 @@ def _ok(*hosts):
     return SITES.coverage(("control", *hosts))
 
 
-def _compare(direct, attempts, *, current=None, sites=SITES):
+def _compare(direct, attempts, *, current=None, current_repeat=None, sites=SITES):
     pending = {None: list(direct), **{item: list(series) for item, series in attempts.items()}}
     calls = []
 
@@ -34,7 +34,7 @@ def _compare(direct, attempts, *, current=None, sites=SITES):
         return pending[item].pop(0)
 
     report = compare_presets(
-        sites=sites, candidates=list(attempts), current=current, measure=measure,
+        sites=sites, candidates=list(attempts), current=current, current_repeat=current_repeat, measure=measure,
         progress=lambda *args: None,
     )
     return report, calls
@@ -71,6 +71,22 @@ def test_current_already_covers_every_site():
     report, calls = _compare([], {A: []}, current=_ok("a", "b", "c"))
     assert not calls and not report.winner and report.direct is None
     assert "текущим" in report.message
+
+
+@pytest.mark.parametrize("first,second", [(_ok("a", "b"), _ok("a")), (_ok("a"), _ok("a", "b"))])
+def test_intermittent_site_is_neither_a_mandatory_hit_nor_an_improvement(first, second):
+    report, calls = _compare(
+        [_ok("a")] * 2, {A: [_ok("a", "b")], B: [_ok("a", "c")] * 2},
+        current=first, current_repeat=second,
+    )
+    assert calls == [None, A, B, None, B]
+    assert report.current == _ok("a") and report.winner.candidate == B
+    assert report.gained == {"c"}
+
+
+def test_direct_comparison_only_displays_confirmed_hits():
+    report, _ = _compare([_ok("a", "b"), _ok("a")], {A: [_ok("a", "c")] * 2})
+    assert report.direct == _ok("a") and report.gained == {"c"}
 
 
 def test_controls_must_respond_with_presets_too():
