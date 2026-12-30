@@ -127,17 +127,16 @@ class ProcessMonitorThread(QThread):
                 return True
 
     # ------------------------ СТАНДАРТНЫЙ STOP ------------------------
-    def stop(self):
-        """Просит поток остановиться и не ждёт его (окно не подвисает)."""
+    def requestInterruption(self):
+        # Пауза между проверками ждёт на событии Python без цикла сообщений Qt.
         self._running = False
         self._stop_requested.set()
+        super().requestInterruption()
+
+    def stop(self):
+        """Просит поток остановиться и не ждёт его (окно не подвисает)."""
+        self.requestInterruption()
         self.quit()
 
     def request_stop(self):
-        """Имя, по которому поток будит выход из программы.
-
-        Общая команда выхода (main/process_exit.py) знает только
-        requestInterruption и quit, а пауза между проверками ждёт своё
-        событие: поток досыпал до пяти секунд, выход ждал его до таймаута.
-        """
         self.stop()

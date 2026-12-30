@@ -30,6 +30,9 @@ class _FakeThread:
         self.delete_later_called = False
         _FakeThread.instances.append(self)
 
+    def setObjectName(self, name: str) -> None:
+        self.name = name
+
     def start(self) -> None:
         pass
 
@@ -86,6 +89,7 @@ class WinwsRuntimeThreadRuntimeTests(unittest.TestCase):
                 worker=worker,
             )
 
+        self.assertEqual(thread.name, type(worker).__name__)
         worker.finished.emit(True, "")
 
         self.assertTrue(thread.quit_called)

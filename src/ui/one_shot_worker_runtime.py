@@ -108,6 +108,7 @@ class OneShotWorkerRuntime:
         request_id = self.next_request_id()
         thread = QThread(parent)
         worker = worker_factory(request_id)
+        thread.setObjectName(type(worker).__name__)
         worker.moveToThread(thread)
         _verify_worker_affinity(worker, thread)
 

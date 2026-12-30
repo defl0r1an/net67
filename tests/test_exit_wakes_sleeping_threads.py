@@ -42,6 +42,32 @@ def _wait_running(thread, timeout_s: float = 2.0) -> None:
 
 
 class ExitWakesSleepingThreadsTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "наблюдатель папки — WinAPI")
+    def test_qt_interruption_alone_wakes_the_watchers(self) -> None:
+        from presets.native_dir_watcher import NativePresetsDirWatcher
+        from winws_runtime.monitoring.process_monitor import ProcessMonitorThread
+        from winws_runtime.runtime.process_probe import WinwsProcessScan
+
+        _app()
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            ProcessMonitorThread, "_scan_processes_fast", return_value=WinwsProcessScan({}, {}),
+        ):
+            watcher = NativePresetsDirWatcher(folder)
+            monitor = ProcessMonitorThread(interval_ms=60_000)
+            self.assertTrue(watcher.start_watching())
+            monitor.start()
+            try:
+                time.sleep(0.1)
+                for thread in (watcher, monitor):
+                    self.assertTrue(thread.isRunning())
+                    thread.requestInterruption()
+                    self.assertTrue(thread.wait(1000))
+                    thread.requestInterruption()
+            finally:
+                watcher.stop_watching()
+                monitor.stop()
+                monitor.wait(2000)
+
     def _drain(self, thread) -> tuple[float, list]:
         _wait_running(thread)
         # Поток должен успеть уснуть, иначе проверяем не то.

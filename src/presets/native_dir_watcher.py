@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import threading
 from pathlib import Path
 
 from PyQt6.QtCore import QThread, pyqtSignal
@@ -132,6 +133,7 @@ class NativePresetsDirWatcher(QThread):
     def __init__(self, directory, parent=None) -> None:
         super().__init__(parent)
         self._directory = str(Path(directory))
+        self._stop_lock = threading.Lock()
         self._kernel32 = None
         self._dir_handle = None
         self._stop_event = None
@@ -173,22 +175,16 @@ class NativePresetsDirWatcher(QThread):
         self.start()
         return True
 
-    def request_stop(self) -> None:
-        """Будит поток и просит выйти, не дожидаясь его.
+    def requestInterruption(self) -> None:
+        # WaitForMultipleObjects сам не видит флаг прерывания Qt.
+        super().requestInterruption()
+        self.request_stop()
 
-        Выход из программы останавливает потоки Qt общей командой
-        (main/process_exit.py), а та до этого метода не доходила: поток спит
-        в WaitForMultipleObjects и про requestInterruption не знает. Выход
-        ждал его до конца отпущенных двух секунд, и сторож писал
-        «Интерфейс не отвечает 2.2с» (18 октября 2026).
-        """
-        kernel32 = self._kernel32
-        stop_event = self._stop_event
-        if kernel32 is not None and stop_event:
-            try:
-                kernel32.SetEvent(stop_event)
-            except Exception:
-                pass
+    def request_stop(self) -> None:
+        # После первого сигнала Windows может уже отдать дескриптор другому объекту.
+        with self._stop_lock:
+            if self._kernel32 is not None and self._stop_event:
+                self._kernel32.SetEvent(self._stop_event)
 
     def stop_watching(self, wait_ms: int = 2000) -> None:
         self.request_stop()
@@ -230,13 +226,13 @@ class NativePresetsDirWatcher(QThread):
                     return
 
                 wait_result = kernel32.WaitForMultipleObjects(2, wait_handles, False, _INFINITE)
-                if wait_result == _WAIT_OBJECT_0:
-                    # stop_event: гасим незавершённый запрос и выходим.
+                if wait_result != _WAIT_OBJECT_0 + 1:
+                    # И при ошибке ожидания буфер нельзя отпускать до завершения чтения.
+                    error = ctypes.get_last_error()
                     kernel32.CancelIoEx(dir_handle, ctypes.byref(overlapped))
                     kernel32.GetOverlappedResult(dir_handle, ctypes.byref(overlapped), ctypes.byref(bytes_returned), True)
-                    return
-                if wait_result != _WAIT_OBJECT_0 + 1:
-                    self.failed.emit(f"WaitForMultipleObjects failed: {ctypes.get_last_error()}")
+                    if wait_result != _WAIT_OBJECT_0:
+                        self.failed.emit(f"WaitForMultipleObjects failed: {error}")
                     return
 
                 ok = kernel32.GetOverlappedResult(
@@ -265,6 +261,8 @@ class NativePresetsDirWatcher(QThread):
                 if parsed:
                     self.events.emit(parsed)
         finally:
+            with self._stop_lock:
+                self._stop_event = None
             try:
                 kernel32.CloseHandle(dir_handle)
                 kernel32.CloseHandle(stop_event)
@@ -272,5 +270,4 @@ class NativePresetsDirWatcher(QThread):
             except Exception:
                 pass
             self._dir_handle = None
-            self._stop_event = None
             self._io_event = None

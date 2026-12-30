@@ -77,6 +77,7 @@ def start_worker_thread(
     cleanup_log_label: str = "worker thread",
 ) -> QThread:
     thread = QThread()
+    thread.setObjectName(type(worker).__name__)
     setattr(owner, thread_attr, thread)
     setattr(owner, worker_attr, worker)
 
