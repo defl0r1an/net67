@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -10,6 +11,49 @@ if str(PROJECT_SRC) not in sys.path:
     sys.path.insert(0, str(PROJECT_SRC))
 
 import startup.single_instance as single_instance
+
+
+@unittest.skipUnless(sys.platform == "win32", "именованные объекты Windows")
+class InstanceMutexTests(unittest.TestCase):
+    def test_second_start_keeps_no_handle_after_the_first_quits(self):
+        name = "net67-test-" + uuid.uuid4().hex
+        first, busy = single_instance.create_mutex(name)
+        try:
+            self.assertTrue(first)
+            self.assertFalse(busy)
+            self.assertTrue(single_instance.setup_is_running(("Global\\" + name,)))
+            self.assertTrue(single_instance.setup_is_running((name,)))
+            self.assertEqual(single_instance.create_mutex(name), ((), True))
+        finally:
+            single_instance.release_mutex(first)
+        self.assertFalse(single_instance.setup_is_running(("Global\\" + name, name)))
+
+    def test_local_mutex_from_previous_version_prevents_parallel_start(self):
+        name = "net67-test-" + uuid.uuid4().hex
+        kernel = single_instance._kernel32()
+        legacy = kernel.CreateMutexW(None, False, name)
+        self.assertTrue(legacy)
+        try:
+            self.assertEqual(single_instance.create_mutex(name), ((), True))
+        finally:
+            kernel.CloseHandle(legacy)
+        self.assertFalse(single_instance.setup_is_running(("Global\\" + name, name)))
+
+    def test_session_zero_does_not_find_its_own_handle(self):
+        kernel = Mock()
+        kernel.ProcessIdToSessionId.return_value = True
+        self.assertEqual(single_instance._mutex_names("test", kernel), ("Global\\test",))
+
+    def test_access_denied_on_the_global_name_prevents_running_two_engines(self):
+        kernel = Mock()
+        kernel.CreateMutexW.return_value = None
+        with (
+            patch.object(single_instance, "_kernel32", return_value=kernel),
+            patch.object(single_instance.ctypes, "get_last_error", return_value=5),
+        ):
+            self.assertEqual(single_instance.create_mutex("test"), ((), True))
+        kernel.CreateMutexW.assert_called_once_with(None, False, "Global\\test")
+        kernel.CloseHandle.assert_not_called()
 
 
 class ShowEventTests(unittest.TestCase):

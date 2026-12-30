@@ -9,10 +9,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import threading
+from functools import lru_cache
 from typing import Callable
 
 ERROR_ALREADY_EXISTS = 183
+ERROR_ACCESS_DENIED = 5
 EVENT_MODIFY_STATE = 0x0002
 WAIT_OBJECT_0 = 0
 _INFINITE = 0xFFFFFFFF
@@ -22,27 +25,59 @@ SHOW_EVENT_NAME = "net67_ShowWindowEvent"
 _show_event_handle: int | None = None
 
 
+@lru_cache(maxsize=1)
 def _kernel32():
-    import ctypes
+    from ctypes import wintypes as w
 
-    return ctypes.windll.kernel32
+    # Код ошибки нужен сразу после CreateMutexW. Общая windll может потерять
+    # его при поиске следующей функции и обрезать 64-битный дескриптор.
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [w.LPVOID, w.BOOL, w.LPCWSTR]
+    kernel32.CreateEventW.argtypes = [w.LPVOID, w.BOOL, w.BOOL, w.LPCWSTR]
+    for fn in (kernel32.OpenMutexW, kernel32.OpenEventW):
+        fn.argtypes = [w.DWORD, w.BOOL, w.LPCWSTR]
+    for fn in (kernel32.CreateMutexW, kernel32.OpenMutexW, kernel32.CreateEventW, kernel32.OpenEventW):
+        fn.restype = w.HANDLE
+    kernel32.GetCurrentProcessId.restype = w.DWORD
+    kernel32.ProcessIdToSessionId.argtypes = [w.DWORD, ctypes.POINTER(w.DWORD)]
+    kernel32.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+    kernel32.WaitForSingleObject.restype = w.DWORD
+    kernel32.SetEvent.argtypes = [w.HANDLE]
+    kernel32.CloseHandle.argtypes = [w.HANDLE]
+    return kernel32
 
 
-def create_mutex(name: str):
-    """
-    Пытаемся создать именованный mutex.
-    Возвращает (handle, already_running: bool)
-    """
+def _mutex_names(name: str, kernel32) -> tuple[str, ...]:
+    if name.startswith(("Global\\", "Local\\")):
+        return (name,)
+    # Движок и драйвер общие для всех сеансов Windows. Имя без префикса
+    # оставляем для старых версий. В сеансе служб оно уже глобальное.
+    from ctypes import wintypes
+
+    session = wintypes.DWORD()
+    known = kernel32.ProcessIdToSessionId(kernel32.GetCurrentProcessId(), ctypes.byref(session))
+    global_name = "Global\\" + name
+    return (global_name,) if known and session.value == 0 else (global_name, name)
+
+
+def create_mutex(name: str) -> tuple[tuple[int, ...], bool]:
     kernel32 = _kernel32()
-    kernel32.SetLastError(0)
-    handle = kernel32.CreateMutexW(None, False, name)
-    last_error = kernel32.GetLastError()
-    already_running = last_error == ERROR_ALREADY_EXISTS
-
-    if not handle:
-        return None, False
-
-    return handle, already_running
+    handles = []
+    try:
+        for full_name in _mutex_names(name, kernel32):
+            ctypes.set_last_error(0)
+            handle = kernel32.CreateMutexW(None, False, full_name)
+            error = ctypes.get_last_error()
+            if handle:
+                handles.append(handle)
+            # Не удерживаем чужую копию во время ожидания перезапуска.
+            if (handle and error == ERROR_ALREADY_EXISTS) or (not handle and error == ERROR_ACCESS_DENIED):
+                release_mutex(handles)
+                return (), True
+        return tuple(handles), False
+    except Exception:
+        release_mutex(handles)
+        raise
 
 
 #: Мьютекс, который держит установщик net67 всё время работы
@@ -78,11 +113,11 @@ def wait_for_setup_to_finish(*, timeout_s: float = 90.0, poll_s: float = 0.25, i
     return True
 
 
-def release_mutex(handle):
-    if handle:
-        kernel32 = _kernel32()
-        kernel32.ReleaseMutex(handle)
-        kernel32.CloseHandle(handle)
+def release_mutex(handles):
+    # При создании мы не запрашиваем владение, достаточно закрыть дескрипторы.
+    if handles:
+        for handle in reversed(handles):
+            _kernel32().CloseHandle(handle)
 
 
 def create_show_event(name: str = SHOW_EVENT_NAME) -> int | None:

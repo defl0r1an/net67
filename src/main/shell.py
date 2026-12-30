@@ -168,7 +168,7 @@ def shell_bootstrap(argv: list[str] | None = None) -> bool:
         else:
             ctypes.windll.user32.MessageBoxW(
                 None,
-                f"Экземпляр {APP_NAME} уже запущен, но не удалось показать окно!",
+                f"{APP_NAME} уже запущен. Проверьте значок в трее или другой сеанс Windows.",
                 APP_NAME,
                 0x40,
             )
