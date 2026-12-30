@@ -15,6 +15,7 @@ HTTP_PROXY / HTTPS_PROXY, все requests-запросы идут через э�
 from __future__ import annotations
 
 import requests
+from utils.http_session import new_session
 from typing import Optional, Dict, Any
 from log.log import log
 
@@ -25,7 +26,7 @@ def session_bypass_proxy() -> requests.Session:
     Создаёт Session, которая игнорирует системные прокси.
     Аналог того, что делает donater/api.py.
     """
-    s = requests.Session()
+    s = new_session()
     s.trust_env = False
     s.proxies = {"http": None, "https": None}
     return s

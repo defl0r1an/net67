@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import socket
 import ssl
+from utils.tls_context import client_context
 import time
 from base64 import b64encode
 from collections.abc import Callable
@@ -298,9 +299,7 @@ def _test_wss_relay(ip: str, domain: str, dc: int) -> dict:
         result["error"] = str(exc)
         return result
 
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    context = client_context(verify=False)
     t1 = time.time()
     try:
         secure_sock = context.wrap_socket(sock, server_hostname=domain)
@@ -460,10 +459,7 @@ def _test_upstream_proxy(
         # внутри него висит без таймаута, если DNS не отвечает.
         sock, _ip = connect_tcp(host, port, timeout=5.0)
         if tls:
-            context = ssl.create_default_context()
-            if not tls_verify:
-                context.check_hostname = False
-                context.verify_mode = ssl.CERT_NONE
+            context = client_context(verify=bool(tls_verify))
             sock = context.wrap_socket(sock, server_hostname=tls_server_name or host)
         result["tcp_ms"] = (time.monotonic() - t0) * 1000
 
@@ -522,9 +518,7 @@ def _test_single_ip(ip: str, dc: str, wss: str) -> dict:
         return result
 
     result["tcp"] = True
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    context = client_context(verify=False)
     t1 = time.time()
     try:
         secure_sock = context.wrap_socket(sock, server_hostname="telegram.org")
@@ -571,9 +565,7 @@ def _test_sni_vs_ip() -> dict:
         return result
 
     result["tcp"] = True
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    context = client_context(verify=False)
     t0 = time.time()
     try:
         secure_sock = context.wrap_socket(sock, server_hostname="example.com")
