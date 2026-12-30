@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -120,6 +121,66 @@ def test_monitor_ignores_old_events_and_stops_cleanly(tmp_path, monkeypatch):
     finally:
         monitor.stop()
         worker.join(timeout=3.0)
+    assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_line_warning_pauses_address_checks_until_recovery_or_stop(tmp_path, monkeypatch, recover):
+    from orchestra.provider_watch import DOWN, UP
+
+    class Watch:
+        warning = False
+
+        def note(self, item):
+            self.warning = item["ev"] == "fail"
+            return DOWN if self.warning else UP
+
+    def wait_for_warning(expected):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if (DOWN in read_status(tmp_path).recent) == expected:
+                return
+            time.sleep(0.02)
+        pytest.fail("Состояние общего сбоя не обновилось")
+
+    seen = []
+    monkeypatch.setattr("orchestra.provider_watch.from_installation", lambda _root: Watch())
+    monkeypatch.setattr(_RelayFeedback, "handle", lambda self, item: seen.append(item["ev"]))
+    path = tmp_path / "user/orchestra/events.jsonl"
+    monitor = NativeMonitor(tmp_path)
+    monitor.start()
+    worker = monitor._thread
+    try:
+        path.write_bytes(_line("fail"))
+        wait_for_warning(True)
+        assert not seen and read_status(tmp_path).recent[-1] == DOWN
+        if recover:
+            with path.open("ab") as stream:
+                stream.write(_line("success"))
+            wait_for_warning(False)
+            assert seen == ["success"]
+    finally:
+        monitor.stop()
+        worker.join(timeout=3)
+    assert not worker.is_alive() and DOWN not in read_status(tmp_path).recent
+
+
+def test_corrupt_line_history_does_not_disable_address_checks(tmp_path, monkeypatch):
+    def fail(_root):
+        raise RuntimeError("Нечитаемая статистика")
+
+    handled = threading.Event()
+    monkeypatch.setattr("orchestra.provider_watch.from_installation", fail)
+    monkeypatch.setattr(_RelayFeedback, "handle", lambda self, item: handled.set())
+    monitor = NativeMonitor(tmp_path)
+    monitor.start()
+    worker = monitor._thread
+    try:
+        (tmp_path / "user/orchestra/events.jsonl").write_bytes(_line("lock"))
+        assert handled.wait(timeout=3)
+    finally:
+        monitor.stop()
+        worker.join(timeout=3)
     assert not worker.is_alive()
 
 

@@ -36,6 +36,10 @@ _SCHEMA = """
 """
 
 
+def test_direct_observations_only_come_from_tls_pass(database, tmp_path):
+    assert native_store.direct_history(tmp_path) == [("img.example.org", "pass", 4, 0)]
+
+
 @pytest.fixture
 def database(tmp_path):
     path = tmp_path / "user/orchestra/orchestra.sqlite"

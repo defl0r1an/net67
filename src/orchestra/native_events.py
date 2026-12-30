@@ -21,6 +21,7 @@ _SYN_HOLD_S = 120
 # При смене пресета не повторяем ту же проверку. На одном IP могут оставаться
 # другие имена, на которые ещё не было ни одной пробы.
 _LAST_RECHECK: dict[tuple[Path, str, str], float] = {}
+_LINE_WARNING: dict[Path, tuple[threading.Event, float, str]] = {}
 _SAFE_LABEL = re.compile(r"[A-Za-z0-9._+:#/-]{1,253}")
 _DESCRIPTIONS = {
     "lock": "Стратегия закреплена",
@@ -134,6 +135,10 @@ def recent_events(folder: Path) -> tuple[tuple[str, ...], str | None]:
         text = format_event(event)
         if text and (not recent or recent[-1] != text):
             recent.append(text)
+    with STATE_LOCK:
+        warning = _LINE_WARNING.get(folder)
+        if warning and not warning[0].is_set() and warning[1] > time.monotonic():
+            recent.append(warning[2])
     return tuple(recent), summarize_calls(events)
 
 
@@ -256,14 +261,23 @@ class NativeMonitor:
             if self._thread is None:
                 return
             self._stop.set()
+            _LINE_WARNING.pop(self._folder, None)
             RUNNING.pop(self._folder, None)
             self._thread = None
 
     @staticmethod
     def _watch(tail: EventTail, stop: threading.Event) -> None:
         from log.log import log
+        from orchestra.provider_watch import DOWN, from_installation
 
-        feedback = _RelayFeedback(stop, tail.path.parent)
+        folder = tail.path.parent
+        feedback = _RelayFeedback(stop, folder)
+        try:
+            line = from_installation(folder.parent.parent)
+        except Exception as exc:
+            # Сбой чтения старой статистики не должен останавливать обработку новых событий.
+            log(f"Не удалось загрузить историю прямых подключений — {type(exc).__name__}", "WARNING")
+            line = None
         notices = EngineNotices()
         warned = False
         while not stop.wait(0.5):
@@ -271,9 +285,21 @@ class NativeMonitor:
                 for event in tail.read():
                     if stop.is_set():
                         return
+                    changed = line.note(event) if line is not None else None
+                    if changed:
+                        log(f"Автоподбор · {changed}", "INFO")
                     if text := notices.take(event, time.monotonic()):
                         log(f"Автоподбор · {text}", "INFO")
-                    feedback.handle(event)
+                    # Отдельный IP нельзя считать нерабочим, пока не отвечают и обычные сайты.
+                    if line is None or not line.warning:
+                        feedback.handle(event)
+                with STATE_LOCK:
+                    if stop.is_set():
+                        return
+                    if line is not None and line.warning:
+                        _LINE_WARNING[folder] = (stop, time.monotonic() + 10, DOWN)
+                    else:
+                        _LINE_WARNING.pop(folder, None)
                 warned = False
             except Exception as exc:
                 if not warned:

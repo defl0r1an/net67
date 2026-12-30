@@ -116,6 +116,21 @@ def _choices(con: sqlite3.Connection) -> Iterator[SiteChoice]:
             yield SiteChoice(host, pool, strategy, bool(manual), bool(locked), ok, fail)
 
 
+def direct_history(root: str | Path) -> list:
+    """История прямых подключений для оценки общих сбоев. Движок мог ещё не создать базу."""
+    try:
+        path = data_dir(root) / DATABASE
+        if path.is_file() and path.stat().st_size:
+            with _database(path) as con:
+                return con.execute(
+                    "SELECT host, id, ok, fail FROM host_stat "
+                    "WHERE pool='tls' AND id GLOB 'pass*' AND ok>=1 ORDER BY ok DESC LIMIT 20000"
+                ).fetchall()
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return []
+
+
 def read_status(root: str | Path) -> NativeStatus:
     """Чтение для страницы из рабочего потока. Отсутствие базы до первого запуска штатно."""
     from orchestra.native_events import recent_events
