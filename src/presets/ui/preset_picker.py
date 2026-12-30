@@ -74,8 +74,8 @@ class PresetPickerDialog(MessageBoxBase):
             + "Во время подбора связь может прерываться. После проверки вернём прежний режим обхода."
         )
         self.note.show()
-        self.note.setToolTip("")
-        self.description.setToolTip("")
+        set_tooltip(self.note, "")
+        set_tooltip(self.description, "")
 
     def validate(self) -> bool:
         if self._busy or self._closing:
