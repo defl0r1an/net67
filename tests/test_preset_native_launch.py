@@ -1,5 +1,6 @@
 """Жизненный цикл автоподбора без запуска перехвата трафика."""
 
+import os
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -44,6 +45,23 @@ def _artifact(tmp_path, native=True, file_name="test"):
     return SimpleNamespace(
         launch_args=("@" + path.name,), preset_path=str(path), normalized_text=text, validation_ok=True,
     )
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_window_recovery_is_local_to_the_automatic_engine(runner, tmp_path, monkeypatch, native):
+    monkeypatch.delenv("WN_WINDOW", raising=False)
+    monkeypatch.setenv("WN_REDIRECT", "foreign")
+    monkeypatch.setenv("WN_DIRECT", "0")
+    artifact = _artifact(tmp_path, native=native)
+    assert runner._spawn_process_locked(artifact, "Проверка", preset_switch=False)
+    environment = engine.subprocess.Popen.call_args.kwargs.get("env")
+    if native:
+        assert environment["WN_WINDOW"] == "1"
+        assert "WN_REDIRECT" not in environment
+        assert environment["WN_DIRECT"] == "0"
+    else:
+        assert environment is None
+    assert "WN_WINDOW" not in os.environ and os.environ["WN_REDIRECT"] == "foreign"
 
 
 def test_dry_run_failure_does_not_observe_events(runner, tmp_path):

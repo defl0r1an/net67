@@ -1160,14 +1160,20 @@ class Winws2StrategyRunner(StrategyRunnerBase):
             spawned_at = time.monotonic()
             native = False
             try:
+                engine_env = None
                 text = getattr(artifact, "normalized_text", "") or ""
                 if "net67:native-selection:" in text:
                     from orchestra.public import NativeMonitor, is_native_config
 
                     native = is_native_config(text)
-                    if native and getattr(self, "_native_monitor", None) is None:
-                        pending_monitor = NativeMonitor(self.work_dir)
-                        pending_monitor.start()
+                    if native:
+                        # После выбора стратегии малое окно TCP не должно ограничивать всю загрузку.
+                        # В этой установке адресами управляет hosts, посторонние перенаправления не нужны.
+                        engine_env = dict(os.environ, WN_WINDOW="1")
+                        engine_env.pop("WN_REDIRECT", None)
+                        if getattr(self, "_native_monitor", None) is None:
+                            pending_monitor = NativeMonitor(self.work_dir)
+                            pending_monitor.start()
                 self.running_process = spawn_engine(
                     cmd,
                     stdout=startup_stdout,
@@ -1175,7 +1181,8 @@ class Winws2StrategyRunner(StrategyRunnerBase):
                     stdin=subprocess.DEVNULL,
                     startupinfo=self._create_startup_info(),
                     creationflags=ENGINE_CREATION_FLAGS,
-                    cwd=self.work_dir
+                    cwd=self.work_dir,
+                    env=engine_env,
                 )
             finally:
                 if startup_output_file is not None:
