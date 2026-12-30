@@ -137,6 +137,65 @@ def test_clear_learned_keeps_pins_bans_and_catalog(tmp_path, database):
             assert con.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
 
 
+def test_undo_restores_only_learning_and_keeps_new_manual_pins(tmp_path, database):
+    with closing(sqlite3.connect(database)) as con:
+        before = {table: con.execute(f"SELECT * FROM {table} ORDER BY 1,2,3").fetchall()
+                  for table in ("host_stat", "host_lock", "strategy_stat")}
+    assert not read_status(tmp_path).can_undo_reset
+    clear_learned(tmp_path, is_running=lambda: False)
+    with closing(sqlite3.connect(database)) as con, con:
+        con.execute("DELETE FROM user_lock")
+        con.execute("DELETE FROM user_block")
+    assert read_status(tmp_path).can_undo_reset and not read_status(tmp_path).sites
+    with closing(sqlite3.connect(database)) as con, con:
+        con.execute("INSERT INTO user_lock VALUES ('tls','new.test','pass')")
+    native_store.undo_reset(tmp_path, is_running=lambda: False)
+    assert not read_status(tmp_path).can_undo_reset
+    with closing(sqlite3.connect(database)) as con:
+        for table, rows in before.items():
+            assert con.execute(f"SELECT * FROM {table} ORDER BY 1,2,3").fetchall() == rows
+        assert con.execute("SELECT * FROM user_lock").fetchall() == [("tls", "new.test", "pass")]
+        assert not con.execute("SELECT * FROM user_block").fetchall()
+
+
+def test_undo_never_replaces_new_learning_or_edits_a_live_database(tmp_path, database):
+    clear_learned(tmp_path, is_running=lambda: False)
+    assert read_status(tmp_path).can_undo_reset
+    with pytest.raises(RuntimeError, match="остановите"):
+        native_store.undo_reset(tmp_path, is_running=lambda: True)
+    with closing(sqlite3.connect(database)) as con, con:
+        con.execute("INSERT INTO strategy_stat VALUES ('tls','new',1,0,9)")
+    assert not read_status(tmp_path).can_undo_reset
+    with pytest.raises(RuntimeError, match="новые результаты"):
+        native_store.undo_reset(tmp_path, is_running=lambda: False)
+    with closing(sqlite3.connect(database)) as con:
+        assert con.execute("SELECT id FROM strategy_stat").fetchall() == [("new",)]
+        assert not con.execute("SELECT * FROM host_stat").fetchall()
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt", "schema", "sidecar", "link"])
+def test_undo_is_atomic_if_the_snapshot_is_unusable(tmp_path, database, damage):
+    clear_learned(tmp_path, is_running=lambda: False)
+    copy = database.with_name(native_store.BEFORE_RESET)
+    if damage == "schema":
+        with closing(sqlite3.connect(copy)) as con, con:
+            con.execute("ALTER TABLE strategy_stat ADD COLUMN unknown_column INTEGER")
+    elif damage == "missing":
+        copy.unlink()
+    elif damage == "corrupt":
+        copy.write_bytes(b"broken")
+    elif damage == "sidecar":
+        copy.with_suffix(".sqlite-wal").touch()
+    elif damage == "link":
+        os.link(copy, tmp_path / "copy.sqlite")
+    with pytest.raises(RuntimeError):
+        native_store.undo_reset(tmp_path, is_running=lambda: False)
+    with closing(sqlite3.connect(database)) as con:
+        for table in ("host_stat", "host_lock", "strategy_stat"):
+            assert not con.execute(f"SELECT * FROM {table}").fetchall()
+        assert con.execute("SELECT id FROM user_lock").fetchall() == [("b",)]
+
+
 def test_reset_includes_committed_wal_and_preserves_backup_after_empty_reset(tmp_path, database):
     with closing(sqlite3.connect(database)) as writer:
         writer.execute("PRAGMA journal_mode=WAL")

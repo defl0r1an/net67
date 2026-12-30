@@ -44,6 +44,12 @@ class NativeDecisions:
         clear_learned(self._root, is_running=self._is_running)
         return self.snapshot()
 
+    def undo_reset(self):
+        from orchestra.public import undo_reset
+
+        undo_reset(self._root, is_running=self._is_running)
+        return self.snapshot()
+
 
 def _programs(mode: str, names) -> tuple[str, tuple[str, ...]]:
     if mode == "off":

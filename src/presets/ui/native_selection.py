@@ -182,9 +182,6 @@ class NativeSelectionDialog(MessageBoxBase):
         self.pin = PushButton(FluentIcon.PIN, "Закрепить", self.actions)
         self.pin.clicked.connect(self._pin)
         self.clear = PushButton("Сбросить обучение", self.actions)
-        set_control_accessibility(
-            self.clear, name=self.clear.text(), description="Удалить выученные решения для всех сайтов. Ручные сохранятся.",
-        )
         self.clear.clicked.connect(self._clear)
         buttons.addWidget(self.pin)
         buttons.addStretch(1)
@@ -250,8 +247,14 @@ class NativeSelectionDialog(MessageBoxBase):
         self.calls.setText(self._status.calls or "")
         self.calls.setVisible(bool(self._status.calls))
         self._filter()
-        self._notice("Чтобы изменить сохранённые решения, сначала остановите обход."
-                     if self._running and self._status.sites else "")
+        if self._running and (self._status.sites or self._status.can_undo_reset):
+            self._notice("Чтобы изменить сохранённые решения, сначала остановите обход.")
+        elif action == "undo":
+            self._notice("Обучение восстановлено. Ручные закрепления сохранены.")
+        elif self._status.can_undo_reset:
+            self._notice("Сброс можно отменить, пока не появились новые результаты.")
+        else:
+            self._notice("")
 
     def _filter(self, *_):
         previous = self._choice()
@@ -272,7 +275,8 @@ class NativeSelectionDialog(MessageBoxBase):
         self.search.setVisible(not history and (bool(self._status.sites) or bool(self.search.text())))
         self.table.setFixedHeight(min(self._table_height, max(91, 42 + len(rows) * 35)))
         self.table.setVisible(not history and bool(rows))
-        self.actions.setVisible(not history and bool(rows))
+        self.actions.setVisible(not history and (bool(rows) or self._status.can_undo_reset))
+        self.pin.setVisible(bool(rows))
         if rows:
             current = next((i for i, row in enumerate(rows) if previous and
                             (row.host, row.pool) == (previous.host, previous.pool)), 0)
@@ -296,7 +300,14 @@ class NativeSelectionDialog(MessageBoxBase):
         set_control_accessibility(self.pin, name=f"{self.pin.text()} стратегию для выбранного сайта")
         can_change = not self._busy and not self._running
         self.pin.setEnabled(can_change and bool(item and (item.locked or item.manual or item.successes > 0)))
-        self.clear.setEnabled(can_change and self._status.sites > 0)
+        can_undo = self._status.can_undo_reset
+        self.clear.setText("Отменить сброс" if can_undo else "Сбросить обучение")
+        set_control_accessibility(
+            self.clear, name=self.clear.text(),
+            description=("Вернуть обучение из последней копии. Ручные закрепления сохранятся." if can_undo else
+                         "Удалить выученные решения для всех сайтов. Ручные сохранятся."),
+        )
+        self.clear.setEnabled(can_change and (self._status.sites > 0 or can_undo))
 
     def _refresh(self):
         self._run("refresh", self._decisions.snapshot)
@@ -309,8 +320,11 @@ class NativeSelectionDialog(MessageBoxBase):
     def _clear(self):
         if not self.clear.isEnabled():
             return
+        if self._status.can_undo_reset:
+            self._run("undo", self._decisions.undo_reset)
+            return
         confirm = MessageBox(
-            "Сбросить обучение?", "net67 заново подберёт стратегии для сайтов. Закреплённые вручную решения сохранятся.",
+            "Сбросить обучение?", "Ручные закрепления сохранятся. Сброс можно отменить до появления новых результатов.",
             self.parentWidget(),
         )
         confirm.yesButton.setText("Сбросить")

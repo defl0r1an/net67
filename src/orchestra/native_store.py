@@ -15,6 +15,7 @@ from orchestra._paths import DATABASE, RUNNING, STATE_LOCK, _check_path, data_di
 
 
 BEFORE_RESET = "before-reset.sqlite"
+_LEARNED = ("host_stat", "host_lock", "strategy_stat")
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +36,7 @@ class NativeStatus:
     recent: tuple[str, ...] = ()
     choices: tuple[SiteChoice, ...] = ()
     calls: str | None = None
+    can_undo_reset: bool = False
 
     def choice_for(self, host: str, pool: str = "tls", *, ipv6: bool = False) -> SiteChoice | None:
         """Поддомен с собственной оценкой важнее общей записи. IPv6 движок помнит отдельно под суффиксом #6."""
@@ -131,6 +133,20 @@ def direct_history(root: str | Path) -> list:
     return []
 
 
+def _has_learning(con: sqlite3.Connection) -> bool:
+    return any(con.execute(f"SELECT 1 FROM main.{table} LIMIT 1").fetchone() for table in _LEARNED)
+
+
+def _available_copy(path: Path) -> bool:
+    try:
+        _check_path(path)
+        return path.is_file() and path.stat().st_size > 0 and not any(
+            os.path.lexists(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal")
+        )
+    except (OSError, ValueError):
+        return False
+
+
 def read_status(root: str | Path) -> NativeStatus:
     """Чтение для страницы из рабочего потока. Отсутствие базы до первого запуска штатно."""
     from orchestra.native_events import recent_events
@@ -138,11 +154,13 @@ def read_status(root: str | Path) -> NativeStatus:
     folder = data_dir(root)
     db = folder / DATABASE
     choices = ()
+    can_undo = False
     if db.is_file() and db.stat().st_size:
         with _database(db) as con:
             choices = tuple(_choices(con))
+            can_undo = not _has_learning(con) and _available_copy(folder / BEFORE_RESET)
     recent, calls = recent_events(folder)
-    return NativeStatus(len(choices), sum(item.locked for item in choices), recent, choices, calls)
+    return NativeStatus(len(choices), sum(item.locked for item in choices), recent, choices, calls, can_undo)
 
 
 @contextmanager
@@ -162,8 +180,7 @@ def _stopped(root: str | Path, is_running: Callable[[], bool]) -> Iterator[sqlit
 
 def _backup_before_reset(con: sqlite3.Connection) -> None:
     # Повторный сброс пустой базы не должен затереть последнюю полезную копию.
-    if not any(con.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
-               for table in ("host_stat", "host_lock", "strategy_stat")):
+    if not _has_learning(con):
         return
     source = Path(con.execute("PRAGMA database_list").fetchone()[2])
     target = source.with_name(BEFORE_RESET)
@@ -198,9 +215,37 @@ def clear_learned(root: str | Path, *, is_running: Callable[[], bool]) -> None:
     """Сохранить ручные закрепления и запреты. Только обучение этого режима хранится в этих трёх таблицах."""
     with _stopped(root, is_running) as con:
         _backup_before_reset(con)
-        con.execute("DELETE FROM host_stat")
-        con.execute("DELETE FROM host_lock")
-        con.execute("DELETE FROM strategy_stat")
+        for table in _LEARNED:
+            con.execute(f"DELETE FROM main.{table}")
+
+
+def undo_reset(root: str | Path, *, is_running: Callable[[], bool]) -> None:
+    """Вернуть только удалённые сбросом данные. Закрепления могли измениться после сброса."""
+    with _stopped(root, is_running) as con:
+        if _has_learning(con):
+            raise RuntimeError("Уже появились новые результаты. Отменить сброс без их потери нельзя.")
+        path = Path(con.execute("PRAGMA database_list").fetchone()[2]).with_name(BEFORE_RESET)
+        if not _available_copy(path):
+            raise RuntimeError("Копия обучения недоступна. Обновите список решений.")
+        try:
+            con.execute("ATTACH DATABASE ? AS saved", (path.as_uri() + "?mode=ro",))
+            if con.execute("PRAGMA saved.quick_check").fetchall() != [("ok",)] or con.execute(
+                "SELECT value FROM saved.meta WHERE key='schema_version'"
+            ).fetchone() != ("1",):
+                raise RuntimeError("Копия обучения повреждена или имеет другой формат.")
+            # Новая версия движка могла изменить таблицы после сброса. Все три возвращаются вместе.
+            for table in _LEARNED:
+                current = con.execute(f"PRAGMA main.table_info({table})").fetchall()
+                saved = con.execute(f"PRAGMA saved.table_info({table})").fetchall()
+                if current != saved or not con.execute(
+                    "SELECT 1 FROM saved.sqlite_schema WHERE type='table' AND name=?", (table,)
+                ).fetchone():
+                    raise RuntimeError("Таблицы копии обучения отличаются от текущих.")
+                con.execute(f"INSERT INTO main.{table} SELECT * FROM saved.{table}")
+            if not _has_learning(con):
+                raise RuntimeError("В копии нет сохранённых результатов.")
+        except sqlite3.Error as exc:
+            raise RuntimeError("Не удалось прочитать копию обучения. Решения не изменились.") from exc
 
 
 def set_pinned(

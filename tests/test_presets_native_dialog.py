@@ -65,6 +65,25 @@ def _sample():
     ), "Голосовой канал открыт")
 
 
+def test_undo_is_reachable_without_rows_and_cannot_reset_again(parent, tmp_path, monkeypatch):
+    done = []
+    monkeypatch.setattr(selection, "read_status", lambda root: _sample() if done else selection.NativeStatus(can_undo_reset=True))
+    monkeypatch.setattr(selection, "undo_reset", lambda root, **kw: done.append((root, threading.current_thread())))
+    clear = Mock()
+    monkeypatch.setattr(selection, "clear_learned", clear)
+    dialog = NativeSelectionDialog(parent, root=tmp_path, is_running=lambda: False)
+    dialog.show()
+    _wait(lambda: not dialog._busy)
+    assert dialog.clear.isVisible() and dialog.clear.accessibleName() == "Отменить сброс"
+    assert not dialog.pin.isVisible()
+    dialog.clear.click()
+    _wait(lambda: not dialog._busy)
+    assert done[0][0] == tmp_path and done[0][1] is not threading.main_thread()
+    assert dialog.table.isVisible() and dialog.pin.isVisible() and dialog.clear.text() == "Сбросить обучение"
+    clear.assert_not_called()
+    dialog.reject()
+
+
 def test_site_dialog_knows_parent_domain_and_refuses_live_changes(parent, tmp_path, monkeypatch):
     monkeypatch.setattr(selection, "read_status", lambda root: _sample())
     dialog = NativeSelectionDialog(parent, host="WWW.Example.org", root=tmp_path, is_running=lambda: True)
