@@ -32,19 +32,14 @@ def _apply_application_icon(app: QApplication) -> str:
 
 
 def apply_gui_gil_switch_interval() -> None:
-    """Даёт GUI-потоку чаще перехватывать GIL у фоновых воркеров.
-
-    Дефолтные 5 мс означают, что CPU-bound фоновая загрузка удерживает GIL
-    целыми кадрами: замеры джиттера показали худшие задержки кадра 48–54 мс
-    против 15–22 мс с интервалом 1 мс. Интервал меньше миллисекунды убирает
-    и ожидание шага системных часов — поэтому точного таймера Windows больше
-    нет. Замеры и цена — в ui.gui_thread_priority. Включается сразу, ещё до
-    окна: на запуск приходится больше всего фоновой работы; дальше интервалом
-    управляет видимость окна.
-    """
+    """После запуска приоритетом управляет видимость окна."""
     from ui.gui_thread_priority import set_gui_gil_priority
 
     set_gui_gil_priority(True)
+    from ui.python_lock_crowd import start_crowd_guard
+
+    if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+        start_crowd_guard()
 
 
 def preload_darkdetect_without_wmi() -> None:
@@ -89,6 +84,59 @@ def skip_frameless_wmi_version_probe() -> None:
     except Exception:
         return
     win32_utils.isWin7 = lambda: False
+    _tolerate_a_dead_window_handle(win32_utils)
+    _maximize_through_qt_when_windows_refuses(win32_utils)
+
+    if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+        from ui.taskbar_answers import answer_for_taskbar
+
+        answer_for_taskbar(win32_utils)
+
+
+def _maximize_through_qt_when_windows_refuses(win32_utils) -> None:
+    """После смены дескриптора надёжнее запросить смену состояния через Qt."""
+    move_resize = getattr(win32_utils, "WindowsMoveResize", None)
+    original = getattr(move_resize, "toggleMaxState", None)
+    if not callable(original):
+        return
+    told = []
+
+    def toggle(window) -> None:
+        maximized = window.isMaximized()
+        try:
+            original(window)
+        except Exception as exc:
+            if not told:
+                from log.log import log
+
+                told.append(True)
+                handle = window.windowHandle()
+                log(f"Windows не приняла команду развернуть окно ({exc}), её выполнил Qt: номер окна у программы "
+                    f"{int(window.winId())}, у Qt {int(handle.winId()) if handle is not None else 'нет'}", "INFO")
+            if maximized:
+                window.showNormal()
+            else:
+                window.showMaximized()
+
+    move_resize.toggleMaxState = staticmethod(toggle)
+
+
+def _tolerate_a_dead_window_handle(win32_utils) -> None:
+    """Пока Qt восстанавливает окно из трея, его предыдущий дескриптор может быть уже недействителен."""
+    original = getattr(win32_utils, "isMaximized", None)
+    if original is None:
+        return
+
+    def is_maximized(hwnd) -> bool:
+        try:
+            return original(hwnd)
+        except Exception as exc:
+            from log.log import log
+
+            log(f"Windows не ответила, развёрнуто ли окно ({exc}): считаем, что нет", "DEBUG")
+            return False
+
+    win32_utils.isMaximized = is_maximized
 
 
 def _set_attr_if_exists(name: str, on: bool = True) -> None:
@@ -180,6 +228,7 @@ def ensure_qt_runtime() -> QApplication:
 
     t_qapp = _time.perf_counter()
     app = QApplication.instance() or QApplication(sys.argv)
+
     emit_startup_metric(
         "StartupQtRuntimeQApplication",
         f"{(_time.perf_counter() - t_qapp) * 1000:.0f}ms",
@@ -213,6 +262,12 @@ def ensure_qt_runtime() -> QApplication:
     if _QT_RUNTIME_READY:
         return app
 
+
+    from main.gui_garbage import install_gui_garbage_collector
+    from ui.gui_thread_priority import set_gui_gil_priority
+
+    install_gui_garbage_collector(app)
+    app.aboutToQuit.connect(lambda: set_gui_gil_priority(False))
     t_hooks = _time.perf_counter()
     preload_darkdetect_without_wmi()
     t_fluent_translator = _time.perf_counter()
@@ -290,6 +345,9 @@ def ensure_qt_runtime() -> QApplication:
     from ui.qfluent_style_cache import install_qfluent_style_cache
 
     install_qfluent_style_cache()
+    from ui.kept_styles import keep_library_styles
+
+    keep_library_styles()
     emit_startup_metric(
         "StartupQtFluentStyleCache",
         f"{(_time.perf_counter() - t_style_cache) * 1000:.0f}ms",

@@ -7,11 +7,10 @@ from __future__ import annotations
 
 import collections
 import os
-import sys
 import threading
 import time
 
-from log.live_stack import places_from
+from log.live_stack import places_from, thread_places
 
 LIMIT = 0.15          # доля одного ядра за минуту
 CHECK_S = 60.0
@@ -42,6 +41,10 @@ def _site(place) -> str:
 def _key(frame) -> str:
     """Самая глубокая функция программы и две выше неё; пусто — главный поток в цикле событий Qt."""
     chain = places_from(frame, 3)
+    return _key_from_chain(chain)
+
+
+def _key_from_chain(chain) -> str:
     if not chain:
         return ""
     if chain[0][2] in _IDLE_FUNCS:
@@ -53,7 +56,7 @@ def sample_main_thread(
     seconds: float = MEASURE_S,
     hz: int = SAMPLE_HZ,
     *,
-    frames=sys._current_frames,
+    frames=None,
     stopping: threading.Event | None = None,
 ) -> tuple[int, collections.Counter]:
     main_ident = threading.main_thread().ident
@@ -64,7 +67,9 @@ def sample_main_thread(
     stop = stopping or threading.Event()
     while not stop.is_set() and time.monotonic() < end:
         # Не держим стек окна (и виджеты из локальных переменных) во время ожидания.
-        counts[_key(frames().get(main_ident))] += 1
+        # Чужие кадры могут удерживать QPainter до завершения фонового замера.
+        key = _key_from_chain(thread_places(main_ident, 3)) if frames is None else _key(frames().get(main_ident))
+        counts[key] += 1
         total += 1
         stop.wait(step)
     return total, counts

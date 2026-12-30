@@ -75,6 +75,25 @@ class NotificationDedupeTests(unittest.TestCase):
             is_window_minimized=lambda: False,
         )
 
+    def test_hidden_window_waits_for_show_and_keeps_one_notice(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        center = self._make_center()
+        center._startup_state = SimpleNamespace(post_init_ready=True, background_init_started=True)
+        center._is_window_visible = lambda: False
+        center._present_notification = Mock()
+        payload = _launch_error_payload()
+        center.notify(payload)
+        center._enqueue(dict(center._startup_notification_queue[0]))
+        center.flush_startup_notification_queue()
+        center._present_notification.assert_not_called()
+        self.assertEqual(len(center._startup_notification_queue), 1)
+        center._is_window_visible = lambda: True
+        center.flush_startup_notification_queue()
+        center._present_notification.assert_called_once()
+        center._startup_notification_timer.stop()
+
     def test_logger_echo_of_shown_error_is_suppressed(self) -> None:
         center = self._make_center()
 

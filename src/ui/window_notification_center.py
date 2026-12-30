@@ -762,7 +762,7 @@ class WindowNotificationCenter(QObject):
             return
 
         if self._should_enqueue_for_startup(normalized):
-            self._startup_notification_queue.append(dict(normalized))
+            self._enqueue(normalized)
             try:
                 log(
                     "Notification queued for startup display: "
@@ -826,7 +826,27 @@ class WindowNotificationCenter(QObject):
         if self._startup_notification_queue:
             self.schedule_startup_notification_queue(900)
 
+    def _is_window_hidden(self) -> bool:
+        try:
+            return not self._is_window_visible()
+        except Exception:
+            return False
+
+    def _enqueue(self, payload: dict) -> None:
+
+        slot = str(payload.get("slot") or "")
+        words = ("source", "title", "content")
+        self._startup_notification_queue = [
+            item
+            for item in self._startup_notification_queue
+            if not (slot and str(item.get("slot") or "") == slot) and any(item.get(key) != payload.get(key) for key in words)
+        ]
+        self._startup_notification_queue.append(dict(payload))
+
     def _should_enqueue_for_startup(self, payload: dict) -> bool:
+        # Колокольчик сохраняет текст сразу. Всплывающую плашку строим только при показе окна.
+        if self._bell is None and self._is_window_hidden():
+            return True
         queue_mode = str(payload.get("queue") or "auto").lower()
         if queue_mode == "immediate":
             return False
@@ -995,7 +1015,8 @@ class WindowNotificationCenter(QObject):
                 payload = {**payload, "page": self._current_page_name()}
             entry = self.inbox.add(payload)
             self._sync_bell()
-            self._ring_bell(strong=bool(getattr(entry, "unread", True)))
+            if not self._is_window_hidden():
+                self._ring_bell(strong=bool(getattr(entry, "unread", True)))
             return
         self._show_infobar_notification(payload)
 

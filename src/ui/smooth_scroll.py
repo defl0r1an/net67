@@ -155,6 +155,28 @@ def install_frame_skipping(engine_cls) -> None:
     engine_cls._zapret_frame_skipping = True
 
 
+def install_dead_scroll_bar_guard(scroll_bar_cls) -> None:
+    """Отложенное сворачивание может сработать уже после удаления полосы или её анимации."""
+    from PyQt6 import sip
+
+    def guarded(original):
+        def call(self):
+            if sip.isdeleted(self):
+                return None
+            if any(sip.isdeleted(part) or sip.isdeleted(part.opacityAni) for part in (self.groove, self.handle)):
+                return None
+            return original(self)
+
+        return call
+
+    for name in ("expand", "collapse"):
+        original = getattr(scroll_bar_cls, name, None)
+        if callable(original) and not getattr(original, "_net67_lifetime_guard", False):
+            wrapped = guarded(original)
+            wrapped._net67_lifetime_guard = True
+            setattr(scroll_bar_cls, name, wrapped)
+
+
 def install_global_smooth_scroll_policy() -> None:
     """Глобально патчит qfluentwidgets: каждый виджет с плавной прокруткой при
     создании регистрируется в реестре и сразу получает текущую настройку.
@@ -168,10 +190,11 @@ def install_global_smooth_scroll_policy() -> None:
 
     try:
         from qfluentwidgets.common.smooth_scroll import FixedStepSmoothScrollEngine, SmoothScroll
-        from qfluentwidgets.components.widgets.scroll_bar import SmoothScrollDelegate
+        from qfluentwidgets.components.widgets.scroll_bar import ScrollBar, SmoothScrollDelegate
     except Exception:
         return
 
+    install_dead_scroll_bar_guard(ScrollBar)
     install_frame_skipping(FixedStepSmoothScrollEngine)
 
     original_smooth_scroll_init = SmoothScroll.__init__

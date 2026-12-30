@@ -26,7 +26,9 @@ import threading
 import time
 from pathlib import Path
 
-from PyQt6.QtCore import QObject, QTimer
+from PyQt6.QtCore import QObject, QTimer, Qt, pyqtSignal
+
+from log.pulse import Pulse
 
 from log import pause_facts
 from log.live_stack import all_thread_places, format_places, thread_places
@@ -44,6 +46,10 @@ THREAD_DUMP_MIN_SECONDS = 5.0
 HARD_FREEZE_DUMP_SECONDS = 8.0
 # Наблюдатель просыпается каждые полсекунды. Если он сам молчал дольше этого, стояло не окно, а вся программа.
 SELF_GAP_SECONDS = 4.0
+SHORT_GAP_SECONDS = 1.5
+QUICK_ANSWER_SECONDS = 0.4
+QUICK_ANSWERS_ENOUGH = 2
+TIMERS_LATE = "окно отвечало, опаздывали только таймеры Windows"
 # Столько загрузчик библиотек Windows должен быть занят подряд, чтобы об этом была строка в журнале.
 LOADER_PAUSE_SECONDS = 2.0
 # Сон без отметки в часах Windows (современный режим ожидания приостанавливает программы, а не компьютер)
@@ -142,6 +148,8 @@ def _format_busy_threads() -> str:
 class UiFreezeWatchdog(QObject):
     """Измеряет задержку event loop и логирует блокировки интерфейса."""
 
+    asked = pyqtSignal(float)
+
     def __init__(
         self,
         *,
@@ -158,6 +166,7 @@ class UiFreezeWatchdog(QObject):
         slept_fn=None,
         dump_dir=None,
         native_timer=None,
+        pulse=None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -185,6 +194,10 @@ class UiFreezeWatchdog(QObject):
         # Замеры «где стоит поток окна» за текущую заморозку: место → сколько раз.
         self._samples: dict[str, int] = {}
         self._dump_dir = dump_dir
+        self._pulse = pulse
+        self._question_open = False
+        self._quick_answers = 0
+        self.asked.connect(self._answer, Qt.ConnectionType.QueuedConnection)
         self._native_timer = native_timer
         self._native_timer_owned = native_timer is None
         self._native_timer_failed = False
@@ -209,6 +222,8 @@ class UiFreezeWatchdog(QObject):
         timer.timeout.connect(self.beat)
         timer.start()
         self._timer = timer
+        if self._pulse is not None:
+            self._pulse.start()
         self.beat()
 
         thread = threading.Thread(
@@ -221,6 +236,8 @@ class UiFreezeWatchdog(QObject):
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self._pulse is not None:
+            self._pulse.stop()
         timer = self._timer
         self._timer = None
         if timer is not None:
@@ -261,6 +278,34 @@ class UiFreezeWatchdog(QObject):
             self._next_native_arm = now + HEARTBEAT_INTERVAL_MS / 1000
         self._arm_native_timer()
 
+    def _ask_window(self) -> None:
+        """Таймер молчит: спросить окно ещё и обычным сообщением. Новый вопрос — только после ответа на прошлый."""
+        if self._question_open:
+            return
+        self._question_open = True
+        try:
+            self.asked.emit(time.monotonic())
+        except RuntimeError:  # объект окна уже разрушен: программа завершается
+            pass
+
+    def _answer(self, asked_at: float) -> None:
+        """Ответ окна. Вызывается в GUI-потоке."""
+        self._question_open = False
+        if self._stop_event.is_set():
+            return
+        if time.monotonic() - asked_at <= QUICK_ANSWER_SECONDS:
+            self._quick_answers += 1
+            self._arm_native_timer()  # окно живо: снимок потоков не нужен
+
+    def _timers_late(self) -> bool:
+        return self._quick_answers >= QUICK_ANSWERS_ENOUGH
+
+    def _stood_alone(self, since: float, until: float) -> bool:
+        """Опоздал только наблюдатель: пульс программы всё это время бился."""
+        silence = self._pulse.silence(since, until) if self._pulse is not None else None
+        return silence is not None and silence < min(SHORT_GAP_SECONDS, (until - since) / 2)
+
+
     def stall_seconds(self, now: float | None = None) -> float:
         with self._lock:
             last_beat = self._last_beat
@@ -270,6 +315,16 @@ class UiFreezeWatchdog(QObject):
         """Одна проверка. Возвращает текущую задержку event loop."""
         moment = time.monotonic() if now is None else now
         stall = self.stall_seconds(moment)
+        if self._pulse is not None and stall >= self._freeze_threshold / 2:
+            self._ask_window()
+            if self._timers_late() and self._freeze_started_at is None:
+                # Таймер Qt мог опоздать в очереди событий, но обычные сообщения проходят.
+                with self._lock:
+                    self._last_beat = max(self._last_beat, moment)
+                self._quick_answers = 0
+                return 0.0
+        elif self._freeze_started_at is None:
+            self._quick_answers = 0
 
         if stall >= self._freeze_threshold:
             self._take_sample()
@@ -289,6 +344,7 @@ class UiFreezeWatchdog(QObject):
             self.longest_freeze_seconds = max(self.longest_freeze_seconds, duration)
             self._freeze_started_at = None
             self._report_freeze_ended(duration)
+            self._quick_answers = 0
             self._samples = {}
         return stall
 
@@ -312,6 +368,11 @@ class UiFreezeWatchdog(QObject):
             # Если счётчики недоступны, продолжаем следить по тактам окна.
             self._last_reading = pause_facts.Reading(time.process_time())
         self._last_dump_size = self._dump_written()
+        if gap >= SHORT_GAP_SECONDS and last_tick is not None and self._stood_alone(last_tick, moment):
+            if gap >= SELF_GAP_SECONDS:
+                self._log(f"Опрос состояния занял {gap:.1f} с, другие потоки продолжали работать", "INFO")
+            self.check_once(moment)
+            return
         if gap < SELF_GAP_SECONDS:
             self.check_once(moment)
             return
@@ -449,6 +510,9 @@ class UiFreezeWatchdog(QObject):
         )
 
     def _report_freeze_ended(self, duration: float) -> None:
+        if self._timers_late():
+            self._log(f"За {duration:.1f} с {TIMERS_LATE}", "INFO")
+            return
         if self._is_jitter_mode():
             self._log(f"Интерфейс снова отвечает, рывок длился {self._format_stall(duration)}", "INFO")
             return
@@ -537,6 +601,9 @@ class UiFreezeWatchdog(QObject):
         try:
             timer.arm(self._hard_freeze_dump_seconds)
             self._note_loader_pause(timer)
+            take = getattr(timer, "take_own_wait", None)
+            if callable(take) and (wait := take()) > 0.5:
+                self._log(f"Запуск таймера диагностики занял {wait:.1f} с", "INFO")
         except Exception:
             # Без файла или без faulthandler остаются два верхних уровня.
             self._native_timer = None
@@ -590,7 +657,7 @@ def install_ui_freeze_watchdog() -> UiFreezeWatchdog:
     global _WATCHDOG
     if _WATCHDOG is None:
         jitter_ms = jitter_threshold_ms()
-        _WATCHDOG = UiFreezeWatchdog(**build_watchdog_settings(jitter_ms))
+        _WATCHDOG = UiFreezeWatchdog(pulse=None if jitter_ms else Pulse(), **build_watchdog_settings(jitter_ms))
         _WATCHDOG.start()
         if jitter_ms:
             try:

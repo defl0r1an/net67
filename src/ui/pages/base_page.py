@@ -2,6 +2,7 @@
 """Базовый класс для страниц — использует qfluentwidgets ScrollArea."""
 
 import time as _time
+import traceback
 from PyQt6.QtCore import Qt, QEvent, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QFrame, QSizePolicy,
@@ -19,6 +20,7 @@ from app.ui_texts import tr as tr_catalog, normalize_language
 from ui.accessibility import remove_scrollbar_arrow_buttons_from_tab_order, set_state_text
 from ui.navigation.history import ScreenState
 from ui.performance_metrics import log_page_timing
+from log.log import log
 from ui.smooth_scroll import (
     apply_editor_smooth_scroll_preference,
     apply_page_smooth_scroll_preference,
@@ -280,6 +282,19 @@ class BasePage(_FluentScrollArea):
         except Exception:
             self._page_open_metric_started_at = _time.perf_counter()
         self._page_open_metric_first_show = bool(first_show)
+        self._page_open_metric_stages = set()
+
+    def _end_page_open_metric(self) -> None:
+        """У повторно открытой вкладки должно быть своё время начала показа."""
+        self._page_open_metric_started_at = 0.0
+        self._page_open_metric_first_show = False
+
+    def _resume_page_open_metric(self) -> None:
+        """Страницу снова видно, хотя её не открывали (окно вернулось из трея): считаем от этого мига."""
+        if float(self.__dict__.get("_page_open_metric_started_at", 0.0) or 0.0) > 0:
+            return
+        self._page_open_metric_started_at = _time.perf_counter()
+        self._page_open_metric_stages = set()
 
     def _auto_mark_content_ready_after_activation(self) -> bool:
         return True
@@ -299,6 +314,11 @@ class BasePage(_FluentScrollArea):
                 return
         except Exception:
             return
+        # Один замер на открытие: обновление списка на уже открытой странице — не её открытие («profiles_list.visible 125051ms»)
+        stages = self.__dict__.setdefault("_page_open_metric_stages", set())
+        if stage in stages:
+            return
+        stages.add(stage)
         if started_at is None:
             started_at = float(self.__dict__.get("_page_open_metric_started_at", 0.0) or 0.0)
         if started_at <= 0:
@@ -692,6 +712,7 @@ class BasePage(_FluentScrollArea):
         super().showEvent(event)
         self._ensure_trailing_stretch()
         self._sync_trailing_stretch()
+        self._resume_page_open_metric()
         step_started_at = _time.perf_counter()
         self._sync_content_width_to_viewport()
         self._log_show_step_timing("qt_show.sync_width", step_started_at)
@@ -929,18 +950,18 @@ class BasePage(_FluentScrollArea):
         # спрятанных страниц с работающими таймерами — это сорок
         # пересчётов по 2600 песчинок в секунду впустую.
         self._stop_particles()
-        # Засечка открытия принадлежит одному показу. Вкладки открывают
-        # страницу мимо page host и новой засечки не ставят, и следующий
-        # показ мерил «готовность» от открытия часовой давности: в журнале
-        # было content.ready.repeat elapsed=961185ms (18 октября 2026).
-        self._page_open_metric_started_at = 0.0
+        self._end_page_open_metric()
         self._cancel_page_lifecycle(reason="hidden")
         self.cancel_page_loads(reason="hidden")
         try:
             self.on_page_hidden()
         except Exception:
-            pass
+            self._log_page_failure("не закрылась до конца")
         super().hideEvent(event)
+
+    def _log_page_failure(self, what: str) -> None:
+        """Ошибка отложенной сборки иначе оставит в окне пустую страницу без записи в журнале."""
+        log(f"Страница {self._page_label()} {what}: {traceback.format_exc()}", "ERROR")
 
     def _run_page_activation(self, token: int) -> None:
         if not self._is_page_lifecycle_token_current(token):
@@ -956,7 +977,7 @@ class BasePage(_FluentScrollArea):
         try:
             self.on_page_activated()
         except Exception:
-            pass
+            self._log_page_failure("открылась не полностью")
         finally:
             log_page_timing(
                 self._page_label(),

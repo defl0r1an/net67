@@ -25,6 +25,34 @@ class UiFreezeWatchdogTests(unittest.TestCase):
         self.addCleanup(watchdog.stop)
         return watchdog, records
 
+    def test_stalled_monitor_is_not_reported_as_a_whole_program_freeze(self):
+        from log.pulse import Pulse
+        from log.pause_facts import Reading
+        from unittest.mock import patch
+
+        now = time.monotonic()
+        pulse = Pulse(clock=lambda: now)
+        watchdog, records = self._build(pulse=pulse, slept_fn=lambda: 0.0, native_timer=object())
+        with patch("log.pause_facts.read", return_value=Reading(0.1)):
+            watchdog.tick(now)
+            for _ in range(12):
+                now += 0.5
+                pulse.beat()
+            watchdog._last_beat = now
+            watchdog.tick(now)
+        self.assertTrue(any("другие потоки продолжали работать" in text for text, _ in records))
+        self.assertFalse(any("Вся программа стояла" in text for text, _ in records))
+
+    def test_two_quick_answers_are_stronger_evidence_than_a_late_timer(self):
+        from log.pulse import Pulse
+
+        watchdog, records = self._build(pulse=Pulse(), native_timer=object())
+        watchdog._last_beat = time.monotonic() - 0.5
+        watchdog._answer(time.monotonic())
+        watchdog._answer(time.monotonic())
+        self.assertEqual(watchdog.check_once(), 0.0)
+        self.assertFalse(records)
+
     def test_quiet_while_event_loop_answers(self) -> None:
         watchdog, records = self._build()
         watchdog.beat()
