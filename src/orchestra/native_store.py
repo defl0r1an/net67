@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import tempfile
+import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from orchestra._paths import DATABASE, RUNNING, STATE_LOCK, data_dir
+from orchestra._paths import DATABASE, RUNNING, STATE_LOCK, _check_path, data_dir
+
+
+BEFORE_RESET = "before-reset.sqlite"
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,9 +145,44 @@ def _stopped(root: str | Path, is_running: Callable[[], bool]) -> Iterator[sqlit
             yield con
 
 
+def _backup_before_reset(con: sqlite3.Connection) -> None:
+    # Повторный сброс пустой базы не должен затереть последнюю полезную копию.
+    if not any(con.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+               for table in ("host_stat", "host_lock", "strategy_stat")):
+        return
+    source = Path(con.execute("PRAGMA database_list").fetchone()[2])
+    target = source.with_name(BEFORE_RESET)
+    started = time.monotonic()
+
+    def check_time(_status, _remaining, _count):
+        if time.monotonic() - started > 10:
+            raise TimeoutError("Не удалось дождаться копии базы")
+
+    try:
+        _check_path(target)
+        if any(os.path.lexists(str(target) + ext) for ext in ("-wal", "-shm", "-journal")):
+            raise OSError("Предыдущая копия открыта")
+        # Простое копирование файла потеряло бы записи WAL. Сама транзакция записи
+        # удерживает базу от изменений, поэтому для backup открываем второго читателя.
+        with tempfile.TemporaryDirectory(dir=source.parent, prefix=".before-reset-") as tmp:
+            staged = Path(tmp) / BEFORE_RESET
+            with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=1)) as reader, \
+                    closing(sqlite3.connect(staged)) as copy:
+                reader.execute("PRAGMA trusted_schema = OFF")
+                copy.execute("PRAGMA trusted_schema = OFF")
+                reader.backup(copy, pages=128, progress=check_time, sleep=0.05)
+                copy.execute("PRAGMA journal_mode = DELETE")
+                if copy.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise OSError("База не прошла проверку")
+            os.replace(staged, target)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        raise RuntimeError("Не удалось сохранить копию. Обучение осталось без изменений") from exc
+
+
 def clear_learned(root: str | Path, *, is_running: Callable[[], bool]) -> None:
     """Сохранить ручные закрепления и запреты. Только обучение этого режима хранится в этих трёх таблицах."""
     with _stopped(root, is_running) as con:
+        _backup_before_reset(con)
         con.execute("DELETE FROM host_stat")
         con.execute("DELETE FROM host_lock")
         con.execute("DELETE FROM strategy_stat")

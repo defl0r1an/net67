@@ -11,6 +11,7 @@ from collections import deque
 from pathlib import Path
 
 from orchestra._paths import EVENTS, RUNNING, STATE_LOCK, data_dir
+from orchestra.event_text import EngineNotices, describe
 
 # Движок дописывает пачки примерно раз в четверть секунды. Загружать весь журнал для сводки не нужно.
 _READ_LIMIT = 256 * 1024
@@ -87,13 +88,23 @@ def format_event(event: dict) -> str | None:
     call = format_call_event(event)
     if call:
         return call
-    text = _DESCRIPTIONS.get(event.get("ev"))
+    kind = event.get("ev")
+    if not isinstance(kind, str):
+        return None
+    text = _DESCRIPTIONS.get(kind) or describe(event)
     if not text:
         return None
     parts = []
     for key in ("host", "pool", "strategy"):
         value = event.get(key)
         if isinstance(value, str) and _SAFE_LABEL.fullmatch(value):
+            if key == "host":
+                try:
+                    ipaddress.ip_address(value.removesuffix("#6"))
+                except ValueError:
+                    pass
+                else:
+                    continue
             parts.append(value.removesuffix("#6") + " (IPv6)" if value.endswith("#6") else value)
     return " · ".join([*parts, text])
 
@@ -253,12 +264,15 @@ class NativeMonitor:
         from log.log import log
 
         feedback = _RelayFeedback(stop, tail.path.parent)
+        notices = EngineNotices()
         warned = False
         while not stop.wait(0.5):
             try:
                 for event in tail.read():
                     if stop.is_set():
                         return
+                    if text := notices.take(event, time.monotonic()):
+                        log(f"Автоподбор · {text}", "INFO")
                     feedback.handle(event)
                 warned = False
             except Exception as exc:

@@ -133,6 +133,40 @@ def test_clear_learned_keeps_pins_bans_and_catalog(tmp_path, database):
             assert con.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
 
 
+def test_reset_includes_committed_wal_and_preserves_backup_after_empty_reset(tmp_path, database):
+    with closing(sqlite3.connect(database)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("INSERT INTO host_stat VALUES ('tls','new.example','a',5,0,0)")
+        writer.commit()
+        clear_learned(tmp_path, is_running=lambda: False)
+    copy = database.with_name(native_store.BEFORE_RESET)
+    snapshot = copy.read_bytes()
+    clear_learned(tmp_path, is_running=lambda: False)
+    assert snapshot == copy.read_bytes()
+    with closing(sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True)) as con:
+        assert con.execute("PRAGMA quick_check").fetchone() == ("ok",)
+        assert con.execute("SELECT id FROM host_stat WHERE host='new.example'").fetchall() == [("a",)]
+        assert con.execute("SELECT id FROM user_lock").fetchall() == [("b",)]
+        assert con.execute("SELECT id FROM user_block").fetchall() == [("bad",)]
+
+
+def test_failed_backup_does_not_clear_choices_or_overwrite_previous_copy(tmp_path, database, monkeypatch):
+    before = read_status(tmp_path)
+    copy = database.with_name(native_store.BEFORE_RESET)
+    copy.write_bytes(b"previous")
+
+    def locked(source, destination):
+        raise PermissionError("locked")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(native_store.os, "replace", locked)
+        with pytest.raises(RuntimeError, match="копию"):
+            clear_learned(tmp_path, is_running=lambda: False)
+    assert read_status(tmp_path) == before
+    assert copy.read_bytes() == b"previous"
+    assert not list(database.parent.glob(".before-reset-*"))
+
+
 def test_clear_is_atomic_on_error(tmp_path, database):
     with closing(sqlite3.connect(database)) as con:
         con.execute("CREATE TRIGGER stop_delete BEFORE DELETE ON host_lock BEGIN SELECT RAISE(FAIL, 'stop'); END")

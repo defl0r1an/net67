@@ -15,6 +15,44 @@ def _line(kind="lock", **fields):
     return (json.dumps({"ev": kind, "pool": "tls", "host": "example.org", "strategy": "pass", **fields}) + "\n").encode()
 
 
+@pytest.mark.parametrize(("event", "part"), [
+    ({"ev": "tunnel"}, "VPN"),
+    ({"ev": "portal"}, "вход в сеть"),
+    ({"ev": "line_up", "sec": 17}, "17 с"),
+    ({"ev": "rest_over"}, "без обхода"),
+    ({"ev": "direct", "half": 1, "after": 225}, "через 225 мс"),
+    ({"ev": "unjudged", "why": "unused"}, "без запроса"),
+    ({"ev": "lag", "ms": 260, "before": 180}, "предыдущие пакеты 180 мс"),
+    ({"ev": "lag", "ms": 55, "copy": 1}, "копий пакетов"),
+    ({"ev": "load", "mbit": 220, "errors": 2}, "ошибок отправки 2"),
+    ({"ev": "ask_slow", "ms": 70}, "70 мс"),
+])
+def test_new_engine_notices_only_use_public_fields(event, part):
+    line = format_event(dict(event, host="8.8.8.8", app="private.exe", loc="https://private/path", name="private"))
+    assert part in line
+    assert "private" not in line and "8.8.8.8" not in line
+
+
+def test_slow_reply_only_names_a_server_delay_with_confirmation():
+    line = format_event({"ev": "late", "dur": 700, "said": "held"})
+    assert "700 мс" in line and "Сервер получил" in line
+    other = format_event({"ev": "late", "dur": float("inf"), "said": ["held"]})
+    assert "Сервер получил" not in other and "мс" not in other
+    assert "неудача снята" in other
+
+
+def test_repeated_load_is_limited_and_site_names_are_not_in_the_aggregate_log():
+    from orchestra.event_text import EngineNotices
+
+    notices = EngineNotices()
+    packet = dict(ev="load", packets=25, host="private.example", app="private.exe")
+    assert "private" not in notices.take(packet, 0)
+    assert notices.take(packet, 20) is None
+    assert "снизилась" in notices.take(dict(packet, over=True), 21)
+    assert "25 пак." in notices.take(packet, 31)
+    assert notices.take(dict(packet, ev="fail"), 32) is None
+
+
 def test_event_tail_reads_whole_lines_and_handles_rotation(tmp_path):
     path = tmp_path / "events.jsonl"
     tail = EventTail(path)
