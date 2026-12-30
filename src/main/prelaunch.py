@@ -80,5 +80,8 @@ def prepare_prelaunch() -> None:
     _set_workdir_to_app()
     _install_crash_handler()
     install_pyinstaller_archive_import_lock()
+    from main.read_ahead import start_read_ahead
+
+    start_read_ahead()
     _preload_slow_modules()
     _PRELAUNCH_DONE = True

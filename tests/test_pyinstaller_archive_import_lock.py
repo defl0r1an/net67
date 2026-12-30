@@ -49,11 +49,12 @@ class PyInstallerArchiveImportLockTests(unittest.TestCase):
             patch.object(prelaunch, "_set_workdir_to_app", side_effect=lambda: calls.append("workdir")),
             patch.object(prelaunch, "_install_crash_handler", side_effect=lambda: calls.append("crash")),
             patch.object(prelaunch, "install_pyinstaller_archive_import_lock", side_effect=lambda: calls.append("lock")),
+            patch("main.read_ahead.start_read_ahead", side_effect=lambda: calls.append("read-ahead")),
             patch.object(prelaunch, "_preload_slow_modules", side_effect=lambda: calls.append("preload")),
         ):
             prelaunch.prepare_prelaunch()
 
-        self.assertEqual(calls, ["workdir", "crash", "lock", "preload"])
+        self.assertEqual(calls, ["workdir", "crash", "lock", "read-ahead", "preload"])
 
 
 if __name__ == "__main__":
