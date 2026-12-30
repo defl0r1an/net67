@@ -557,20 +557,26 @@ def _write_hosts_content(content):
         previous: bytes | None = None
         if HOSTS_PATH.exists():
             previous = HOSTS_PATH.read_bytes()
+        opened = False
         try:
             with open(HOSTS_PATH, "wb") as handle:
-                handle.write(data)
+                opened = True
+                if handle.write(data) != len(data):
+                    raise OSError("Записана только часть hosts")
                 handle.flush()
                 os.fsync(handle.fileno())
-        except PermissionError:
-            raise
         except Exception:
-            # Запись оборвалась после обрезки файла (например, нет места):
-            # возвращаем прежнее содержимое, чтобы не оставить hosts пустым.
-            if previous is not None:
+            # Отказ в доступе бывает и после обрезки файла. Если само открытие
+            # не удалось, повторно открывать защищённый файл незачем.
+            if opened:
+                invalidate_hosts_file_cache()
+            if opened and previous is not None:
                 try:
                     with open(HOSTS_PATH, "wb") as handle:
-                        handle.write(previous)
+                        if handle.write(previous) != len(previous):
+                            raise OSError("Восстановлена только часть hosts")
+                        handle.flush()
+                        os.fsync(handle.fileno())
                 except Exception as restore_error:
                     log(f"Не удалось вернуть прежний hosts: {restore_error}", "❌ ERROR")
             raise

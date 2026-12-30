@@ -326,6 +326,7 @@ def check_selection(
                 return False
         return True
 
+    deferred: set[tuple[str, str]] = set()
     if why == Why.SCHEDULE:
         # Плановая проверка: только первый записанный адрес каждого имени — тот, что берёт браузер.
         written = {
@@ -352,6 +353,8 @@ def check_selection(
                     if left_out:
                         revive.add(key)
         light = _probe_all(firsts, probe, plans=plans)
+        deferred = {key[:2] for key, result in light.items() if result.reason == _DEFERRED}
+        light_checked = sum(result.reason != _DEFERRED for result in light.values())
         # Успешная плановая проверка разрывает цепочку неудач, даже когда в файле нечего менять.
         for (service, profile, _, ip), result in light.items():
             if result.verdict == ALIVE:
@@ -373,12 +376,12 @@ def check_selection(
                 troubled.add(plan.service_id)
         if not troubled:
             # Браузер получает живой адрес: менять нечего, искать незачем.
-            report = EngineReport(checked=len(light), checked_at=before["checked_at"])
+            report = EngineReport(checked=light_checked, checked_at=before["checked_at"], deferred=len(deferred))
             if same_catalog and len(relay_before) != len(before["relay_suspects"]):
                 return {**before, "relay_suspects": [list(row) for row in sorted(relay_before)]}, report
             return None, report
         if not any(found.verdict in (ALIVE, UNKNOWN) for found in light.values()) and not network_ok():
-            return None, EngineReport(network=False, checked=len(light))
+            return None, EngineReport(network=False, checked=light_checked, deferred=len(deferred))
         # Сигнал беды: полная проверка — только сервисам, у которых первый адрес не ответил.
         for plan in plans:
             if plan.service_id not in troubled:
@@ -386,6 +389,7 @@ def check_selection(
                 if kept:
                     carried[(plan.service_id, plan.profile_id)] = [list(row) for row in kept]
         plans = [plan for plan in plans if plan.service_id in troubled]
+        deferred = {pair for pair in deferred if pair[0] not in troubled}
         recheck = {plan.service_name for plan in plans}
         why = Why.SIGNAL
 
@@ -397,12 +401,8 @@ def check_selection(
                     plan.add_probe(units, host, address)
     verdicts = _probe_all(units, probe, plans=plans)
     # Пропущенная проба не подтверждает ни отказ, ни восстановление адреса.
-    deferred = {key[:2] for key, result in verdicts.items() if result.reason == _DEFERRED}
+    deferred.update(key[:2] for key, result in verdicts.items() if result.reason == _DEFERRED)
     if deferred:
-        for service_id, profile_id in deferred:
-            kept = before["services"].get(service_id, {}).get(profile_id) if same_catalog else None
-            if kept:
-                carried[service_id, profile_id] = [list(row) for row in kept]
         plans = [plan for plan in plans if (plan.service_id, plan.profile_id) not in deferred]
         verdicts = {key: result for key, result in verdicts.items() if key[:2] not in deferred}
         if not plans:
@@ -479,6 +479,15 @@ def check_selection(
             if key not in verdicts:
                 plan.add_probe(found_units, host, address)
     verdicts.update(_probe_all(found_units, probe))
+    deferred.update(key[:2] for key, result in verdicts.items() if result.reason == _DEFERRED)
+    # Найденные адреса привязаны к индексам до отсева отложенных сервисов.
+    measured = [(i, plan) for i, plan in enumerate(plans) if (plan.service_id, plan.profile_id) not in deferred]
+    if deferred and not measured:
+        return None, EngineReport(deferred=len(deferred))
+    for service_id, profile_id in deferred:
+        kept = before["services"].get(service_id, {}).get(profile_id) if same_catalog else None
+        if kept:
+            carried[service_id, profile_id] = [list(row) for row in kept]
 
     remembered = {
         (service_id, profile_id): [(str(host), str(address)) for host, address in rows]
@@ -488,7 +497,7 @@ def check_selection(
     suspects_before = set(before["suspects"]) if same_catalog else set()
     # У одного VPS десятки сервисов. Молчание Gemini ничего не говорит об ответе ChatGPT.
     # У только что заподозренного посредника может ещё не быть ни одной изменённой строки.
-    untouched = selected - {(plan.service_id, plan.profile_id) for plan in plans}
+    untouched = selected - {(plan.service_id, plan.profile_id) for _, plan in measured}
     relay_after = {row for row in relay_before if row[:2] in untouched}
     # Подозрение с адресов, которые сейчас не проверялись, не снимается.
     suspects_after: set[str] = {address for rows in carried.values() for _host, address in rows if address in suspects_before}
@@ -500,7 +509,7 @@ def check_selection(
     added: dict[str, set[str]] = {}
     silent: list[str] = []
     released_names: dict[str, set[str]] = {}
-    for index, plan in enumerate(plans):
+    for index, plan in measured:
         full = plan.passport is not None
         result: list[list[str]] = []
         answered_any = False
@@ -653,6 +662,8 @@ def check_selection(
     # Время проверки — когда проверялись все: частичная проверка одного сервиса его не обновляет.
     partial = recheck is not None and same_catalog and bool(before["checked_at"])
     checked_at = before["checked_at"] if partial else now().isoformat(timespec="seconds")
+    if deferred:
+        checked_at = before["checked_at"] if same_catalog else ""
     after = clean_overlay(
         {
             "catalog": catalog.content_sha256,
@@ -726,6 +737,7 @@ def _ask_profile_servers(
             answer = None
         if answer is None:
             with progress_lock:
+                cut.add(profile_id)
                 silence[profile_id] = silence.get(profile_id, 0) + 1
             return None
         with progress_lock:
@@ -742,7 +754,11 @@ def _ask_profile_servers(
                 continue
             if address.is_global and not address.is_multicast and "%" not in str(address):
                 public.append(str(address))
-        return public if public or not answer else None
+        if not public and answer:
+            with progress_lock:
+                cut.add(profile_id)
+            return None
+        return public
 
     with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(asked)), thread_name_prefix="hosts-engine-profile-dns") as pool:
         answers = dict(zip(asked, pool.map(_answer, asked)))

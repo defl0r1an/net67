@@ -60,6 +60,33 @@ class ProfileDnsTests(unittest.TestCase):
         self.assertEqual(lookup("other.example"), ["8.8.8.8"])
         self.assertEqual(len(calls), 4)
 
+    def test_dns_error_does_not_release_a_relay_or_silence_a_different_host(self):
+        from utils.dns_wire import DnsQueryResult
+
+        def lookup(host):
+            return profile_dns.ask_profile("zapret_dns", host, query=query, host_addresses=endpoints)
+
+        def endpoints(_host):
+            return ["1.1.1.1"]
+
+        def query(address, host, rtype, **kwargs):
+            if host == "next.example":
+                return _answer(["9.9.9.9"])
+            return failure
+
+        for failure in (DnsQueryResult("error", rcode=2), DnsQueryResult("error", rcode=5),
+                        DnsQueryResult("ok", rcode=0, truncated=True)):
+            with self.subTest(failure=failure):
+                self.assertIsNone(lookup("error.example"))
+                self.assertEqual(lookup("next.example"), ["9.9.9.9"])
+
+    def test_empty_a_answer_does_not_prove_a_missing_ipv6_address(self):
+        reply = profile_dns.ask_profile(
+            "zapret_dns", "example.com", True, host_addresses=lambda _name: ["1.1.1.1"],
+            query=lambda _address, _host, rtype, **kwargs: _answer(answered=rtype == TYPE_A),
+        )
+        self.assertIsNone(reply)
+
     def test_every_profile_server_is_in_the_dns_list_with_a_doh_template(self) -> None:
         for profile_id in profile_dns.PROFILE_SERVERS:
             with self.subTest(profile=profile_id):

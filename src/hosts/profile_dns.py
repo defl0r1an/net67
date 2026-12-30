@@ -142,7 +142,7 @@ def ask_profile(
     profile_id: str, host: str, want_ipv6: bool = False, *, query=None, host_addresses=None
 ) -> list[str] | None:
     """None — ответа нет. Пустой список — сервер ответил, но адресов у имени нет."""
-    from utils.dns_wire import TYPE_A, TYPE_AAAA, query_doh
+    from utils.dns_wire import RCODE_NXDOMAIN, RCODE_OK, TYPE_A, TYPE_AAAA, query_doh
 
     server = _server(profile_id)
     if server is None:
@@ -151,11 +151,18 @@ def ask_profile(
     ask = query or query_doh
     resolve = host_addresses or _doh_host_addresses
     key = (tuple(listed), tls_host, port, path, ask, resolve)
+    refused = threading.Event()
 
     def question(address: str, rtype: int = TYPE_A):
         try:
             answer = ask(address, host, rtype, tls_host=tls_host, port=port, path=path, timeout_s=TIMEOUT_S)
-            return answer if answer.answered else None
+            if not answer.answered:
+                return None
+            # SERVFAIL, отказ и обрезанный пакет ничего не говорят об адресах имени.
+            if getattr(answer, "truncated", False) or getattr(answer, "rcode", RCODE_OK) not in (RCODE_OK, RCODE_NXDOMAIN):
+                refused.set()
+                return None
+            return answer
         except Exception:
             return None
 
@@ -168,7 +175,9 @@ def ask_profile(
                 return cached, None
             address, result = _first_to_answer(question, listed, lambda: resolve(tls_host))
             entry = (time.monotonic(), key, address)
-            _found[profile_id] = entry
+            # Отказ для одного имени не делает весь профиль недоступным для других.
+            if address or not refused.is_set():
+                _found[profile_id] = entry
             return entry, result
 
     entry, answer = choose()
@@ -190,4 +199,6 @@ def ask_profile(
             extra = question(entry[2], TYPE_AAAA)
         if extra is not None:
             values.extend(extra.values(TYPE_AAAA))
+        elif not values:
+            return None
     return list(dict.fromkeys(str(value).strip().lower() for value in values))

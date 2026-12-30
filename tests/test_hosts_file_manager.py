@@ -408,6 +408,24 @@ class HostsFileManagerTests(unittest.TestCase):
             self.assertFalse(missing.exists())
             self.assertFalse(missing.parent.exists())
 
+    def test_permission_error_after_truncation_restores_original_bytes(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from hosts import hosts as hosts_module
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "hosts"
+            previous = b"127.0.0.1 localhost\r\n# original\r\n"
+            path.write_bytes(previous)
+            with (
+                patch.object(hosts_module, "HOSTS_PATH", path),
+                patch.object(hosts_module.os, "fsync", side_effect=[PermissionError(), None]) as sync,
+                patch.object(hosts_module, "log"),
+            ):
+                self.assertFalse(hosts_module.safe_write_hosts_file("changed"))
+                self.assertEqual(sync.call_count, 2)
+                self.assertEqual(path.read_bytes(), previous)
+
     def test_write_does_not_strip_read_only_protection(self) -> None:
         """Защиту «только чтение» снимает человек, а не запись.
 

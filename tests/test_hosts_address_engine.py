@@ -857,6 +857,15 @@ class AddressScopeTests(unittest.TestCase):
         self.assertFalse(report.released)
         self.assertFalse(report.dropped)
 
+    def test_expired_light_check_is_not_successful(self):
+        ip = "1.1.1.1"
+        catalog = _catalog(feature=("A", "relay", [("a.example", ip)]))
+        with patch.object(engine, "PROBE_BUDGET_S", -1):
+            after, report, asked = _check(catalog, {"A": "relay"}, {}, relays=[ip], why=Why.SCHEDULE)
+        self.assertIsNone(after)
+        self.assertFalse(asked)
+        self.assertEqual((report.checked, report.deferred), (0, 1))
+
     def test_image_origin_and_redirects(self):
         serves = probe_module._serves
         self.assertTrue(serves("i.ytimg.com", b"HTTP/1.1 404 Not Found\r\nServer: sffe\r\n\r\n"))
@@ -870,6 +879,26 @@ class ProfileServerTests(unittest.TestCase):
     «пусть программа сама запрашивает новые — тогда расхождений не будет вообще»)."""
 
     MOVED = {host: ["7.7.7.1"] for host in GEMINI_HOSTS}
+
+    def test_two_of_three_replies_are_not_enough_to_release_a_relay(self):
+        answers = dict(self.MOVED)
+        answers[GEMINI_HOSTS[-1]] = None
+        live = {ip: Probe(ALIVE, 10.0) for ip in OLD_RELAYS}
+        overlay, report, _ = _check(
+            GEMINI, {"Gemini AI": "relay"}, live, relays=OLD_RELAYS, profile_answers=answers,
+        )
+        self.assertFalse(overlay["services"])
+        self.assertFalse(report.released)
+
+    def test_unmeasured_new_candidate_keeps_the_old_profile(self):
+        verdicts = {ip: Probe(DEAD) for ip in OLD_RELAYS}
+        verdicts["7.7.7.1"] = Probe(UNKNOWN, reason=engine._DEFERRED)
+        overlay, report, _ = _check(
+            GEMINI, {"Gemini AI": "relay"}, verdicts, relays=OLD_RELAYS, profile_answers=self.MOVED,
+        )
+        self.assertIsNone(overlay)
+        self.assertEqual(report.deferred, 1)
+        self.assertFalse(report.dropped)
 
     def test_server_moved_the_service_and_the_old_relays_are_dead(self) -> None:
         verdicts = {"5.5.5.1": Probe(DEAD), "5.5.5.2": Probe(DEAD), "7.7.7.1": Probe(ALIVE, 30.0)}
