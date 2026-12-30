@@ -20,6 +20,17 @@ def complete(text: str, line: int, column: int, **kwargs):
 
 
 class Winws2CompletionTests(unittest.TestCase):
+    def test_program_list_names_come_from_the_preset(self) -> None:
+        """--filter-applist= подсказывает списки, объявленные --applist (и в редакторе одного профиля — из пресета)."""
+        from profile.winws2_language import LanguageContext
+
+        text = "--applist=tankix:tankix.exe\n--applist=games:a.exe\n--filter-udp=443\n--filter-applist=\n"
+        self.assertEqual(sorted(self.labels(complete(text, 3, len("--filter-applist=")))), ["games", "tankix"])
+        fragment = "--filter-udp=443\n--filter-applist=\n"
+        context = LanguageContext(preset_text="--applist=tankix:tankix.exe\n--wf-tcp-out=443\n")
+        self.assertEqual(self.labels(complete(fragment, 1, len("--filter-applist="), fragment=True, context=context)), ["tankix"])
+
+
     def labels(self, result) -> list[str]:
         self.assertIsNotNone(result)
         return [item.label for item in result.items]

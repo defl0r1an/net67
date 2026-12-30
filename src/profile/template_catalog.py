@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from core.paths import AppPaths
@@ -28,8 +29,12 @@ def load_profile_templates(paths: AppPaths, engine: EngineName) -> dict[str, Pro
 
     seen_signatures: set[str] = set()
     try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if normalized_engine == "winws1":
+            # Шаблон общий. Первый движок принимает имя профиля только в --comment.
+            text = re.sub(r"(?im)^([ \t]*)--name=", r"\1--comment=", text)
         preset = parse_preset_text(
-            path.read_text(encoding="utf-8", errors="replace"),
+            text,
             engine=normalized_engine,
             source_name=path.name,
         )
@@ -40,6 +45,11 @@ def load_profile_templates(paths: AppPaths, engine: EngineName) -> dict[str, Pro
     for profile in preset.profiles:
         signature = profile.match_signature
         if not signature or signature in seen_signatures:
+            continue
+        if normalized_engine == "winws1" and any(
+            segment.text.strip().lower().startswith(("--filter-applist", "--filter-app-status"))
+            for segment in profile.segments
+        ):
             continue
         if getattr(profile.strategy, "strategy_lines", ()):
             log(f"ProfileTemplateCatalog: {path.name} содержит strategy, шаблон пропущен", "DEBUG")

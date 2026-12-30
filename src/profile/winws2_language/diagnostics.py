@@ -25,6 +25,7 @@ from profile.winws2_preset_source import is_winws2_circular_preset_source
 
 from .analysis import ParsedOption, PresetAnalysis, analyze_winws2_text
 from .context import EMPTY_CONTEXT, LanguageContext
+from .declarations import declared_names, normalize_name, reference_check_names
 from .file_refs import file_references, reference_key
 from .lua_catalog import (
     KNOWN_LUA_FILES,
@@ -264,8 +265,10 @@ def _check_option_syntax(c: _Collector, option: ParsedOption) -> None:
 
 
 def _check_values(c: _Collector, context: LanguageContext, known_blobs: set[str], loaded_files, lua_known: bool,
-                  circular: bool) -> None:
+                  circular: bool, known_applists: set[str] | frozenset[str] | None = frozenset()) -> None:
     templates_seen: set[str] = set()
+    # Движок разбирает опции по порядку: список объявляют до профиля. В режиме одного профиля — из пресета.
+    applists_seen: set[str] = set(known_applists or ())
     for option in c.analysis.options:
         spec = option.spec
         if spec is None:
@@ -316,6 +319,23 @@ def _check_values(c: _Collector, context: LanguageContext, known_blobs: set[str]
                     f"Шаблон «{value}» не объявлен выше. Сначала профиль с --template и --name={value}, "
                     "затем --import."
                 )
+        elif kind == "applist":
+            message = V.check_applist(value)
+            applists_seen.add(normalize_name("applist", V.parse_applist_value(value)[0]))
+        elif kind == "applist_names":
+            missing = [item for item in V.split_names(value) if normalize_name("applist", item) not in applists_seen]
+            if known_applists is None:
+                missing = []  # профиль без текста пресета: объявления не видно, это не ошибка
+            if not value.strip():
+                message = "Не указано имя списка программ."
+            elif missing:
+                message = (
+                    f"Список программ «{missing[0]}» не объявлен выше: нужна строка --applist={missing[0]}:программа.exe "
+                    "до этого профиля."
+                )
+        elif kind == "enum":
+            if spec.values and value not in spec.values:
+                message = "Допустимо: " + ", ".join(spec.values) + "."
         elif kind == "blob":
             _check_blob_option(c, option)
         elif kind == "lua_desync":
@@ -722,7 +742,7 @@ def known_blob_names(analysis: PresetAnalysis, context_analysis: PresetAnalysis 
     for source in (analysis, context_analysis):
         if source is None:
             continue
-        names.update(source.blobs)
+        names.update(declared_names("blob", source))
         for option in source.options_named("lua-desync"):
             call = V.parse_lua_call(option.value or "")
             if call.function in _BLOB_OUTPUT_SLOT_FUNCTIONS:
@@ -752,7 +772,7 @@ def diagnose_winws2_text(
     collector = _Collector(analysis)
     _check_syntax(collector)
     _check_values(collector, context, known_blob_names(analysis, context_analysis), loaded_files, lua_known,
-                  circular)
+                  circular, reference_check_names("applist", analysis, context_analysis))
     _check_structure(collector, circular)
     _check_lists(collector)
     _check_files(collector, context)

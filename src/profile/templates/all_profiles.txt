@@ -835,3 +835,21 @@
 --name=General list TCP
 --filter-tcp=80,443
 --hostlist=lists/list-general.txt
+
+--new
+
+--name=YouTube · QUIC для видео
+--filter-udp=443
+--hostlist=lists/googlevideo.txt
+
+--new
+
+--name=Tanki X · по имени программы
+--filter-tcp=80,443-65535
+--filter-applist=tankix
+
+--new
+
+--name=Tanki X UDP · по имени программы
+--filter-udp=443-65535
+--filter-applist=tankix

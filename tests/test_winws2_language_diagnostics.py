@@ -35,6 +35,37 @@ def apply_fix(text: str, fix) -> str:
 
 
 class Winws2DiagnosticsTests(unittest.TestCase):
+    def test_program_lists_are_checked(self) -> None:
+        """--filter-applist ссылается на список, объявленный выше через --applist (движок читает опции по порядку)."""
+        good = HEAD + "--applist=games:tankix.exe,Game.EXE\n--filter-udp=443-65535\n--filter-applist=games\n--lua-desync=pass\n"
+        self.assertEqual(self.errors(good), [])
+        self.only(HEAD + "--filter-tcp=443\n--filter-applist=games\n--lua-desync=pass\n", "error", "не объявлен выше")
+        self.only(HEAD + "--applist=tankix.exe\n--filter-tcp=443\n--lua-desync=pass\n", "error", "имя:программа.exe")
+        self.only(HEAD + "--applist=g:C:/Games/tankix.exe\n--filter-tcp=443\n--lua-desync=pass\n", "error", "без папки")
+        self.only(HEAD + "--applist=g:a.exe\n--filter-tcp=443\n--filter-app-status=maybe\n--lua-desync=pass\n", "error", "known, unknown")
+        self.assertEqual(self.errors(HEAD + "--applist=g:@lists/games.txt\n--filter-tcp=443\n--filter-applist=g\n--filter-applist-neg\n--lua-desync=pass\n"), [])
+
+
+    def test_program_list_names_are_case_sensitive_like_the_engine(self) -> None:
+        """winws2 ищет список через strcmp: «TankiX» и «tankix» — разные списки, движок не запустится."""
+        text = HEAD + "--applist=TankiX:tankix.exe\n--filter-tcp=443\n--filter-applist=tankix\n--lua-desync=pass\n"
+        self.only(text, "error", "не объявлен")
+
+
+    def test_profile_editor_sees_program_lists_declared_in_the_preset(self) -> None:
+        """Редактор одного профиля (Tanki X): --applist объявлен в начале пресета, а не в тексте профиля."""
+        from profile.winws2_language import LanguageContext
+
+        fragment = "--name=Tanki X\n--filter-tcp=80,443-65535\n--filter-applist=tankix\n--lua-desync=pass\n"
+        declared = LanguageContext(preset_text="--applist=tankix:tankix.exe\n" + HEAD)
+        self.assertEqual([d for d in diagnose(fragment, fragment=True, context=declared) if d.severity == "error"], [])
+        # Без текста пресета объявления не видно — это не ошибка.
+        self.assertEqual([d for d in diagnose(fragment, fragment=True) if d.severity == "error"], [])
+        # А в пресете, где списка нет, ошибка остаётся.
+        missing = LanguageContext(preset_text=HEAD)
+        self.assertTrue(any("не объявлен" in d.message for d in diagnose(fragment, fragment=True, context=missing)))
+
+
     def errors(self, text: str, **kwargs):
         return [d for d in diagnose(text, **kwargs) if d.severity == "error"]
 

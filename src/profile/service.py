@@ -1582,6 +1582,11 @@ class ProfilePresetService:
         )
         insert_at = new_profile_insert_index(preset)
         updated = append_profile_from_template(preset, template, enabled=True, position=insert_at)
+        if updated.engine == "winws2":
+            from .program_lists import with_declared_program_lists
+
+            # Фильтр из шаблона заработает только после объявления списка в этом пресете.
+            updated, _ = with_declared_program_lists(updated, template)
         return updated, updated.profiles[insert_at].key if 0 <= insert_at < len(updated.profiles) else ""
 
     def _profile_with_filter_override(

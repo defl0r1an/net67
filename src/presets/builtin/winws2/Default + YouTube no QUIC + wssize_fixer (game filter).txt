@@ -134,7 +134,7 @@
 
 --new
 
---name=YouTube · быстрый протокол QUIC
+--name=YouTube · QUIC для видео
 --filter-udp=443
 --hostlist=lists/googlevideo.txt
 --out-range=-n8
@@ -409,7 +409,7 @@
 
 --new
 
---name=Tanki X
+--name=Tanki X · по имени программы
 --filter-tcp=80,443,5050,8080
 --filter-applist=tankix
 --out-range=-n8

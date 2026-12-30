@@ -89,6 +89,7 @@ ACCEPTED_NARROWER_PROFILE_KEYS = {
     "winws1|ipset=ipset-timeweb.txt|udp=443",
     "winws2|hostlist=russia-blacklist.txt|tcp=80,443",
     "winws2|hostlist=tankix.txt|tcp=80,443,5050,8080",
+    "winws2|applist=tankix|tcp=80,443,5050,8080",
 }
 RUNTIME_ONLY_PROFILE_KEYS = {
     "winws1|(none)|tcp=100-25565",
@@ -2081,6 +2082,11 @@ def _profile_primary_target_parts(profile) -> tuple[str, ...]:
         for line in lines:
             _option, value = _split_profile_option(line)
             parts.append(f"{kind}={_normalize_profile_value(kind, value)}")
+    # У профиля для игры и профиля для всех программ могут совпадать порты.
+    for line in profile.match.filter_lines:
+        option, value = _split_profile_option(line)
+        if option == "--filter-applist":
+            parts.append("applist=" + ",".join(sorted(item.strip() for item in value.split(",") if item.strip())))
     return tuple(sorted(parts))
 
 
