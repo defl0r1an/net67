@@ -28,6 +28,7 @@ PyQt доставляет отложенные сигналы уже мёртв�
 Windows. Но всё, что обычное завершение Python делает полезного, выполняется
 здесь явно и в том же порядке:
 
+0. сначала заканчиваются начатые записи настроек DNS и файла hosts, новые уже не начинаются,
 1. потоки Qt получают просьбу остановиться и время на это;
 2. дожидаются обычные потоки Python (``threading._shutdown``);
 3. закрывается база настроек (записи из журнала базы попадают в файл);
@@ -57,6 +58,7 @@ from PyQt6 import sip
 from PyQt6.QtCore import QThread
 
 from log.log import log
+from utils import unbroken
 
 
 # Общее время ожидания всех потоков Qt. Исправный поток заканчивается за
@@ -75,6 +77,7 @@ def running_qt_threads() -> list[QThread]:
     (``QThread.currentThread()`` из ``threading.Thread``), сюда не попадают:
     их объекты созданы не из Python, и ждать их бессмысленно.
     """
+    gc.unfreeze()  # Иначе объекты, созданные при старте, не видны gc.get_objects().
     threads: list[QThread] = []
     for candidate in gc.get_objects():
         if not isinstance(candidate, QThread):
@@ -143,16 +146,27 @@ def _close_settings_database() -> None:
     close_settings_database()
 
 
-def _wait_for_python_threads() -> None:
-    # То же, с чего начинает обычное завершение интерпретатор: дождаться
-    # потоков Python, не помеченных фоновыми, и рабочих потоков пулов.
-    threading._shutdown()
+def wait_for_python_threads(timeout_ms: int = THREAD_DRAIN_TIMEOUT_MS) -> list[threading.Thread]:
+    """Ждёт потоки Python, не помеченные фоновыми. Возвращает тех, кто не успел.
+
+    Обычное завершение интерпретатора ждёт такие потоки без срока; здесь срок
+    есть, иначе один зависший поток пула не дал бы программе закрыться.
+    """
+    current = threading.current_thread()
+    threads = [
+        thread
+        for thread in threading.enumerate()
+        if thread is not current and not thread.daemon
+    ]
+    deadline = time.monotonic() + max(0, int(timeout_ms)) / 1000.0
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    return [thread for thread in threads if thread.is_alive()]
 
 
 def run_exit_steps() -> None:
     """Полезная часть обычного завершения Python, выполненная явно."""
     for title, step in (
-        ("ожидание потоков Python", _wait_for_python_threads),
         ("закрытие базы настроек", _close_settings_database),
     ):
         try:
@@ -177,14 +191,22 @@ def run_exit_steps() -> None:
 
 def finish_process(exit_code: int, *, timeout_ms: int = THREAD_DRAIN_TIMEOUT_MS) -> NoReturn:
     """Завершает процесс после ``app.exec()`` (см. описание модуля)."""
+    cut, waited = unbroken.close()
+    if cut:
+        log(f"При выходе не завершены операции за {waited:.1f} с: {', '.join(cut)}", "ERROR")
     try:
         unfinished = stop_running_qt_threads(timeout_ms)
     except Exception as exc:
         log(f"Не удалось дождаться фоновых потоков при выходе: {exc}", "WARNING")
         unfinished = []
-    if unfinished:
-        names = ", ".join(sorted(describe_thread(thread) for thread in unfinished))
-        log(f"При выходе не остановились фоновые потоки: {names}", "WARNING")
+    try:
+        left = wait_for_python_threads(timeout_ms)
+    except Exception as exc:
+        log(f"Ошибка ожидания потоков Python при выходе: {exc}", "WARNING")
+        left = []
+    names = [describe_thread(thread) for thread in unfinished] + [thread.name for thread in left]
+    if names:
+        log(f"При выходе не остановились фоновые потоки: {', '.join(sorted(names))}", "WARNING")
 
     run_exit_steps()
     os._exit(int(exit_code))

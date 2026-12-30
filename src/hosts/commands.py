@@ -235,7 +235,7 @@ def recheck_after_unreachable(address: str, *, host: str = "") -> bool:
     ]
     if not services:
         return False
-    report = check_addresses(why=Why.SIGNAL, recheck=set(services), fresh=True)
+    report = check_addresses(why=Why.SIGNAL, recheck=set(services), fresh=True, accused=key)
     if report is None or not report.network:
         return False
     if report.changed and smart_addresses_enabled():
@@ -374,6 +374,26 @@ def load_page_snapshot():
     return _load_page_snapshot()
 
 
+def apply_hosts_changes(
+    changes: dict[str, str | None], adobe: bool | None = None, *, clear: bool = False,
+) -> HostsApplyResult:
+    """Накладывает щелчки на свежий выбор. Пока запись ждала, его могла изменить другая вкладка."""
+    with hosts_write_lock():
+        snapshot = load_page_snapshot()
+        if snapshot.hosts_exists and not snapshot.readable:
+            return HostsApplyResult(False, "Не удалось прочитать hosts. Выбор сохранён без изменений.", snapshot)
+        target = {} if clear else {row.name: row.current for row in snapshot.services if row.current}
+        for name, profile in changes.items():
+            if not profile:
+                target.pop(name, None)
+                continue
+            entry = snapshot.service(name)
+            if entry is None or profile not in entry.profiles:
+                return HostsApplyResult(False, f"Профиль для «{name}» больше недоступен. Выберите другой.", snapshot)
+            target[name] = profile
+        return _apply_hosts_draft_locked(target, adobe)
+
+
 def apply_hosts_draft(selection: dict[str, str], adobe: bool | None = None) -> HostsApplyResult:
     # Файл и сохранённый выбор меняются одной транзакцией: иначе другой
     # владелец блока мог бы записать снимок между этими двумя операциями.
@@ -389,7 +409,7 @@ def _apply_hosts_draft_locked(selection: dict[str, str], adobe: bool | None = No
     «одной кнопки», — под общим замком hosts.
     """
     from log.log import log
-    from utils.probe_gate import Why
+    from hosts.hosts_blocks import BLOCK_NET67
 
     manager = create_hosts_manager(
         status_callback=lambda message: log(f"Hosts: {message}", "DEBUG")
@@ -397,17 +417,20 @@ def _apply_hosts_draft_locked(selection: dict[str, str], adobe: bool | None = No
     selection = dict(selection or {})
     success = bool(manager.apply_service_dns_selections(selection))
     message = str(manager.last_status or "")
-    if success:
-        save_user_selection(selection)
+    write_failed = not success
+    if success and not save_user_selection(selection):
+        success = False
+        message = "Адреса записаны в hosts, но запомнить выбор в настройках не удалось."
     if success and adobe is not None:
         success = bool(manager.add_adobe_domains() if adobe else manager.remove_adobe_domains())
         message = str(manager.last_status or message)
+        write_failed = not success
 
     # Причину смотрим тем же способом, каким её проверяет сама запись:
     # открыть файл на дозапись. По тексту сообщения угадывать нельзя —
     # у отказа антивируса и у ошибки каталога слова разные, а путь один.
     access_denied = False
-    if not success:
+    if write_failed:
         try:
             access_denied = not manager.is_hosts_file_accessible()
         except Exception:
@@ -418,6 +441,9 @@ def _apply_hosts_draft_locked(selection: dict[str, str], adobe: bool | None = No
         snapshot = load_page_snapshot()
     except Exception as exc:
         log(f"Hosts: не удалось перечитать состояние после записи: {exc}", "WARNING")
+    if success and selection and getattr(snapshot, "readable", False) and snapshot.block(BLOCK_NET67) is None:
+        success = False
+        message = "После записи блок net67 исчез из hosts. Проверьте, не восстанавливает ли файл другая программа."
     return HostsApplyResult(success=success, message=message, snapshot=snapshot, access_denied=access_denied)
 
 
@@ -514,7 +540,7 @@ def _fresh_addresses(host: str, want_ipv6: bool) -> list[str]:
     return found
 
 
-def check_addresses(selection: dict[str, str] | None = None, *, why=None, recheck=None, should_stop=None, fresh: bool = False, commit: bool = True):
+def check_addresses(selection: dict[str, str] | None = None, *, why=None, recheck=None, should_stop=None, fresh: bool = False, commit: bool = True, accused: str = ""):
     """Умный движок: проверяет адреса включённых сервисов и запоминает рабочие (hosts.address_engine).
 
     ``selection`` — выбор «сервис → профиль»; None — сохранённый выбор. ``why`` — повод
@@ -531,7 +557,7 @@ def check_addresses(selection: dict[str, str] | None = None, *, why=None, rechec
         if fresh:
             _PROBE_CACHE.clear()
         return _check_addresses(
-            selection, why=Why.USER if why is None else why, recheck=recheck, should_stop=should_stop, commit=commit
+            selection, why=Why.USER if why is None else why, recheck=recheck, should_stop=should_stop, commit=commit, accused=accused
         )
 
 
@@ -588,7 +614,7 @@ def smart_check_applied(*, why, recheck=None) -> HostsCommandResult:
         except Exception as exc:
             log(f"Hosts: {exc}. Проверяем имеющиеся адреса.", "WARNING")
     report = check_addresses(None, why=why, recheck=None if recheck is None else set(recheck))
-    completed = report is not None and report.network
+    completed = report is not None and report.network and not getattr(report, "deferred", 0)
     if report is None or not bool(getattr(report, "changed", False)):
         return HostsCommandResult(
             success=True, message=describe_address_check(report) if report else "", changed=catalog_changed, completed=completed,
@@ -601,7 +627,7 @@ def smart_check_applied(*, why, recheck=None) -> HostsCommandResult:
     )
 
 
-def _check_addresses(selection: dict[str, str] | None, *, why, recheck, should_stop=None, commit: bool = True):
+def _check_addresses(selection: dict[str, str] | None, *, why, recheck, should_stop=None, commit: bool = True, accused: str = ""):
     global _OVERLAY_BEFORE_REFRESH
     import time
 
@@ -650,6 +676,7 @@ def _check_addresses(selection: dict[str, str] | None, *, why, recheck, should_s
         catalog=catalog,
         previous=previous,
         relays=relays,
+        accused=accused,
         probe=_probe,
         resolve=lambda host, ipv6: [] if cancelled() else _fresh_addresses(host, ipv6),
         profile_resolve=lambda profile, host, ipv6: None if cancelled() else profile_dns.ask_profile(profile, host, ipv6),

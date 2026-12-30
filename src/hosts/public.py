@@ -66,9 +66,9 @@ __all__ = [
 ]
 
 # Страница Hosts: снимок, черновик и весь файл (перенесено из zapret).
-from hosts.commands import apply_hosts_draft, load_hosts_text, load_page_snapshot, save_hosts_text  # noqa: E402
+from hosts.commands import apply_hosts_changes, apply_hosts_draft, load_hosts_text, load_page_snapshot, save_hosts_text  # noqa: E402
 from hosts.state import HostsApplyResult, HostsFileText  # noqa: E402
-__all__ = [*__all__, 'apply_hosts_draft', 'load_hosts_text', 'load_page_snapshot', 'save_hosts_text', 'HostsApplyResult', 'HostsFileText']
+__all__ = [*__all__, 'apply_hosts_changes', 'apply_hosts_draft', 'load_hosts_text', 'load_page_snapshot', 'save_hosts_text', 'HostsApplyResult', 'HostsFileText']
 
 # Главный сайт сервиса из каталога — для проверки профилей (фасад hosts).
 from hosts.proxy_domains import get_service_main_domains  # noqa: E402

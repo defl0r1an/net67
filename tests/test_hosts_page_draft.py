@@ -348,9 +348,15 @@ class HostsPageTests(unittest.TestCase):
             self.write_callbacks.append(kwargs)
             worker_factory = kwargs["worker_factory"]
             captured = {}
-            page._hosts.create_apply_worker = lambda request_id, selection, adobe, parent=None: captured.update(
-                selection=dict(selection), adobe=adobe
-            )
+            def capture(request_id, changes, adobe, parent=None, *, clear=False):
+                selection = {} if clear else {e.name: e.current for e in page._snapshot.services if e.current}
+                for name, profile in changes.items():
+                    if profile is None:
+                        selection.pop(name, None)
+                    else:
+                        selection[name] = profile
+                captured.update(selection=selection, adobe=adobe)
+            page._hosts.create_apply_worker = capture
             worker_factory(len(self.write_callbacks))
             self.writes.append(captured)
             return True
@@ -415,6 +421,31 @@ class HostsPageTests(unittest.TestCase):
         self._finish_write(page, snapshot=_manual_snapshot(block_lines=("4.4.4.4 direct.example",), direct="hosts"))
         self.assertEqual(len(self.writes), 2)
         self.assertEqual(self.writes[1]["selection"], {"Direct": "hosts", "Alpha": "p1", "Beta": "p1"})
+
+    def test_same_tile_can_be_turned_back_off_before_the_first_write_finishes(self) -> None:
+        page = self._page(_manual_snapshot())
+        page._on_tile_activated("Direct")
+        page._on_tile_activated("Direct")
+        self.assertEqual(len(self.writes), 1)
+        self._finish_write(page, snapshot=_manual_snapshot(block_lines=("4.4.4.4 direct.example",), direct="hosts"))
+        self.assertEqual(self.writes[1], {"selection": {}, "adobe": None})
+        self._finish_write(page, snapshot=_manual_snapshot())
+        self.assertIsNone(page._draft.value("Direct"))
+        self.assertFalse(page._draft.has_user_changes())
+
+    def test_change_is_merged_with_another_pages_choice_under_the_write_lock(self) -> None:
+        from hosts import commands
+
+        with (
+            patch.object(commands, "load_page_snapshot", return_value=_manual_snapshot(alpha="p1", beta="p1")),
+            patch.object(commands, "_apply_hosts_draft_locked") as write,
+        ):
+            commands.apply_hosts_changes({"Alpha": "p2"})
+            write.assert_called_once_with({"Alpha": "p2", "Beta": "p1"}, None)
+            commands.apply_hosts_changes({"Alpha": None})
+            write.assert_called_with({"Beta": "p1"}, None)
+            commands.apply_hosts_changes({}, clear=True)
+            write.assert_called_with({}, None)
 
     def test_failed_write_returns_tiles_to_file_state(self) -> None:
         page = self._page(_manual_snapshot())

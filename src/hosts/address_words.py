@@ -5,6 +5,8 @@ def describe_address_check(report) -> str:
     if report is None or not report.network:
         return ""
     parts: list[str] = []
+    if getattr(report, "deferred", 0):
+        parts.append(f"Не успели проверить часть сервисов ({report.deferred}). У них оставлены прежние адреса.")
     if report.added:
         parts.append("Взяты свежие адреса: " + ", ".join(_short(name) for name in report.added) + ".")
     if getattr(report, "released", ()):

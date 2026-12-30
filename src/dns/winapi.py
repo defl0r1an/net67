@@ -10,7 +10,7 @@
   «фильтр», «есть разъём».
 - Где интернет: GetBestInterfaceEx до публичного адреса (IPv4 и IPv6).
 - DNS адаптера: GetInterfaceDnsSettings / SetInterfaceDnsSettings
-  (Windows 10 2004+); DoH — через DNS_INTERFACE_SETTINGS3 (Windows 11).
+  (Windows 10 2004+, на старых системах — реестр и netsh), DoH — через DNS_INTERFACE_SETTINGS3 (Windows 11).
 - Кэш: DnsFlushResolverCache.
 
 Библиотеки Windows подгружаются лениво, поэтому модуль импортируется и на
@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 
 ERROR_SUCCESS = 0
+ERROR_FILE_NOT_FOUND = 2
 ERROR_BUFFER_OVERFLOW = 111
 
 AF_UNSPEC = 0
@@ -403,14 +404,30 @@ def is_doh_supported() -> bool:
     return windows_build() >= DOH_MIN_BUILD
 
 
+def _index_of(guid: str, *, ipv6: bool) -> int:
+    wanted = guid_to_string(guid_from_string(guid))
+    for item in list_interfaces():
+        if item.guid.upper() == wanted:
+            return int(item.ipv6_index if ipv6 else item.index)
+    return 0
+
+
 def read_static_dns(guid: str) -> StaticDns:
     """DNS, заданные на адаптере вручную (IPv4 и IPv6)."""
+    if getattr(_iphlpapi(), "GetInterfaceDnsSettings", None) is None:
+        from dns import winapi_legacy
+
+        return winapi_legacy.read_static_dns(guid_to_string(guid_from_string(guid)))
     values: list[tuple[str, ...]] = []
     for flags in (0, DNS_SETTING_IPV6):
         settings = DNS_INTERFACE_SETTINGS()
         settings.Version = DNS_INTERFACE_SETTINGS_VERSION1
         settings.Flags = flags
         result = int(_iphlpapi().GetInterfaceDnsSettings(guid_from_string(guid), byref(settings)))
+        if result == ERROR_FILE_NOT_FOUND and flags & DNS_SETTING_IPV6:
+            # При отключённом IPv6 его ветки в реестре нет. Настройки IPv4 остаются действительными.
+            values.append(())
+            continue
         if result != ERROR_SUCCESS:
             raise DnsWinApiError(_error_text("GetInterfaceDnsSettings", result))
         try:
@@ -428,6 +445,11 @@ def write_dns(guid: str, servers: list[str] | tuple[str, ...], *, ipv6: bool, do
     а при недоступности DoH откатится на обычный DNS.
     """
     servers = tuple(dict.fromkeys(str(item).strip() for item in servers if str(item or "").strip()))
+    if getattr(_iphlpapi(), "SetInterfaceDnsSettings", None) is None:
+        from dns import winapi_legacy
+
+        winapi_legacy.write_dns(_index_of(guid, ipv6=ipv6), servers, ipv6=ipv6)
+        return
     flags = DNS_SETTING_NAMESERVER | (DNS_SETTING_IPV6 if ipv6 else 0)
     keep_alive: list[object] = []
     if doh_templates is not None:

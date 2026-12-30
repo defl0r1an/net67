@@ -22,6 +22,7 @@ hosts старые адреса, и сервис не открывается, х
 from __future__ import annotations
 
 import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import time
 from urllib.parse import urlsplit
 
@@ -40,6 +41,11 @@ TIMEOUT_S = 3.0
 HOST_CACHE_S = 3600.0
 _host_cache: dict[str, tuple[float, list[str]]] = {}
 _host_lock = threading.Lock()
+SERVER_KEPT_S = 60.0
+HEAD_START_S = 0.15
+_finding = {key: threading.Lock() for key in (*PROFILE_SERVERS, "zapret_dns")}
+# Храним только узел профиля, без ответов про сайты пользователя.
+_found: dict[str, tuple[float, tuple, str]] = {}
 
 
 def _doh_host_addresses(tls_host: str) -> list[str]:
@@ -51,7 +57,7 @@ def _doh_host_addresses(tls_host: str) -> list[str]:
     now = time.monotonic()
     with _host_lock:
         cached = _host_cache.get(tls_host)
-        if cached is not None and now - cached[0] < HOST_CACHE_S:
+        if cached is not None and now - cached[0] < (HOST_CACHE_S if cached[1] else SERVER_KEPT_S):
             return list(cached[1])
     from utils.dns_reference import reference_ask
     from utils.dns_wire import TYPE_A
@@ -92,36 +98,96 @@ def _server(profile_id: str) -> tuple[list[str], str, int, str] | None:
     return None
 
 
+def _first_to_answer(question, listed, own_addresses):
+    """У адреса из зашифрованного DNS есть фора. Молчащий узел не задерживает остальные."""
+    pool = ThreadPoolExecutor(max_workers=min(6, len(listed) + 3), thread_name_prefix="hosts-profile")
+    waiting = {}
+    tried = set()
+
+    def submit(addresses):
+        for address in addresses:
+            if address and address not in tried:
+                tried.add(address)
+                waiting[pool.submit(question, address)] = address
+
+    try:
+        # Поиск самого DoH может быть медленным. Запасной адрес тоже обязан пройти TLS с именем сервера.
+        own = pool.submit(own_addresses)
+        waiting[own] = ""
+        deadline = time.monotonic() + HEAD_START_S
+        while waiting or listed:
+            remaining = deadline - time.monotonic()
+            if listed and (remaining <= 0 or not waiting):
+                submit(listed)
+                listed = ()
+            if not waiting:
+                break
+            done, _ = wait(waiting, timeout=remaining if listed else None, return_when=FIRST_COMPLETED)
+            for future in done:
+                address = waiting.pop(future)
+                try:
+                    result = future.result()
+                except Exception:
+                    continue
+                if future is own:
+                    submit(result or ())
+                elif result is not None:
+                    return address, result
+        return "", None
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def ask_profile(
     profile_id: str, host: str, want_ipv6: bool = False, *, query=None, host_addresses=None
 ) -> list[str] | None:
-    """Адреса имени, которые сейчас отдаёт сервер профиля. None — сервера нет или он не ответил.
-
-    Сначала пробуются адреса имени DoH, потом адреса сервера из списка — по
-    очереди, пока один не ответит. Пустой список — сервер ответил, но адресов у
-    имени нет. ``query`` и ``host_addresses`` — подмена сети для тестов.
-    """
+    """None — ответа нет. Пустой список — сервер ответил, но адресов у имени нет."""
     from utils.dns_wire import TYPE_A, TYPE_AAAA, query_doh
 
     server = _server(profile_id)
     if server is None:
         return None
     listed, tls_host, port, path = server
-    own = (host_addresses or _doh_host_addresses)(tls_host)
-    addresses = list(dict.fromkeys([*own, *listed]))
     ask = query or query_doh
-    found: list[str] = []
-    for rtype in (TYPE_A, TYPE_AAAA) if want_ipv6 else (TYPE_A,):
-        for address in addresses:
-            try:
-                result = ask(address, host, rtype, tls_host=tls_host, port=port, path=path, timeout_s=TIMEOUT_S)
-            except Exception:
-                continue
-            if result.answered:
-                found.extend(str(value).strip().lower() for value in result.values(rtype))
-                break
-        else:
-            if rtype == TYPE_A:
-                # Сервер не ответил ни по одному адресу: свежих данных нет — остаётся то, что известно.
-                return None
-    return list(dict.fromkeys(found))
+    resolve = host_addresses or _doh_host_addresses
+    key = (tuple(listed), tls_host, port, path, ask, resolve)
+
+    def question(address: str, rtype: int = TYPE_A):
+        try:
+            answer = ask(address, host, rtype, tls_host=tls_host, port=port, path=path, timeout_s=TIMEOUT_S)
+            return answer if answer.answered else None
+        except Exception:
+            return None
+
+    def choose(previous=None):
+        # Только один поток ищет доступный узел. Следующие имена идут к нему параллельно.
+        with _finding[profile_id]:
+            cached = _found.get(profile_id)
+            if (cached is not None and cached is not previous and cached[1] == key
+                    and time.monotonic() - cached[0] < SERVER_KEPT_S):
+                return cached, None
+            address, result = _first_to_answer(question, listed, lambda: resolve(tls_host))
+            entry = (time.monotonic(), key, address)
+            _found[profile_id] = entry
+            return entry, result
+
+    entry, answer = choose()
+    if not entry[2]:
+        return None
+    if answer is None:
+        answer = question(entry[2])
+        if answer is None:
+            # Если сервер пропал в середине проверки, один поток повторно ищет запасной адрес.
+            entry, answer = choose(previous=entry)
+            if answer is None and entry[2]:
+                answer = question(entry[2])
+    if answer is None:
+        return None
+    values = list(answer.values(TYPE_A))
+    if want_ipv6:
+        extra = question(entry[2], TYPE_AAAA)
+        if extra is None:
+            extra = question(entry[2], TYPE_AAAA)
+        if extra is not None:
+            values.extend(extra.values(TYPE_AAAA))
+    return list(dict.fromkeys(str(value).strip().lower() for value in values))

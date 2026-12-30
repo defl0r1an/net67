@@ -295,7 +295,9 @@ class LocalProxyTests(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertLess(self.system.slept, 1.0)
         # Строки журнала движка попадают в сообщение: по ним видно, почему.
-        self.assertIn("lying resolver", result.message)
+        self.assertTrue(result.no_server)
+        self.assertIn("сервер отвечает не так", result.message)
+        self.assertNotIn("lying resolver", result.message)
         self.assertEqual(self.system.state, "")
 
     def test_old_no_server_lines_of_a_previous_run_do_not_stop_a_good_start(self) -> None:

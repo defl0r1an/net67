@@ -529,8 +529,19 @@ def safe_read_hosts_file():
         log(f"Критическая ошибка при чтении файла hosts: {e}", "❌ ERROR")
         return None
 
+@_serialized_hosts_edit
 def safe_write_hosts_file(content):
-    """Безопасно записывает файл hosts с правильной кодировкой"""
+    """При выходе из программы открытый на перезапись файл нельзя оставить обрезанным."""
+    from utils.unbroken import ProgramCloses, unbroken
+
+    try:
+        with unbroken("запись hosts"):
+            return _write_hosts_content(content)
+    except ProgramCloses:
+        return False
+
+
+def _write_hosts_content(content):
     try:
         # Защиту «только чтение» сами не снимаем. Её ставят нарочно — человек
         # или антивирус, — а страница hosts обещает, что программа её не

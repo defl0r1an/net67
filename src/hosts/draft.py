@@ -110,6 +110,18 @@ class HostsDraft:
         """Что сейчас отличается от файла: (сервис → профиль, Adobe). Копия."""
         return dict(self._overrides), self._adobe
 
+    def settle(self, written: tuple[dict[str, str | None], bool | None]) -> None:
+        """Сохраняет и обратный щелчок, который до записи совпадал со старым снимком."""
+        profiles, adobe = written
+        for name, sent in profiles.items():
+            wanted = self.value(name)
+            if wanted != sent:
+                self._overrides[name] = wanted
+            else:
+                self._overrides.pop(name, None)
+        if adobe is not None:
+            self._adobe = self.adobe if self.adobe != adobe else None
+
     def drop_failed(self, changes: tuple[dict[str, str | None], bool | None]) -> None:
         """Запись этих изменений не удалась: убрать их, кроме тех, что человек успел поменять снова.
 

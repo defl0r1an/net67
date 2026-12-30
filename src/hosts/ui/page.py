@@ -596,12 +596,11 @@ class HostsPage(BasePage):
         self._write_epoch += 1
         # Что уходит этой записью: при отказе убирается только оно.
         self._inflight_changes = draft.pending_changes()
-        selection = draft.selection()
-        adobe = draft.adobe if draft.adobe_changed else None
-        self._recheck_after_write |= self._newly_enabled(selection)
+        changes, adobe = self._inflight_changes
+        self._recheck_after_write |= self._newly_enabled(changes)
         self._render_changes()
         self._apply_runtime.start_qthread_worker(
-            worker_factory=lambda request_id: self._hosts.create_apply_worker(request_id, selection, adobe, self),
+            worker_factory=lambda request_id: self._hosts.create_apply_worker(request_id, changes, adobe, self, clear=force),
             on_loaded=self._on_apply_finished,
             on_failed=self._on_apply_failed,
         )
@@ -628,6 +627,8 @@ class HostsPage(BasePage):
             )
             return
         self._just_written = True
+        if self._draft is not None:
+            self._draft.settle(self._inflight_changes)
         if self._write_denied:
             self._write_denied = False
             self._render_access()
@@ -659,7 +660,7 @@ class HostsPage(BasePage):
 
     # ── умная проверка адресов ───────────────────────────────
 
-    def _newly_enabled(self, selection: dict[str, str]) -> set[str]:
+    def _newly_enabled(self, selection: dict[str, str | None]) -> set[str]:
         """Сервисы, которым эта запись включила профиль или сменила его."""
         snapshot = self._snapshot
         current = {entry.name: entry.current for entry in snapshot.services} if snapshot is not None else {}
@@ -956,7 +957,7 @@ class HostsPage(BasePage):
         block = draft.snapshot.block(BLOCK_NET67)
         self._render_changes()
         # Запись и тогда, когда всё уже выключено: уберутся лишние строки блока.
-        self._commit(force=block is not None)
+        self._commit(force=block is not None or self._applying)
 
     # ── отрисовка ────────────────────────────────────────────
 

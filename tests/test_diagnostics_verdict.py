@@ -37,7 +37,7 @@ from utils.windows_dns_query import DNS_STATUS_NAME_ERROR, DnsAnswer
 
 DISCORD_REAL = ("162.159.137.232", "162.159.138.232")
 # Адрес прокси разблокирующего DNS (Comss/Xbox DNS и т. п.).
-UNBLOCK_PROXY = ("83.220.169.155",)
+UNBLOCK_PROXY = ("193.233.112.67",)
 
 
 def _ok(ip: str = DISCORD_REAL[0], **extra) -> ProbeResult:
@@ -328,7 +328,7 @@ class _Net:
             patch.object(net_access, "hosts_file_ipv4", side_effect=lambda _host: self.hosts),
             # Чужой сертификат читается отдельным соединением — в сценариях движка сети нет.
             patch.object(engine.cert_owner, "collect", side_effect=self._cert),
-            patch.object(net_access, "system_dns_servers", return_value=("83.220.169.155",)),
+            patch.object(net_access, "system_dns_servers", return_value=("193.233.112.67",)),
             patch.object(sections, "zapret_status", return_value=(True, "✅ net67 запущен")),
             # Список реестра РКН качается из сети и лежит на диске: в сценариях движка его нет.
             patch.object(sections, "start_registry", return_value=lambda _seconds, _cancel: self.registry),
@@ -374,7 +374,7 @@ class EngineScenarioTests(unittest.TestCase):
 
         self.assertFalse(result["summary"]["dns_poisoning_detected"])
         self.assertNotIn("Обнаружена DNS подмена", text)
-        self.assertIn("Comss DNS", text)
+        self.assertIn("GeoHide", text)
         self.assertIn("сам меняет адреса", text)
 
     def test_dns_that_answers_nxdomain_only_sometimes_is_still_spoofing(self) -> None:

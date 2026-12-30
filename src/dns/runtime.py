@@ -22,6 +22,7 @@ from log.log import log
 
 _warmed_state: DnsState | None = None
 _warmed_lock = RLock()
+_unread: dict[str, str] = {}
 
 
 # ── состояние ─────────────────────────────────────────────────────────────
@@ -38,7 +39,16 @@ def load_state() -> DnsState:
         try:
             static[interface.guid] = winapi.read_static_dns(interface.guid)
         except winapi.DnsWinApiError as exc:
-            log(f"DNS: не удалось прочитать DNS адаптера «{interface.name}»: {exc}", "WARNING")
+            with _warmed_lock:
+                changed = _unread.get(interface.guid) != str(exc)
+                _unread[interface.guid] = str(exc)
+            if changed:
+                log(f"DNS: не удалось прочитать DNS адаптера «{interface.name}»: {exc}", "WARNING")
+        else:
+            with _warmed_lock:
+                recovered = _unread.pop(interface.guid, None) is not None
+            if recovered:
+                log(f"DNS: настройки адаптера «{interface.name}» снова доступны", "INFO")
     from dns.line_check import load_line_check
 
     return DnsState(
@@ -134,20 +144,27 @@ def apply_dns(guids: list[str], ipv4: list[str], ipv6: list[str]) -> DnsCommandR
     reach = check_servers(list(ipv4 or []), list(ipv6 or []), templates) if any(guid in names for guid in guids) else None
     if reach is not None and reach.blocked:
         return DnsCommandResult(success=False, message=reach.blocked, total_count=len(guids))
-    errors: list[str] = []
-    for guid in guids:
-        if guid not in names:
-            errors.append(f"адаптер {guid} не найден — он отключён или удалён")
-            continue
-        try:
-            with timed_step(f"запись DNS адаптеру «{names[guid]}»"):
-                winapi.write_dns(guid, ipv4, ipv6=False, doh_templates=templates)
-                winapi.write_dns(guid, ipv6, ipv6=True, doh_templates=templates)
-        except (winapi.DnsWinApiError, ValueError) as exc:
-            errors.append(f"«{names[guid]}»: {exc}")
-    if len(errors) < len(guids):
-        with timed_step("очистка кэша DNS"):
-            winapi.flush_resolver_cache()
+    from utils.unbroken import ProgramCloses, unbroken
+
+    try:
+        # Пара IPv4/IPv6 должна записаться целиком, даже если в этот момент закрывают окно.
+        with unbroken("запись DNS"):
+            errors: list[str] = []
+            for guid in guids:
+                if guid not in names:
+                    errors.append(f"адаптер {guid} не найден — он отключён или удалён")
+                    continue
+                try:
+                    with timed_step(f"запись DNS адаптеру «{names[guid]}»"):
+                        winapi.write_dns(guid, ipv4, ipv6=False, doh_templates=templates)
+                        winapi.write_dns(guid, ipv6, ipv6=True, doh_templates=templates)
+                except (winapi.DnsWinApiError, ValueError) as exc:
+                    errors.append(f"«{names[guid]}»: {exc}")
+            if len(errors) < len(guids):
+                with timed_step("очистка кэша DNS"):
+                    winapi.flush_resolver_cache()
+    except ProgramCloses as exc:
+        return DnsCommandResult(success=False, message=str(exc), total_count=len(guids))
     message = "; ".join(errors)
     if message:
         log(f"DNS: {message}", "WARNING")
@@ -225,7 +242,8 @@ def start_local_proxy(mode: str, *, upstreams=(), server_name: str = "") -> DnsC
 
     result = local_proxy.start(mode, upstreams=tuple(upstreams), server_name=server_name)
     if not result.success:
-        log(f"DNS: шифрованный DNS ({mode}) не запущен: {result.message}", "WARNING")
+        level = "INFO" if getattr(result, "no_server", False) else "WARNING"
+        log(f"DNS: шифрованный DNS ({mode}) не запущен: {result.message}", level)
     return DnsCommandResult(success=result.success, message=result.message, listen_ipv6=result.listen_ipv6)
 
 

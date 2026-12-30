@@ -28,7 +28,6 @@ import http.client
 import os
 import socket
 import struct
-import threading
 import time
 from dataclasses import dataclass
 from ipaddress import ip_address
@@ -477,35 +476,13 @@ def query_tcp(
         _close(sock, cancel)
 
 
-_tls_contexts: dict[tuple[str, ...], object] = {}
-_tls_context_lock = threading.Lock()
-# Часть серверов DoH отвечает только по HTTP/2, поэтому клиент предлагает оба.
 _DOH_ALPN = ("h2", "http/1.1")
 
 
 def _client_tls_context(alpn: tuple[str, ...] = ()):
-    """Контекст с проверкой сертификата: один на процесс, корневые — из certifi.
+    from utils.tls_context import client_context
 
-    Создаётся под замком: загрузка хранилища сертификатов Windows занимает
-    заметное время, и десятки потоков, начавших проверку разом, иначе делали
-    бы её каждый сам.
-    """
-    with _tls_context_lock:
-        context = _tls_contexts.get(alpn)
-        if context is None:
-            import ssl
-
-            context = ssl.create_default_context()
-            try:
-                import certifi
-
-                context.load_verify_locations(certifi.where())
-            except Exception:
-                pass
-            if alpn:
-                context.set_alpn_protocols(list(alpn))
-            _tls_contexts[alpn] = context
-        return context
+    return client_context(alpn, include_certifi=True)
 
 
 def _connect_tls(

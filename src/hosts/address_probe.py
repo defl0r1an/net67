@@ -28,12 +28,20 @@ import threading
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
-__all__ = ["ALIVE", "DEAD", "UNKNOWN", "Probe", "RelayMeasurements", "check_address", "sweep"]
+from utils.tls_context import client_context
+
+__all__ = ["ALIVE", "DEAD", "UNKNOWN", "PORT_CLOSED", "NO_ANSWER", "NOT_CONNECTED", "NO_HELLO", "Probe", "RelayMeasurements", "check_address", "sweep"]
 
 ALIVE = "alive"
 DEAD = "dead"
 UNKNOWN = "unknown"
+PORT_CLOSED = "порт закрыт"
+NO_ANSWER = "не отвечает"
+NOT_CONNECTED = (PORT_CLOSED, NO_ANSWER)
+NO_HELLO = "на приветствие нет ответа"
+_PICTURE_SERVERS = ("sffe", "fife")
 
 PORT = 443
 CONNECT_TIMEOUT_S = 2.5
@@ -65,19 +73,6 @@ class Probe:
     # Адрес с потерями работает, но хуже: страницы грузятся рывками.
     lost: int = 0
     samples: int = 0
-
-
-_context_lock = threading.Lock()
-_context: ssl.SSLContext | None = None
-
-
-def _verified_context() -> ssl.SSLContext:
-    """Один на всех клиент с проверкой сертификата: в Windows его создание читает хранилище сертификатов."""
-    global _context
-    with _context_lock:
-        if _context is None:
-            _context = ssl.create_default_context()
-        return _context
 
 
 def _connect(ip: str, timeout_s: float = CONNECT_TIMEOUT_S) -> tuple[socket.socket | None, str]:
@@ -127,7 +122,8 @@ def _base(name: str) -> str:
 
 
 def _serves(host: str, head: bytes) -> bool:
-    """Ответ сервера на запрос с именем сервиса: страница или переход внутри того же семейства имён."""
+    """Ответ сервера на запрос с именем сервиса: страница, переход внутри того же семейства имён или
+    ответ сервера картинок, который главной страницы не имеет."""
     lines = head.decode("latin-1", "replace").split("\r\n")
     parts = lines[0].split(" ")
     if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
@@ -135,13 +131,23 @@ def _serves(host: str, head: bytes) -> bool:
     status = int(parts[1])
     if 200 <= status < 300:
         return True
+    if status in (400, 404):
+        server = next((line.split(":", 1)[1].strip() for line in lines[1:] if line.lower().startswith("server:")), "")
+        return server.lower() in _PICTURE_SERVERS
     if not 300 <= status < 400:
         return False
     location = next((line.split(":", 1)[1].strip() for line in lines[1:] if line.lower().startswith("location:")), "")
-    if not location.lower().startswith(("http://", "https://")):
-        # Переход без полного адреса остаётся на том же имени.
-        return True
-    target = location.split("//", 1)[1].split("/", 1)[0].split(":", 1)[0]
+    if not location:
+        return False
+    try:
+        redirect = urlsplit(location)
+        target = redirect.hostname
+    except ValueError:
+        return False
+    if redirect.scheme and redirect.scheme.casefold() not in ("http", "https"):
+        return False
+    if target is None:
+        return not redirect.scheme and not location.startswith("//")
     return _base(target) == _base(host)
 
 
@@ -198,12 +204,12 @@ def check_address(ip: str, host: str, *, front: str = "", measurements: RelayMea
         started = time.perf_counter()
         sock, outcome = _connect(ip)
     if sock is None:
-        return Probe(DEAD, reason="порт закрыт" if outcome == "refused" else "не отвечает")
+        return Probe(DEAD, reason=PORT_CLOSED if outcome == "refused" else NO_ANSWER)
     connect_ms = (time.perf_counter() - started) * 1000.0
     hello_name = front or host
     try:
         sock.settimeout(HELLO_TIMEOUT_S)
-        with _verified_context().wrap_socket(sock, server_hostname=hello_name) as tls:
+        with client_context().wrap_socket(sock, server_hostname=hello_name) as tls:
             if not front:
                 # Сертификат проверен для самого имени сервиса: адрес его и отдаёт.
                 return _alive(ip, (time.perf_counter() - started) * 1000.0, connect_ms, measurements)
@@ -221,7 +227,7 @@ def check_address(ip: str, host: str, *, front: str = "", measurements: RelayMea
         return Probe(DEAD, reason="чужой сертификат")
     except (socket.timeout, TimeoutError, ssl.SSLError, OSError):
         # Соединение есть, а приветствие не прошло: так выглядит и фильтр по имени, и молчащий посредник.
-        return Probe(UNKNOWN, reason="на приветствие нет ответа")
+        return Probe(UNKNOWN, reason=NO_HELLO)
     finally:
         try:
             sock.close()

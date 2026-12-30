@@ -188,6 +188,39 @@ class RunningThreadDiscoveryTests(unittest.TestCase):
             self.assertTrue(thread.wait(5000))
 
 
+class UnbrokenChangeTests(unittest.TestCase):
+    """22.0.1.108: a self-update closed the program a second after the DNS of two adapters began to change."""
+
+    def setUp(self) -> None:
+        from utils import unbroken
+
+        self.unbroken = unbroken
+        self.addCleanup(setattr, unbroken, "_closed", False)
+
+    def test_the_exit_waits_for_a_change_that_goes_and_lets_no_new_one_begin(self) -> None:
+        began, ended = threading.Event(), []
+
+        def _write() -> None:
+            with self.unbroken.unbroken("запись DNS"):
+                began.set()
+                threading.Event().wait(0.2)
+                ended.append("whole")
+
+        writer = threading.Thread(target=_write)
+        writer.start()
+        self.assertTrue(began.wait(5))
+        cut, waited = self.unbroken.close(5)
+        self.assertEqual((cut, ended), ([], ["whole"]))
+        self.assertGreater(waited, 0.05)
+        writer.join(5)
+        with self.assertRaises(self.unbroken.ProgramCloses), self.unbroken.unbroken("запись DNS"):
+            self.fail("запись началась после запроса на выход")
+
+    def test_the_exit_does_not_wait_for_ever(self) -> None:
+        with self.unbroken.unbroken("запись DNS"):
+            self.assertEqual(self.unbroken.close(0.05)[0], ["запись DNS"])
+
+
 class _HardExit(Exception):
     """Вместо настоящего os._exit в тестах порядка."""
 
@@ -211,7 +244,8 @@ class FinishProcessTests(unittest.TestCase):
 
         with (
             patch.object(process_exit, "stop_running_qt_threads", side_effect=_record("qt threads", unfinished)),
-            patch.object(process_exit.threading, "_shutdown", side_effect=_record("python threads")),
+            patch.object(process_exit.unbroken, "close", side_effect=_record("writes", ([], 0.0))),
+            patch.object(process_exit, "wait_for_python_threads", side_effect=_record("python threads", [])),
             patch("settings.store.close_settings_database", side_effect=_record("settings database")),
             patch.object(process_exit, "unregister_pyqt_exit_cleanup", side_effect=_record("pyqt cleanup off", True)),
             patch.object(process_exit.atexit, "_run_exitfuncs", side_effect=_record("atexit")),
@@ -230,6 +264,7 @@ class FinishProcessTests(unittest.TestCase):
         self.assertEqual(
             calls,
             [
+                "writes",
                 "qt threads",
                 "python threads",
                 "settings database",

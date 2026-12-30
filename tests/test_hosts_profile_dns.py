@@ -14,6 +14,52 @@ def _answer(values=(), answered=True):
 
 
 class ProfileDnsTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        self.start_patch = patch.object(profile_dns, "_found", {})
+        self.start_patch.start()
+        self.addCleanup(self.start_patch.stop)
+
+    def test_one_search_per_silent_provider_even_during_a_parallel_refresh(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import Mock, patch
+        query = Mock(return_value=_answer(answered=False))
+        dns = Mock(return_value=["1.1.1.1"])
+
+        def lookup(n):
+            return profile_dns.ask_profile("zapret_dns", f"site{n}.example", query=query, host_addresses=dns)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            self.assertEqual(list(pool.map(lookup, range(55))), [None] * 55)
+        self.assertEqual(query.call_count, 1)
+        self.assertEqual(dns.call_count, 1)
+        query.return_value = _answer(["9.9.9.9"])
+        with patch.object(profile_dns, "SERVER_KEPT_S", -1):
+            self.assertEqual(lookup(56), ["9.9.9.9"])
+        self.assertEqual(query.call_count, 2)
+
+    def test_endpoint_cache_never_shares_name_answers_and_handles_endpoint_loss(self):
+        addresses = ["1.1.1.1"]
+        calls = []
+
+        def dns(_name):
+            return list(addresses)
+
+        def query(address, host, rtype, **kwargs):
+            calls.append((address, host))
+            if address not in addresses:
+                raise TimeoutError
+            return _answer([address] if host != "empty.example" else [])
+
+        def lookup(host):
+            return profile_dns.ask_profile("zapret_dns", host, query=query, host_addresses=dns)
+
+        self.assertEqual(lookup("first.example"), ["1.1.1.1"])
+        self.assertEqual(lookup("empty.example"), [])
+        addresses[:] = ["8.8.8.8"]
+        self.assertEqual(lookup("other.example"), ["8.8.8.8"])
+        self.assertEqual(len(calls), 4)
+
     def test_every_profile_server_is_in_the_dns_list_with_a_doh_template(self) -> None:
         for profile_id in profile_dns.PROFILE_SERVERS:
             with self.subTest(profile=profile_id):

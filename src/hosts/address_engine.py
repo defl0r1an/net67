@@ -64,13 +64,14 @@ hosts и сверка при запуске. Сеть сюда приходит 
 from __future__ import annotations
 
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable, Collection
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from hosts.address_probe import ALIVE, DEAD, UNKNOWN, Probe
+from hosts.address_probe import ALIVE, DEAD, UNKNOWN, NOT_CONNECTED, Probe
 from hosts.engine_verdicts import is_condemned
 from hosts.address_scan import neighbours
 from hosts.catalog_overlay import LEFT_OUT, clean_overlay
@@ -80,6 +81,11 @@ from utils.probe_gate import Why, may_search
 __all__ = ["PASSPORTS", "EngineReport", "Passport", "check_selection"]
 
 MAX_WORKERS = 24
+SERVER_SILENT_AFTER = 12
+ASK_BUDGET_S = 12.0
+PROBE_BUDGET_S = 15.0
+SILENT_AFTER = 3
+_DEFERRED = "проверка отложена"
 # Сколько проб сразу идёт на один адрес. У сервиса бывает два десятка имён на одном адресе;
 # на стенде 2026-10-13 восемнадцать приветствий разом сервер растянул на четыре секунды, а одно
 # не дождалось ответа — и рабочий адрес выглядел сомнительным.
@@ -144,6 +150,7 @@ class EngineReport:
     # Сервисы, у которых DNS-сервер профиля больше не ведёт имя через посредника: имя ушло из hosts.
     released: tuple[str, ...] = ()
     checked_at: str = ""
+    deferred: int = 0
 
 
 def _is_v6(address: str) -> bool:
@@ -250,6 +257,7 @@ def check_selection(
     why: Why,
     relays: Collection[str] = (),
     recheck: Collection[str] | None = None,
+    accused: str = "",
     sweep: Callable[[list[str]], dict[str, float]] | None = None,
     profile_resolve: Callable[[str, str, bool], list[str] | None] | None = None,
     now: Callable[[], datetime] = datetime.now,
@@ -297,6 +305,12 @@ def check_selection(
     strict = why == Why.USER
     fresh_relays, released = _ask_profile_servers(plans, profile_resolve, relay_set, ipv6)
 
+    def _watched(plan: _Plan, address: str) -> bool:
+        # Сигнал относится только к выбранному сервису. Другие сервисы на этом же VPS живут независимо.
+        return plan.profile_id != HOSTS_PROFILE_ID and (
+            address == accused or (plan.service_id, plan.profile_id, address) in relay_before
+        )
+
     def _checked(plan: _Plan, addresses: list[str], address: str) -> bool:
         """Проверять ли адрес. Без паспорта — только там, где есть из чего выбирать первого."""
         if _is_v6(address) and not ipv6:
@@ -306,7 +320,7 @@ def check_selection(
                 # Профиль DNS: посредник проверяется всегда, и у имени с одним посредником тоже — мёртвый
                 # единственный посредник ломает имя совсем (Spotify у владельца 2026-12-18: все имена на одном
                 # 217.60.179.6, тот не отвечал, open.spotify.com висел 12 с). Адреса сайтов не проверяются.
-                return address in relay_set
+                return address in relay_set or _watched(plan, address)
             rivals = [other for other in addresses if _is_v6(other) == _is_v6(address)]
             if len(rivals) < 2:
                 return False
@@ -382,6 +396,17 @@ def check_selection(
                 if _checked(plan, addresses, address):
                     plan.add_probe(units, host, address)
     verdicts = _probe_all(units, probe, plans=plans)
+    # Пропущенная проба не подтверждает ни отказ, ни восстановление адреса.
+    deferred = {key[:2] for key, result in verdicts.items() if result.reason == _DEFERRED}
+    if deferred:
+        for service_id, profile_id in deferred:
+            kept = before["services"].get(service_id, {}).get(profile_id) if same_catalog else None
+            if kept:
+                carried[service_id, profile_id] = [list(row) for row in kept]
+        plans = [plan for plan in plans if (plan.service_id, plan.profile_id) not in deferred]
+        verdicts = {key: result for key, result in verdicts.items() if key[:2] not in deferred}
+        if not plans:
+            return None, EngineReport(checked=0, deferred=len(deferred))
     # Есть ли интернет, спрашивается, только когда не ответил вообще никто: отдельная проверка
     # связи стоит секунды, а хоть один ответ (даже «соединился, но молчит») и так всё доказывает.
     if units and not any(found.verdict in (ALIVE, UNKNOWN) for found in verdicts.values()) and not network_ok():
@@ -532,7 +557,7 @@ def check_selection(
                 doomed.extend(
                     address
                     for address in addresses
-                    if address in relay_set
+                    if (address in relay_set or _watched(plan, address))
                     and address not in doomed
                     and (probed := verdicts.get(plan.key(host, address))) is not None
                     and probed.verdict == DEAD
@@ -543,7 +568,11 @@ def check_selection(
                 # «неизвестно» оставляло его в hosts навсегда, Tailscale висел на «Starting…»)
                 for address in addresses:
                     probed = verdicts.get(plan.key(host, address))
-                    if address in relay_set and address not in doomed and probed is not None and probed.verdict == UNKNOWN:
+                    if not (address in relay_set or _watched(plan, address)) or probed is None:
+                        continue
+                    if address in doomed and probed.verdict != ALIVE:
+                        relay_after.add((plan.service_id, plan.profile_id, address))
+                    if address not in doomed and probed.verdict == UNKNOWN:
                         suspect = (plan.service_id, plan.profile_id, address)
                         relay_after.add(suspect)
                         if suspect in relay_before:
@@ -582,8 +611,9 @@ def check_selection(
                 keep=KEEP_PER_FAMILY if full else 0,
                 score=score if full else None,
             )
-            if doomed:
-                dropped.setdefault(plan.service_name, set()).update(doomed)
+            gone = doomed if strict or full or not before_rows else [ip for ip in doomed if ip in before_rows]
+            if gone:
+                dropped.setdefault(plan.service_name, set()).update(gone)
             newly = [address for address in ordered if address not in addresses and address not in before_rows]
             if newly:
                 added.setdefault(plan.service_name, set()).update(newly)
@@ -635,7 +665,8 @@ def check_selection(
     )
     report = EngineReport(
         network=True,
-        checked=len(verdicts),
+        checked=sum(result.reason != _DEFERRED for result in verdicts.values()),
+        deferred=len(deferred),
         changed=after["services"] != (before["services"] if same_catalog else {}),
         dropped={name: tuple(sorted(items)) for name, items in dropped.items()},
         added={name: tuple(sorted(items)) for name, items in added.items()},
@@ -674,13 +705,31 @@ def _ask_profile_servers(
     if not asked:
         return {}, set()
 
+    # Сервер профиля один на все имена. Молчит он на первые вопросы — остальные сотни имён не ждут каждое своего отказа.
+    progress_lock = threading.Lock()
+    talked: set[str] = set()
+    silence: dict[str, int] = {}
+    ask_until = time.monotonic() + ASK_BUDGET_S
+    cut: set[str] = set()  # профили, чей сервер спросили не о всех именах
+
     def _answer(item: tuple[str, str]) -> list[str] | None:
+        profile_id, host = item
+        with progress_lock:
+            if time.monotonic() > ask_until or (
+                profile_id not in talked and silence.get(profile_id, 0) >= SERVER_SILENT_AFTER
+            ):
+                cut.add(profile_id)
+                return None
         try:
-            answer = profile_resolve(item[0], item[1], ipv6)
+            answer = profile_resolve(profile_id, host, ipv6)
         except Exception:
-            return None
+            answer = None
         if answer is None:
+            with progress_lock:
+                silence[profile_id] = silence.get(profile_id, 0) + 1
             return None
+        with progress_lock:
+            talked.add(profile_id)
         # DNS может подставить заглушку, например 127.0.0.1 для всех имён сразу.
         # Такой ответ не доказывает ни смену посредника, ни отказ от него.
         from ipaddress import ip_address
@@ -714,7 +763,8 @@ def _ask_profile_servers(
         usable = [address for address in relays if ipv6 or not _is_v6(address)]
         if usable:
             result[(profile_id, host)] = usable
-        elif not relays:
+        elif not relays and profile_id not in cut:
+            # При неполном опросе новый посредник мог не набрать RELAY_MIN_NAMES имён: убирать по такому ответу нельзя.
             released.add((profile_id, host))
     return result, released
 
@@ -727,9 +777,22 @@ def _probe_batch(
         return {}
     gates = {unit[0]: threading.BoundedSemaphore(MAX_PER_ADDRESS) for unit in units.values()}
 
+    until = time.monotonic() + PROBE_BUDGET_S
+    failures = Counter()
+    connected: set[str] = set()
+    lock = threading.Lock()
+
     def _gated(address: str, host: str, front: str) -> Probe:
         with gates[address]:
+            with lock:
+                if time.monotonic() > until or (address not in connected and failures[address] >= SILENT_AFTER):
+                    return Probe(UNKNOWN, reason=_DEFERRED)
             found = probe(address, host, front)
+            with lock:
+                if found.verdict == DEAD and found.reason in NOT_CONNECTED:
+                    failures[address] += 1
+                else:
+                    connected.add(address)
         if found.verdict == UNKNOWN and is_condemned(address, host):
             # «на приветствие нет ответа» + приговор оркестратора (десятки стратегий без ответа): мёртв
             return Probe(DEAD, reason="оркестратор: ни одна стратегия обхода не получила ответа")
@@ -762,7 +825,7 @@ def _probe_all(
     by_service = {plan.service_id: plan for plan in plans}
     alternatives = {}
     for key, result in verdicts.items():
-        if result.verdict != UNKNOWN or key[0] in answered or unknown[key[3]] > MAX_PER_ADDRESS:
+        if result.verdict != UNKNOWN or result.reason == _DEFERRED or key[0] in answered or unknown[key[3]] > MAX_PER_ADDRESS:
             continue
         address, host, _front = units[key]
         names = by_service[key[0]].alternatives(host, address)

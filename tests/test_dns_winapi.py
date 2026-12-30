@@ -37,6 +37,66 @@ GUID_TEXT = "{553DA581-A1E2-4F9E-BDEF-E3DC2C1CE39F}"
 
 
 class DnsWinApiTests(unittest.TestCase):
+    def test_adapter_without_ipv6_keeps_its_ipv4_dns(self):
+        stored = "1.1.1.1,8.8.8.8"
+
+        class Api:
+            def GetInterfaceDnsSettings(self, guid, ptr):
+                settings = ctypes.cast(ptr, ctypes.POINTER(winapi.DNS_INTERFACE_SETTINGS)).contents
+                if settings.Flags & winapi.DNS_SETTING_IPV6:
+                    return winapi.ERROR_FILE_NOT_FOUND
+                self.keep = ctypes.create_unicode_buffer(stored)
+                settings.NameServer = ctypes.cast(self.keep, ctypes.c_wchar_p)
+                return 0
+
+            def FreeInterfaceDnsSettings(self, settings):
+                pass
+
+        with patch.object(winapi, "_iphlpapi", return_value=Api()):
+            actual = winapi.read_static_dns(GUID_TEXT)
+        self.assertEqual(actual.ipv4, ("1.1.1.1", "8.8.8.8"))
+        self.assertEqual(actual.ipv6, ())
+
+    def test_old_windows_uses_the_adapter_index_and_skips_missing_ipv6(self):
+        from types import SimpleNamespace
+        from dns import winapi_legacy
+
+        adapter = SimpleNamespace(guid=GUID_TEXT, index=3, ipv6_index=0)
+        with (
+            patch.object(winapi, "_iphlpapi", return_value=object()),
+            patch.object(winapi, "list_interfaces", return_value=[adapter]),
+            patch.object(winapi_legacy, "read_name_server", side_effect=["1.1.1.1", ""]),
+            patch.object(winapi_legacy, "write_dns") as write,
+        ):
+            self.assertEqual(winapi.read_static_dns(GUID_TEXT).ipv4, ("1.1.1.1",))
+            winapi.write_dns(GUID_TEXT.lower(), ["8.8.8.8"], ipv6=False)
+            write.assert_called_once_with(3, ("8.8.8.8",), ipv6=False)
+        commands = []
+        winapi_legacy.write_dns(0, (), ipv6=True, run=commands.append)
+        self.assertEqual(commands, [])
+        winapi_legacy.write_dns(3, ("8.8.8.8", "1.1.1.1"), ipv6=False, run=commands.append)
+        self.assertIn("name=3", commands[0])
+        self.assertIn("address=8.8.8.8", commands[0])
+        self.assertIn("index=2", commands[1])
+        with self.assertRaises(winapi.DnsWinApiError):
+            winapi_legacy.write_dns(0, (), ipv6=False, run=commands.append)
+
+    def test_comss_migration_keeps_a_pair_without_replacing_custom_fallbacks(self):
+        from dns.address_migration import plan_dns_server_migration
+        from dns.dns_providers import OUTDATED_DNS_ADDRESS_REPLACEMENTS, find_provider_by_address
+
+        def migrate(values):
+            return plan_dns_server_migration(values, OUTDATED_DNS_ADDRESS_REPLACEMENTS)
+
+        old = "83.220.169.155"
+        primary = "212.109.195.93"
+        secondary = "91.107.124.176"
+        self.assertEqual(migrate([old, primary]), [primary, secondary])
+        self.assertEqual(migrate([old, "8.8.8.8"]), [primary, "8.8.8.8"])
+        self.assertIsNone(migrate([primary, secondary]))
+        self.assertIsNone(find_provider_by_address(old))
+        self.assertEqual(find_provider_by_address(secondary)[:2], ("Безопасные", "Comss DNS"))
+
     def test_structures_match_windows_sdk_sizes(self) -> None:
         # Проверено на Windows x64: sizeof(MIB_IF_ROW2) == 1352 (wchar_t там 2 байта).
         if sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8:

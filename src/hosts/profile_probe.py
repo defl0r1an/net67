@@ -287,18 +287,10 @@ def _status_code(text: str) -> int | None:
     return None
 
 
-_context_lock = threading.Lock()
-_context: ssl.SSLContext | None = None
-
-
 def _default_context() -> ssl.SSLContext:
-    global _context
-    with _context_lock:
-        if _context is None:
-            context = ssl.create_default_context()
-            context.set_alpn_protocols(["http/1.1"])
-            _context = context
-        return _context
+    from utils.tls_context import client_context
+
+    return client_context(("http/1.1",))
 
 
 def rank_profiles(results: Iterable[ProfileProbe]) -> str | None:

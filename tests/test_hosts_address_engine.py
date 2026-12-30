@@ -818,6 +818,53 @@ GEMINI = _catalog(
 OLD_RELAYS = {"5.5.5.1", "5.5.5.2"}
 
 
+class AddressScopeTests(unittest.TestCase):
+    def test_signal_checks_one_plain_ip_and_recovers_it_on_the_next_pass(self):
+        ip = "8.8.8.8"
+        catalog = _catalog(first=("A", "relay", [("a.example", ip)]), other=("B", "relay", [("b.example", ip)]))
+        selection = {"A": "relay", "B": "relay"}
+        called = []
+        overlay, report = engine.check_selection(
+            selection, catalog=catalog, previous=None, resolve=lambda *_: [], network_ok=lambda: True,
+            probe=lambda ip, host, front: called.append(host) or Probe(DEAD), ipv6=False,
+            why=Why.SIGNAL, recheck={"A"}, accused=ip,
+        )
+        self.assertEqual(called, ["a.example"])
+        self.assertEqual(_rows(overlay, "first", "relay"), [("a.example", LEFT_OUT)])
+        self.assertNotIn("other", overlay["services"])
+        self.assertEqual(set(report.dropped), {"A"})
+        recovered, _, asked = _check(catalog, selection, {ip: Probe(ALIVE, 22)}, previous=overlay)
+        self.assertEqual(len(asked), 1)
+        self.assertFalse(recovered["services"])
+
+    def test_expired_budget_does_not_invent_a_verdict(self):
+        ip = "1.1.1.1"
+        catalog = _catalog(feature=("A", "relay", [("a.example", ip)]))
+        with patch.object(engine, "PROBE_BUDGET_S", -1):
+            after, report, asked = _check(catalog, {"A": "relay"}, {ip: Probe(DEAD)}, relays=[ip])
+        self.assertEqual(asked, [])
+        self.assertIsNone(after)
+        self.assertEqual(report.deferred, 1)
+        self.assertEqual(report.checked, 0)
+
+    def test_expired_dns_budget_keeps_the_known_relay(self):
+        ip = "1.1.1.1"
+        catalog = _catalog(feature=("A", "relay", [("a.example", ip)]))
+        with patch.object(engine, "ASK_BUDGET_S", -1):
+            _, report, _ = _check(catalog, {"A": "relay"}, {ip: Probe(ALIVE, 20)},
+                                  relays=[ip], profile_answers={"a.example": []})
+        self.assertFalse(_check.profile_asked)
+        self.assertFalse(report.released)
+        self.assertFalse(report.dropped)
+
+    def test_image_origin_and_redirects(self):
+        serves = probe_module._serves
+        self.assertTrue(serves("i.ytimg.com", b"HTTP/1.1 404 Not Found\r\nServer: sffe\r\n\r\n"))
+        self.assertTrue(serves("yt3.ggpht.com", b"HTTP/1.1 400 Bad request\r\nserver: fife\r\n\r\n"))
+        self.assertFalse(serves("i.ytimg.com", b"HTTP/1.1 404 Not Found\r\nServer: cloud\r\n\r\n"))
+        self.assertFalse(serves("youtube.com", b"HTTP/1.1 302 Found\r\nLocation: //other.example/\r\n\r\n"))
+
+
 class ProfileServerTests(unittest.TestCase):
     """Свежие посредники — у DNS-сервера самого профиля (просьба владельца 2026-11-01:
     «пусть программа сама запрашивает новые — тогда расхождений не будет вообще»)."""
@@ -1063,7 +1110,7 @@ class UnreachableSignalTests(unittest.TestCase):
              patch.object(commands, "refresh_applied_selection") as refresh, \
              patch("utils.probe_gate.user_run_active", return_value=False):
             self.assertTrue(commands.recheck_after_unreachable("103.137.248.145"))
-            checked.assert_called_once_with(why=Why.SIGNAL, recheck={"Twitch"}, fresh=True)
+            checked.assert_called_once_with(why=Why.SIGNAL, recheck={"Twitch"}, fresh=True, accused="103.137.248.145")
             refresh.assert_called_once()
             self.assertFalse(commands.recheck_after_unreachable("9.9.9.9"))
 
@@ -1080,7 +1127,7 @@ class UnreachableSignalTests(unittest.TestCase):
              patch("utils.probe_gate.user_run_active", return_value=False):
             self.assertTrue(commands.recheck_after_unreachable(ip, host="GQL.TWITCH.TV."))
             self.assertFalse(commands.recheck_after_unreachable(ip, host="unrelated.example"))
-            checked.assert_called_once_with(why=Why.SIGNAL, recheck={"Twitch"}, fresh=True)
+            checked.assert_called_once_with(why=Why.SIGNAL, recheck={"Twitch"}, fresh=True, accused="103.137.248.145")
 
 
 class CommandTests(unittest.TestCase):

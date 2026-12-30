@@ -40,6 +40,13 @@ def plan_dns_server_migration(
         if str(old or "").strip()
     }
     current = [str(item).strip() for item in (servers or []) if str(item or "").strip()]
+    # У прежней пары Comss второй адрес теперь основной. Обычная замена оставила бы адаптер без резерва.
+    if current == ["83.220.169.155", "212.109.195.93"] and canonical_replacements.get(current[0]) == current[1]:
+        from dns.dns_providers import find_provider_by_address
+
+        provider = find_provider_by_address(current[1])
+        if provider and provider[1] == "Comss DNS":
+            return list(provider[2]["ipv4"])
     replaced_any = False
     result: list[str] = []
     seen: set[str] = set()
@@ -65,6 +72,7 @@ def migrate_outdated_dns_addresses(replacements: Mapping[str, str] | None = None
     меняются. Возвращает список изменений в виде строк для лога.
     """
     from dns import runtime, winapi
+    from utils.unbroken import ProgramCloses, unbroken
 
     if replacements is None:
         from dns.dns_providers import OUTDATED_DNS_ADDRESS_REPLACEMENTS
@@ -81,7 +89,10 @@ def migrate_outdated_dns_addresses(replacements: Mapping[str, str] | None = None
             family = "IPv6" if ipv6 else "IPv4"
             summary = f"{adapter.name} ({family}): {', '.join(current)} -> {', '.join(new_servers)}"
             try:
-                winapi.write_dns(adapter.guid, new_servers, ipv6=ipv6, doh_templates=templates)
+                with unbroken("замена адресов DNS"):
+                    winapi.write_dns(adapter.guid, new_servers, ipv6=ipv6, doh_templates=templates)
+            except ProgramCloses:
+                return changes
             except winapi.DnsWinApiError as exc:
                 log(f"DNS: не удалось заменить старые адреса провайдера: {summary}: {exc}", "WARNING")
                 continue
