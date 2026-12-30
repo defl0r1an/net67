@@ -87,6 +87,7 @@ class ProfileStrategyVisualTests(unittest.TestCase):
             "fakemultidisorder": "fakemultidisorder",
             "drop": "drop",
             "wssize": "wssize",
+            "wssize_fixer": "wssize",
             "pktmod": "pktmod",
             "dht_dn": "tamper",
             "http_hostcase": "tamper",

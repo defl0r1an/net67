@@ -17,6 +17,7 @@ from blockcheck.config import ISP_REDIRECT_MARKERS  # noqa: E402
 from blockcheck.googlevideo_discovery import _fetch_watch_page  # noqa: E402
 from blockcheck.isp_page_detector import detect_isp_page  # noqa: E402
 from blockcheck.models import TestStatus as BlockcheckStatus  # noqa: E402
+from utils.http_session import SharedTlsAdapter  # noqa: E402
 
 
 class _Response:
@@ -57,6 +58,10 @@ class _Session:
         self.response = response
         self.max_redirects = None
         self.calls: list[tuple[str, dict]] = []
+        self.adapters = {}
+
+    def mount(self, prefix, adapter) -> None:
+        self.adapters[prefix] = adapter
 
     def __enter__(self):
         return self
@@ -91,6 +96,7 @@ class RequestsDependencyBoundaryTests(unittest.TestCase):
             page = _fetch_watch_page("https://youtube.example/watch", 4, lambda: False)
 
         self.assertIn("rr7---sn-user.googlevideo.com", page)
+        self.assertIsInstance(session.adapters["https://"], SharedTlsAdapter)
         self.assertTrue(session.calls[0][1]["stream"])
         self.assertEqual(session.max_redirects, 5)
 

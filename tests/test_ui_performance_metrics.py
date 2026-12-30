@@ -121,6 +121,31 @@ class UiPerformanceMetricsTests(unittest.TestCase):
 
         metric.assert_not_called()
 
+    def test_return_from_tray_measures_only_new_visible_interval_once(self) -> None:
+        from ui.pages.base_page import BasePage
+
+        page = BasePage.__new__(BasePage)
+        page._resolve_page_budget = Mock(return_value=200)
+        page.isVisible = Mock(return_value=True)
+        clock = Mock(return_value=10.0)
+        with patch("ui.pages.base_page._time.perf_counter", clock), patch("ui.pages.base_page.log_page_timing") as metric:
+            page._begin_page_open_metric(PageName.ZAPRET2_PRESET_SETUP, started_at=10.0, first_show=True)
+            clock.return_value = 10.1
+            page._resume_page_open_metric()
+            page.mark_content_ready()
+            clock.return_value = 135.0
+            page.mark_content_ready()
+            page._end_page_open_metric()
+            clock.return_value = 1176.0
+            page._resume_page_open_metric()
+            clock.return_value = 1176.05
+            page.mark_content_ready()
+            page.mark_content_ready()
+
+        self.assertEqual([call.args[1] for call in metric.call_args_list], ["content.ready.first", "content.ready.repeat"])
+        self.assertAlmostEqual(metric.call_args_list[0].args[2], 100.0)
+        self.assertAlmostEqual(metric.call_args_list[1].args[2], 50.0)
+
     def test_base_page_marks_content_ready_after_target_paint_event(self) -> None:
         from ui.pages.base_page import BasePage
 
