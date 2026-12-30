@@ -203,6 +203,23 @@ def test_nameless_tls_failure_does_not_trigger_a_global_check(relay):
     assert not relay.calls and not relay.probes
 
 
+def test_failure_of_one_name_does_not_silence_a_different_service_on_the_same_ip(relay):
+    relay.entries.append("second.example")
+    relay.listener.handle(relay.event)
+    relay.listener.handle({**relay.event, "sni": "SECOND.example."})
+    relay.listener.handle({**relay.event, "host": "second.example"})
+    assert relay.calls == [(relay.ip, relay.host), (relay.ip, "second.example")]
+    assert relay.condemned == relay.calls
+    assert len(relay.probes) == 2
+
+
+def test_ipv6_family_suffix_is_not_passed_to_the_dns_probe(relay):
+    relay.ip = relay.event["ip"] = "2606:4700:4700::1111"
+    relay.listener.handle({**relay.event, "host": relay.host + "#6"})
+    assert relay.calls == [(relay.ip, relay.host)]
+    assert relay.condemned == relay.calls
+
+
 def test_repeated_problem_after_restarting_the_monitor_does_not_queue_another_probe(relay, monkeypatch):
     from orchestra import native_events
 

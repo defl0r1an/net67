@@ -18,9 +18,9 @@ _READ_LIMIT = 256 * 1024
 _LINE_LIMIT = 4096
 _RECHECK_S = 30 * 60
 _SYN_HOLD_S = 120
-# При смене пресета старый поток ещё может ждать ответа. Повторный запуск в этой же установке
-# не должен ставить новую проверку того же адреса в очередь, даже если предыдущая не закончилась.
-_LAST_RECHECK: dict[tuple[Path, str], float] = {}
+# При смене пресета не повторяем ту же проверку. На одном IP могут оставаться
+# другие имена, на которые ещё не было ни одной пробы.
+_LAST_RECHECK: dict[tuple[Path, str, str], float] = {}
 _SAFE_LABEL = re.compile(r"[A-Za-z0-9._+:#/-]{1,253}")
 _DESCRIPTIONS = {
     "lock": "Стратегия закреплена",
@@ -151,9 +151,9 @@ class _RelayFeedback:
         self._folder = folder
         self._broken: dict[str, float] = {}
 
-    def _recent(self, address: str, now: float, *, reserve: bool = False) -> bool:
+    def _recent(self, address: str, host: str, now: float, *, reserve: bool = False) -> bool:
         with STATE_LOCK:
-            key = self._folder, address
+            key = self._folder, address, host
             if now - _LAST_RECHECK.get(key, -1e9) < _RECHECK_S:
                 return True
             if reserve:
@@ -178,7 +178,10 @@ class _RelayFeedback:
         # Данные внутри SYN могли помешать именно этой попытке. Движок уже учёл неудачу стратегии.
         if kind == "unreach" and now - self._broken.get(address, -1e9) < _SYN_HOLD_S:
             return
-        if self._recent(address, now):
+        host = str(event.get("sni") or event.get("host") or "").strip().lower().removesuffix("#6").rstrip(".")
+        if kind == "addr_blocked" and (not host or event.get("pool") != "tls"):
+            return
+        if self._recent(address, host, now):
             return
 
         from hosts import commands, engine_verdicts, proxy_domains, relay_check
@@ -189,16 +192,13 @@ class _RelayFeedback:
         names = commands.names_on_address(address)
         if not names or address not in proxy_domains.get_relay_addresses():
             return
-        host = str(event.get("host") or "").lower().rstrip(".")
-        if kind == "addr_blocked" and (not host or event.get("pool") != "tls"):
-            return
         if host and host not in {name.lower().rstrip(".") for name in names}:
             return
         permit = try_background(HOSTS_ADDRESSES, why=Why.SIGNAL)
         if permit is None:
             return
         with permit:
-            if self._cancelled.is_set() or self._recent(address, now, reserve=True):
+            if self._cancelled.is_set() or self._recent(address, host, now, reserve=True):
                 return
             # На одном IP могут быть сотни сайтов. Перепроверять их все по событию без имени
             # можно только после двух отказов TCP при работающем интернете.
