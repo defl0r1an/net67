@@ -2,6 +2,7 @@
 Модуль для блокировки установки и работы программы MAX
 """
 
+import ntpath
 import os
 import winreg
 import ctypes
@@ -9,6 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import Optional, Callable, List, Tuple
 from log.log import log
+from utils.subproc import get_system_exe, run_hidden
 
 # Флаг скрытия консольного окна. На Windows любой subprocess без него
 # на мгновение показывает чёрный прямоугольник — человек описал это как
@@ -98,6 +100,30 @@ def _remove_max_hosts_block(content: str) -> str:
         if not skip:
             new_lines.append(line)
     return "".join(new_lines)
+
+
+def max_firewall_rules() -> list[tuple[str, ...]]:
+    # Брандмауэр Windows принимает только полный путь к приложению.
+    # Путь может содержать пробелы, поэтому он остаётся одним аргументом netsh.
+    netsh = get_system_exe("netsh.exe")
+    rules = []
+    seen = set()
+    for template in MAX_PATHS:
+        folder = ntpath.normpath(ntpath.expandvars(template))
+        if not ntpath.isabs(folder) or "*" in folder or "?" in folder:
+            raise ValueError(f"Не удалось определить путь к MAX ({template})")
+        if ntpath.normcase(folder) in seen:
+            continue
+        seen.add(ntpath.normcase(folder))
+        for program in ("max.exe", "oneme.exe"):
+            path = ntpath.join(folder, program)
+            for name, direction in (("Outbound", "out"), ("Inbound", "in")):
+                rules.append((
+                    netsh, "advfirewall", "firewall", "add", "rule",
+                    f"name=Block MAX {name}", f"dir={direction}", f"program={path}",
+                    "action=block", "enable=yes",
+                ))
+    return rules
 
 
 class MaxBlockerManager:
@@ -372,21 +398,17 @@ class MaxBlockerManager:
         Добавляет правила Windows Firewall для блокировки MAX
         """
         try:
-            # Блокируем исходящие соединения для max.exe
-            rules = [
-                ('netsh', 'advfirewall', 'firewall', 'add', 'rule', 
-                 'name=Block MAX Outbound', 'dir=out', 'program=*max.exe', 
-                 'action=block', 'enable=yes'),
-                ('netsh', 'advfirewall', 'firewall', 'add', 'rule',
-                 'name=Block MAX Inbound', 'dir=in', 'program=*max.exe',
-                 'action=block', 'enable=yes'),
-            ]
-            
+            rules = max_firewall_rules()
+            refused = 0
             for rule_cmd in rules:
-                result = subprocess.run(rule_cmd, capture_output=True, text=True, shell=True, encoding='cp866', errors='replace', creationflags=_NO_WINDOW)
+                result = run_hidden(rule_cmd, capture_output=True, encoding="oem", timeout=10)
                 if result.returncode != 0:
-                    log(f"Ошибка добавления правила firewall: {result.stderr}", "⚠️ WARNING")
-            
+                    refused += 1
+                    answer = " ".join((result.stderr or result.stdout or "").split())
+                    log(f"Брандмауэр отклонил правило MAX ({answer or f'код {result.returncode}'})", "WARNING")
+            if refused or not rules:
+                return False
+
             log("Правила блокировки MAX добавлены в Windows Firewall", "✅ INFO")
             return True
             
@@ -399,14 +421,17 @@ class MaxBlockerManager:
         Удаляет правила блокировки MAX из Windows Firewall
         """
         try:
-            rules = [
-                ('netsh', 'advfirewall', 'firewall', 'delete', 'rule', 'name=Block MAX Outbound'),
-                ('netsh', 'advfirewall', 'firewall', 'delete', 'rule', 'name=Block MAX Inbound'),
-            ]
-            
-            for rule_cmd in rules:
-                subprocess.run(rule_cmd, capture_output=True, text=True, shell=True, encoding='cp866', errors='replace', creationflags=_NO_WINDOW)
-            
+            netsh = get_system_exe("netsh.exe")
+            confirmed = True
+            for name in ("Outbound", "Inbound"):
+                rule_cmd = (netsh, "advfirewall", "firewall", "delete", "rule", f"name=Block MAX {name}")
+                result = run_hidden(rule_cmd, capture_output=True, encoding="oem", timeout=10)
+                if result.returncode:
+                    confirmed = False
+            if not confirmed:
+                log("Не удалось подтвердить удаление всех правил MAX из брандмауэра", "WARNING")
+                return False
+
             log("Правила блокировки MAX удалены из Windows Firewall", "✅ INFO")
             return True
             
@@ -526,9 +551,13 @@ class MaxBlockerManager:
         results.append(f"✅ Создано блокирующих файлов: {created}/{total}")
         
         # 4. Добавляем правила firewall (если есть права админа)
+        firewall_ok = False
         if ctypes.windll.shell32.IsUserAnAdmin():
-            if self.block_max_in_firewall():
-                results.append("✅ Правила firewall добавлены")
+            firewall_ok = self.block_max_in_firewall()
+            if firewall_ok:
+                results.append("✅ Правила брандмауэра добавлены")
+            else:
+                results.append("⚠️ Не все правила брандмауэра удалось добавить")
             
             # 5. Блокируем в hosts файле
             if self.add_to_hosts_file():
@@ -539,6 +568,9 @@ class MaxBlockerManager:
         # Сохраняем состояние
         self.set_max_blocked(True)
         
+        if not firewall_ok:
+            self._set_status("Блокировка MAX включена частично")
+            return False, "\n".join(results)
         message = "Блокировка MAX включена:\n" + "\n".join(results)
         self._set_status("Блокировка MAX включена")
         
@@ -571,9 +603,11 @@ class MaxBlockerManager:
         results.append(f"✅ Удалено блокирующих файлов: {removed}/{total}")
         
         # 3. Удаляем правила firewall (если есть права админа)
+        firewall_ok = False
         if ctypes.windll.shell32.IsUserAnAdmin():
-            if self.unblock_max_in_firewall():
-                results.append("✅ Правила firewall удалены")
+            firewall_ok = self.unblock_max_in_firewall()
+            if firewall_ok:
+                results.append("✅ Правила брандмауэра удалены")
             
             # 4. Удаляем из hosts файла
             if self.remove_from_hosts_file():
@@ -582,6 +616,10 @@ class MaxBlockerManager:
         # Сохраняем состояние
         self.set_max_blocked(False)
         
+        if not firewall_ok:
+            results.append("⚠️ Не удалось подтвердить удаление всех правил брандмауэра")
+            self._set_status("Проверьте правила MAX в брандмауэре Windows")
+            return False, "\n".join(results)
         message = "Блокировка MAX отключена:\n" + "\n".join(results)
         self._set_status("Блокировка MAX отключена")
         

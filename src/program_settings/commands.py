@@ -260,11 +260,13 @@ def set_max_block_enabled(
                     revert_checked=None,
                     final_status="Готово",
                 )
+            # После частичного отказа оставляем возможность снять применённые правила.
+            partial = manager.is_max_blocked()
             return ProgramSettingActionResult(
                 level="warning",
-                title="Ошибка",
-                content=f"Не удалось полностью включить блокировку: {message}",
-                revert_checked=False,
+                title="Блокировка включена частично" if partial else "Ошибка",
+                content=message if partial else f"Не удалось полностью включить блокировку: {message}",
+                revert_checked=None if partial else False,
                 final_status="Готово",
             )
 
