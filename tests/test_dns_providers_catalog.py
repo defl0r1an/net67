@@ -25,6 +25,20 @@ class DnsProvidersCatalogTests(unittest.TestCase):
     def test_catalog_has_no_problems(self) -> None:
         self.assertEqual(catalog_problems(), [])
 
+    def test_diagnostics_distinguish_old_address_from_actual_provider(self):
+        from diagnostics import sections
+
+        servers = ["83.220.169.155", "111.88.96.50", "2A00:AB00:1233:26:0:0:0:50", "192.0.2.1"]
+        with patch.object(sections.net_access, "system_servers", return_value=servers):
+            report = "\n".join(sections.environment_lines())
+        self.assertIn("83.220.169.155 (устаревший адрес, замена — Comss DNS 212.109.195.93)", report)
+        self.assertIn("111.88.96.50 (устаревший адрес, замена — GeoHide", report)
+        self.assertIn("2A00:AB00:1233:26:0:0:0:50 (устаревший адрес)", report)
+        self.assertNotIn("сам меняет адреса", report)
+        self.assertNotIn("192.0.2.1 (", report)
+        self.assertNotIn("не отвечает", report)
+        self.assertEqual(sections._dns_provider("212.109.195.93")[0], "Comss DNS")
+
     def test_net67_is_a_selectable_ordinary_dns_without_encryption_claim(self):
         data = DNS_PROVIDERS['Малоизвестные']['net67 DNS']
         self.assertEqual(data['ipv4'], ['138.124.29.69'])

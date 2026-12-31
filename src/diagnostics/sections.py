@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import replace
+from ipaddress import ip_address
 
 from diagnostics import (
     block_cause,
@@ -96,7 +97,7 @@ def start_registry() -> Callable[[float, SocketCancel], registry.Index]:
 def _dns_provider(ip: str) -> tuple[str, str, str]:
     """(название сервера из списка программы, его раздел, пометка состояния) или пустые строки."""
     try:
-        from dns.dns_providers import find_provider_by_address
+        from dns.dns_providers import OUTDATED_DNS_ADDRESS_REPLACEMENTS, find_provider_by_address
     except Exception:
         return "", "", ""
     if ip in ("127.0.0.1", "::1"):
@@ -113,7 +114,17 @@ def _dns_provider(ip: str) -> tuple[str, str, str]:
         return (f"шифрованный DNS программы, режим {mode}" if mode else "локальный DNS на этом компьютере"), "", ""
     found = find_provider_by_address(ip)
     if found is None:
-        return "", "", ""
+        try:
+            address = str(ip_address(ip.strip()))
+        except ValueError:
+            return "", "", ""
+        replacement = OUTDATED_DNS_ADDRESS_REPLACEMENTS.get(address)
+        if replacement is None:
+            return "", "", ""
+        # У преемника может быть другой владелец. Его свойства к старому адресу не относятся.
+        successor = find_provider_by_address(replacement) if replacement else None
+        label = f"устаревший адрес, замена — {successor[1]} {replacement}" if successor else "устаревший адрес"
+        return label, "", ""
     category, name, info = found
     return str(name), str(category), str(info.get("status", ""))
 
