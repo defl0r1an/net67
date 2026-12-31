@@ -1,5 +1,5 @@
-// Таблица опций поставляемого winws2, коммит d839b9af7ccf0f2c25453ac8d266bcbad3a11030.
-// https://raw.githubusercontent.com/zapret-discordyoutube/zapret2-fork/d839b9af7ccf0f2c25453ac8d266bcbad3a11030/nfq2/nfqws.c
+// Таблица опций поставляемого winws2, коммит 3900a45f5ef3fbf448af5f4a2fa429b26321e4b7.
+// https://raw.githubusercontent.com/zapret-discordyoutube/zapret2-fork/3900a45f5ef3fbf448af5f4a2fa429b26321e4b7/nfq2/nfqws.c
 static const struct option long_options[] = {
 	[IDX_DEBUG] = {"debug", optional_argument, 0, 0},
 	[IDX_DRY_RUN] = {"dry-run", no_argument, 0, 0},
