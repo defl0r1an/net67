@@ -45,6 +45,14 @@ def preset_probe_config(source: str) -> str:
     return winws2_config_text(prepared.text)
 
 
+def prepare_probe_directories(config_text: str, work_dir: str) -> None:
+    """Подбор может быть первым запуском пресета на чистой установке."""
+    if "--writable=" in config_text.lower():
+        from winws_runtime.runners.zapret2_runner import ensure_writable_dirs
+
+        ensure_writable_dirs(config_text, work_dir, probe=True)
+
+
 def selection_engine_busy() -> bool:
     """Редактировать обучение можно только между запусками своей копии."""
     from winws_runtime.runtime.process_probe import get_canonical_winws_process_pids
@@ -93,6 +101,7 @@ __all__ = [
     "SW_HIDE",
     "at_config_launch_arg",
     "preset_probe_config",
+    "prepare_probe_directories",
     "cancel_start_after_conflict_prompt",
     "cleanup_launch_threads",
     "create_preset_runtime_coordinator",

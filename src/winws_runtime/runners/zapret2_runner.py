@@ -14,6 +14,7 @@ import time
 import threading
 from collections.abc import Callable
 from copy import replace
+from pathlib import Path
 from typing import Optional, TypeVar
 
 from log.log import log
@@ -51,7 +52,7 @@ from winws_runtime.health.engine_crash import report_check_crash
 _WRITABLE_RE = re.compile(r'(?<!\S)--writable=("[^"]+"|\S+)', re.IGNORECASE)
 
 
-def ensure_writable_dirs(text: str, work_dir: str) -> list[str]:
+def ensure_writable_dirs(text: str, work_dir: str, *, probe: bool = False) -> list[str]:
     """Создаёт папки из ``--writable=`` пресета, пока движок не начал их разбирать.
 
     winws2 разбирает --writable через realpath_any: несуществующую папку он
@@ -71,6 +72,14 @@ def ensure_writable_dirs(text: str, work_dir: str) -> list[str]:
         path = value if os.path.isabs(value) else os.path.join(str(work_dir or ""), value)
         path = os.path.normpath(path)
         try:
+            if probe:
+                # Подбор запускается без подтверждения каждой пробы. Ему нужны
+                # только служебные папки внутри user, включая первую установку.
+                relative = Path(value)
+                if relative.anchor or ".." in relative.parts:
+                    continue
+                if not Path(path).resolve().is_relative_to(Path(work_dir).resolve() / "user"):
+                    continue
             os.makedirs(path, exist_ok=True)
         except OSError as exc:
             # Не вышло — движок сам скажет, что не так с путём; запуск не трогаем.

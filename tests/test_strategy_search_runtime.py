@@ -219,6 +219,51 @@ class RealEnvironmentTests(unittest.TestCase):
         with patch("utils.antivirus_probe.is_kaspersky_present", side_effect=OSError("boom")):
             self.assertEqual(environment.strategy_pause_seconds(), environment.KASPERSKY_STRATEGY_COOLDOWN_SECONDS)
 
+    def test_first_probe_prepares_the_builtin_preset_directory(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        from blockcheck.strategy_search.environment import PROBE_CONFIG_NAME
+        from winws_runtime.public import preset_probe_config
+
+        source = Path(__file__).resolve().parents[1] / "src/presets/builtin/winws2/white sni (circular).txt"
+        config = preset_probe_config(source.read_text(encoding="utf-8-sig"))
+        self.assertIn("--writable=user/winws2", config)
+        env = self.make_env()
+        with (
+            tempfile.TemporaryDirectory(prefix="Чистая установка ") as root,
+            patch.object(env, "_root", root),
+            patch.object(env, "_winws2_path", return_value="winws2.exe"),
+            patch.object(env, "_ensure_windivert_ready"),
+        ):
+            target = Path(root) / "user/winws2"
+            self.assertFalse(target.exists())
+            env.start_session(config)
+            self.assertTrue(target.is_dir())
+            self.assertEqual((Path(root) / PROBE_CONFIG_NAME).read_text(encoding="utf-8"), config)
+            saved = target / "свои данные.txt"
+            saved.write_bytes(b"saved")
+            env.start_session(config)
+            self.assertEqual(saved.read_bytes(), b"saved")
+
+    def test_probe_never_makes_directories_outside_its_user_folder(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        env = self.make_env()
+        with (
+            tempfile.TemporaryDirectory() as parent,
+            patch.object(env, "_winws2_path", return_value="winws2.exe"),
+            patch.object(env, "_ensure_windivert_ready"),
+        ):
+            root = Path(parent) / "net67"
+            root.mkdir()
+            env._root = str(root)
+            outside = Path(parent) / "outside"
+            env.start_session(f'--writable="{outside}"\n--writable=user/../../outside\n--writable=other\n')
+            self.assertFalse(outside.exists())
+            self.assertFalse((root / "other").exists())
+
     def test_driver_service_is_checked_before_first_start_only(self) -> None:
         env = self.make_env()
         ready = SimpleNamespace(ready=True, blocker="", description="")

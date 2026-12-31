@@ -226,8 +226,9 @@ class RealEnvironment:
         # баннер версии и выходит с кодом 1. В старом сканере здесь стоял тот
         # же прямой f"@{path}", и у всех, кто поставил программу в
         # «C:\Program Files\net67», подбор падал на каждой стратегии.
-        from winws_runtime.public import at_config_launch_arg
+        from winws_runtime.public import at_config_launch_arg, prepare_probe_directories
 
+        prepare_probe_directories(config_text, self._root)
         launch_arg = at_config_launch_arg(path, self._root)
         return _ManagedSession(WinwsSession([exe, launch_arg], cwd=self._root,
                                           cancelled=lambda: self._cancel.cancelled, sleep=self.sleep), self)
