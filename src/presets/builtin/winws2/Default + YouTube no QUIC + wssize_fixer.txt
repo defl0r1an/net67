@@ -327,7 +327,7 @@
 
 --new
 
---name=Tanki X · по имени программы
+--name=Игры · Tanki X по имени программы (TCP)
 --filter-tcp=80,443-65535
 --filter-applist=tankix
 --out-range=-n8

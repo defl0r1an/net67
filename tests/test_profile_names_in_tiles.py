@@ -222,6 +222,9 @@ class ShippedProfileNamesTests(unittest.TestCase):
         self.assertEqual(shortened["GitHub · файлы и картинки"], "Файлы и картинки")
         self.assertEqual(shortened["WhatsApp · звонки (UDP)"], "Звонки (UDP)")
         self.assertEqual(shortened["Roblox · игра (UDP)"], "Игра (UDP)")
+        for transport in ("TCP", "UDP"):
+            role = f"Tanki X по имени программы ({transport})"
+            self.assertEqual(shortened[f"Игры · {role}"], role)
         # Картинки Twitter лежат в общей группе «Соцсети»: сервис в имени остаётся.
         self.assertEqual(shortened["Twitter/X · картинки (twimg.com)"], "Twitter/X · картинки (twimg.com)")
         not_shortened = sorted(name for name, short in shortened.items() if short == name)

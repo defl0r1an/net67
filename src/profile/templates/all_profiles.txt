@@ -844,12 +844,12 @@
 
 --new
 
---name=Tanki X · по имени программы
+--name=Игры · Tanki X по имени программы (TCP)
 --filter-tcp=80,443-65535
 --filter-applist=tankix
 
 --new
 
---name=Tanki X UDP · по имени программы
+--name=Игры · Tanki X по имени программы (UDP)
 --filter-udp=443-65535
 --filter-applist=tankix
