@@ -119,6 +119,63 @@ class ProfileDnsTests(unittest.TestCase):
 
         self.assertEqual(found, ["7.7.7.1"])
 
+    def test_geohide_can_reach_its_spare_without_a_system_dns_answer(self) -> None:
+        from dns.dns_providers import DNS_PROVIDERS
+
+        backup = DNS_PROVIDERS["Для ИИ"]["GeoHide"]["spare_ipv4"][0]
+
+        def query(address, host, rtype, *, tls_host, port, path, timeout_s):
+            if address == backup and (tls_host, port, path) == ("geohide.ru", 443, "/dns-query"):
+                return _answer(["7.7.7.1"])
+            raise TimeoutError
+
+        answer = profile_dns.ask_profile("geohide", "example.com", query=query, host_addresses=lambda _: [])
+        self.assertEqual(answer, ["7.7.7.1"])
+
+    def test_geohide_reuses_authenticated_dot_endpoint_but_not_its_answers(self) -> None:
+        from unittest.mock import Mock, patch
+
+        from dns.dns_providers import DNS_PROVIDERS
+        from utils.dns_wire import TYPE_AAAA
+
+        backups = DNS_PROVIDERS["Для ИИ"]["GeoHide"]["spare_ipv4"]
+        resolve = Mock(return_value=[])
+
+        def secure(address, host, rtype, **kwargs):
+            if rtype == TYPE_AAAA:
+                return _answer(["2001:db8::1"])
+            return _answer(["7.7.7.1" if host == "first.example" else "7.7.7.2"])
+
+        with (
+            patch("utils.dns_wire.query_doh", return_value=_answer(answered=False)) as doh,
+            patch("utils.dns_wire.query_dot", side_effect=secure) as dot,
+            patch("utils.dns_wire.query_udp") as plain,
+        ):
+            first = profile_dns.ask_profile("geohide", "first.example", True, host_addresses=resolve)
+            self.assertEqual(first, ["7.7.7.1", "2001:db8::1"])
+            attempts = doh.call_count
+            self.assertGreater(attempts, 0)
+            second = profile_dns.ask_profile("geohide", "second.example", host_addresses=resolve)
+            self.assertEqual(second, ["7.7.7.2"])
+            self.assertEqual(doh.call_count, attempts)
+            resolve.assert_called_once_with("geohide.ru")
+            for attempt in dot.call_args_list:
+                self.assertIn(attempt.args[0], backups)
+                self.assertEqual(attempt.kwargs["tls_host"], "geohide.ru")
+            plain.assert_not_called()
+
+    def test_valid_negative_answer_does_not_trigger_another_transport(self) -> None:
+        from unittest.mock import patch
+
+        from utils.dns_wire import DnsQueryResult, RCODE_NXDOMAIN
+
+        with (
+            patch("utils.dns_wire.query_doh", return_value=DnsQueryResult("ok", rcode=RCODE_NXDOMAIN)),
+            patch("utils.dns_wire.query_dot") as dot,
+        ):
+            self.assertEqual(profile_dns.ask_profile("geohide", "missing.example", host_addresses=lambda _: []), [])
+            dot.assert_not_called()
+
     def test_zapret_profile_queries_the_current_doh_address(self) -> None:
         def query(address, host, rtype, *, tls_host, port, path, timeout_s):
             self.assertEqual((address, tls_host, port, path), ("192.0.2.1", "dns.zapret.moe", 443, "/dns-query"))

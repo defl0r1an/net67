@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from dns import reachability
+from utils.dns_wire import DnsQueryResult, DnsRecord, RCODE_OK, STATUS_OK, STATUS_TIMEOUT, TYPE_A
 
 
-def _result(answered: bool):
-    return SimpleNamespace(answered=answered)
+def _result(answered: bool, value="93.184.216.34"):
+    if not answered:
+        return DnsQueryResult(status=STATUS_TIMEOUT)
+    record = DnsRecord(reachability.PROBE_NAME, TYPE_A, 30, value)
+    return DnsQueryResult(status=STATUS_OK, rcode=RCODE_OK, records=(record,))
 
 
 class DnsReachabilityTests(unittest.TestCase):
@@ -36,6 +39,46 @@ class DnsReachabilityTests(unittest.TestCase):
         self.assertEqual(self._check(["9.9.9.9"], templates=quad9, doh=True), reachability.ServerReach())
         self.assertEqual(self._check(["9.9.9.9"], udp=True), reachability.ServerReach())
         self.assertEqual(self._check(["9.9.9.9"], tcp=True), reachability.ServerReach())
+
+    def test_error_or_empty_address_does_not_make_a_resolver_usable(self) -> None:
+        from dataclasses import replace
+
+        for result in (
+            replace(_result(True), rcode=2), replace(_result(True), rcode=5),
+            replace(_result(True), truncated=True), replace(_result(True), records=()),
+            _result(True, "0.0.0.0"), _result(True, "127.0.0.1"),
+        ):
+            with self.subTest(result=result), patch.object(reachability, "query_udp", return_value=result), \
+                    patch.object(reachability, "query_tcp", return_value=_result(False)):
+                self.assertTrue(reachability.check_servers(["9.9.9.9"], []).blocked)
+
+    def test_spares_prefer_doh_and_keep_working_pairs_in_order(self) -> None:
+        addresses = ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"]
+        answers = dict(zip(addresses, (
+            reachability._Answers(False, False), reachability._Answers(True, False),
+            reachability._Answers(False, True), reachability._Answers(True, True),
+        )))
+        with patch.object(reachability, "_answers", side_effect=lambda ip, _: answers[ip]):
+            result = reachability.check_servers(addresses[:2], [], spare_ipv4=tuple(addresses[2:]))
+            self.assertEqual(result.selected_ipv4, tuple(addresses[2:]))
+            self.assertFalse(result.doh_closed)
+            self.assertFalse(reachability.check_servers(addresses, []).selected_ipv4)
+            answers.update(dict.fromkeys(addresses, reachability._Answers(True, True)))
+            result = reachability.check_servers(addresses[:2], [], spare_ipv4=tuple(addresses[2:]))
+            self.assertEqual(result.selected_ipv4, tuple(addresses[:2]))
+
+    def test_silent_pair_gets_one_retry_and_local_addresses_are_never_spares(self) -> None:
+        counts = {}
+
+        def answer(ip, _template):
+            counts[ip] = counts.get(ip, 0) + 1
+            return reachability._Answers(ip == "1.0.0.1" and counts[ip] == 2, False)
+
+        with patch.object(reachability, "_answers", side_effect=answer):
+            result = reachability.check_servers(["1.1.1.1"], [], spare_ipv4=("1.0.0.1", "127.0.0.1", "1.1.1.1"))
+        self.assertEqual(counts, {"1.1.1.1": 2, "1.0.0.1": 2})
+        self.assertEqual(result.selected_ipv4, ("1.0.0.1",))
+        self.assertTrue(result.doh_closed)
 
     def test_closed_doh_with_working_plain_dns_is_reported(self) -> None:
         """Windows откатится на обычный DNS молча — об этом должна сказать программа."""

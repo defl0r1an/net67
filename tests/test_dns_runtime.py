@@ -78,6 +78,57 @@ class DnsRuntimeTests(unittest.TestCase):
         self.assertTrue(fake.writes)
         self.assertIn("без шифрования", result.warning)
 
+    def test_geohide_worker_applies_only_reachable_addresses_from_its_own_tile(self) -> None:
+        from unittest.mock import Mock
+
+        from dns import commands, reachability
+        from dns.dns_providers import find_provider_by_address, provider_ipv4
+        from dns.page_plans import find_provider_for_dns
+        from dns.page_workers import DnsApplyWorker
+        from dns.state import DnsCommandResult
+
+        fake = _FakeWinApi(doh=True)
+        for item in fake.patches():
+            item.start()
+            self.addCleanup(item.stop)
+        for name in ("GeoHide", "GeoHide EU", "GeoHide US"):
+            data = DNS_PROVIDERS["Для ИИ"][name]
+            backup = data["spare_ipv4"][0]
+            start = Mock(return_value=DnsCommandResult(success=True))
+            worker = DnsApplyWorker(
+                1, action="provider", adapters=[ETH], name=name, data=data,
+                apply_dns=commands.apply_dns, reset_to_auto=Mock(), load_state=lambda: KNOWN,
+                start_local_proxy=start, stop_local_proxy_if_unused=Mock(),
+            )
+            answers = {ip: reachability._Answers(ip == backup, ip == backup) for ip in provider_ipv4(data)}
+            with (
+                self.subTest(provider=name),
+                patch.object(runtime, "load_state", return_value=KNOWN),
+                patch.object(runtime, "load_custom_servers", return_value=[]),
+                patch.object(runtime, "_remember_dns_before_local_proxy"),
+                patch.object(reachability, "_answers", side_effect=lambda ip, _: answers[ip]),
+            ):
+                fake.writes.clear()
+                self.assertEqual(worker._run_apply()["plan"].success_count, 1)
+                self.assertEqual(fake.writes[0][1], (backup,))
+                self.assertEqual(fake.writes[0][3][backup], data["doh"])
+                self.assertEqual(find_provider_by_address(backup)[1], name)
+                self.assertEqual(find_provider_for_dns(DNS_PROVIDERS, (backup,), ()), name)
+                answers[backup] = reachability._Answers(False, False)
+                fake.writes.clear()
+                self.assertEqual(worker._run_apply()["plan"].success_count, 0)
+                self.assertEqual(fake.writes, [])
+                worker._proxy_mode = "doh"
+                start.return_value = DnsCommandResult(success=False, message="нет ответа")
+                failed = worker._run_apply()["plan"]
+                self.assertEqual(failed.success_count, 0)
+                self.assertNotIn("поставлен обычным адресом", failed.warning)
+                self.assertEqual(fake.writes, [])
+                start.return_value = DnsCommandResult(success=True)
+                self.assertEqual(worker._run_apply()["plan"].success_count, 1)
+                self.assertEqual(fake.writes[0][1], ("127.0.0.1",))
+                self.assertEqual(len(start.call_args.kwargs["upstreams"]), len(answers))
+
     def test_apply_writes_both_families_then_flushes_cache(self) -> None:
         fake = _FakeWinApi()
 
@@ -220,7 +271,8 @@ class DnsProviderCatalogTests(unittest.TestCase):
         self.assertEqual(ai["GeoHide"]["ipv4"], ["193.233.112.67", "193.233.112.68"])
         # Узлы GeoHide и вернувшийся Malw.link (проверено с win10 2026-10-20).
         self.assertEqual(ai["GeoHide EU"]["ipv4"], ["5.175.161.3", "5.175.161.40"])
-        self.assertEqual(ai["GeoHide US"]["ipv4"], ["107.175.76.134"])
+        self.assertEqual(ai["GeoHide US"]["ipv4"], ["192.255.159.241"])
+        self.assertEqual(ai["GeoHide US"]["spare_ipv4"], ["107.175.76.134"])
         self.assertEqual(ai["Malw.link"]["ipv4"], ["179.254.166.171", "164.5.224.81"])
         self.assertEqual(ai["Bezmezhau"]["doh"], "https://dns.bezmezhau.com/dns-query")
         # Серверы, которые перестали отвечать, из списка убраны.

@@ -132,10 +132,12 @@ def consume_warmed_state() -> DnsState | None:
     return _consume_warmed_state()
 
 
-def apply_dns(adapters: list[str], ipv4: list[str], ipv6: list[str]) -> DnsCommandResult:
+def apply_dns(
+    adapters: list[str], ipv4: list[str], ipv6: list[str], *, spare_ipv4: tuple[str, ...] = ()
+) -> DnsCommandResult:
     from dns.runtime import apply_dns as _apply_dns
 
-    return _apply_dns(adapters, ipv4, ipv6)
+    return _apply_dns(adapters, ipv4, ipv6, spare_ipv4=spare_ipv4)
 
 
 def start_local_proxy(mode: str, *, upstreams=(), server_name: str = "") -> DnsCommandResult:

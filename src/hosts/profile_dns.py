@@ -11,8 +11,8 @@ hosts старые адреса, и сервис не открывается, х
 Поэтому программа спрашивает сервер профиля сама, с компьютера
 пользователя — так ответ ещё и тот, что сервер даёт именно этой сети
 (DNS-AI, например, подменяет адреса только домашним сетям России).
-Спрашивает шифрованным запросом (DoH): обычный запрос провайдер может
-перехватить и ответить за сервер. Адреса и шаблон DoH берутся из списка
+Спрашивает по DoH, а у GeoHide доступен также DNS поверх TLS. Обычный запрос
+провайдер может перехватить. Адреса и шаблон DoH берутся из списка
 серверов «Настройки DNS» (dns.dns_providers), второй копии здесь нет.
 
 У Zapret DNS отдельный DoH: имя разрешается через эталонный DNS, чтобы
@@ -22,8 +22,9 @@ hosts старые адреса, и сервис не открывается, х
 from __future__ import annotations
 
 import threading
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 __all__ = ["PROFILE_SERVERS", "ask_profile", "has_server"]
@@ -44,8 +45,15 @@ _host_lock = threading.Lock()
 SERVER_KEPT_S = 60.0
 HEAD_START_S = 0.15
 _finding = {key: threading.Lock() for key in (*PROFILE_SERVERS, "zapret_dns")}
-# Храним только узел профиля, без ответов про сайты пользователя.
-_found: dict[str, tuple[float, tuple, str]] = {}
+
+
+class _Endpoint(NamedTuple):
+    address: str
+    dot: bool = False
+
+
+# Храним только узел и способ запроса, без ответов про сайты пользователя.
+_found: dict[str, tuple[float, tuple, _Endpoint | None]] = {}
 
 
 def _doh_host_addresses(tls_host: str) -> list[str]:
@@ -77,12 +85,12 @@ def has_server(profile_id: str) -> bool:
     return profile_id == "zapret_dns" or str(profile_id or "") in PROFILE_SERVERS
 
 
-def _server(profile_id: str) -> tuple[list[str], str, int, str] | None:
-    """(адреса IPv4, имя для TLS, порт, путь) сервера профиля; None — спросить нечем."""
+def _server(profile_id: str) -> tuple[list[str], str, int, str, tuple[str, ...]] | None:
+    """Адреса IPv4, имя для TLS, порт, путь и запасные узлы DoT того же профиля."""
     if profile_id == "zapret_dns":
-        return [], "dns.zapret.moe", 443, "/dns-query"
+        return [], "dns.zapret.moe", 443, "/dns-query", ()
 
-    from dns.dns_providers import iter_providers
+    from dns.dns_providers import iter_providers, provider_ipv4
 
     wanted = PROFILE_SERVERS.get(str(profile_id or ""))
     if not wanted:
@@ -91,10 +99,11 @@ def _server(profile_id: str) -> tuple[list[str], str, int, str] | None:
         if name != wanted:
             continue
         template = urlsplit(str(data.get("doh") or ""))
-        addresses = [str(item) for item in data.get("ipv4") or () if str(item or "").strip()]
+        addresses = [str(item) for item in provider_ipv4(data) if str(item or "").strip()]
         if not template.hostname or not addresses:
             return None
-        return addresses, template.hostname, template.port or 443, template.path or "/dns-query"
+        dot = tuple(data.get("spare_ipv4") or ()) if data.get("dot") == template.hostname else ()
+        return addresses, template.hostname, template.port or 443, template.path or "/dns-query", dot
     return None
 
 
@@ -142,20 +151,25 @@ def ask_profile(
     profile_id: str, host: str, want_ipv6: bool = False, *, query=None, host_addresses=None
 ) -> list[str] | None:
     """None — ответа нет. Пустой список — сервер ответил, но адресов у имени нет."""
-    from utils.dns_wire import RCODE_NXDOMAIN, RCODE_OK, TYPE_A, TYPE_AAAA, query_doh
+    from utils.dns_wire import RCODE_NXDOMAIN, RCODE_OK, TYPE_A, TYPE_AAAA, query_doh, query_dot
 
     server = _server(profile_id)
     if server is None:
         return None
-    listed, tls_host, port, path = server
+    listed, tls_host, port, path, dot = server
     ask = query or query_doh
     resolve = host_addresses or _doh_host_addresses
-    key = (tuple(listed), tls_host, port, path, ask, resolve)
+    if query is not None:
+        dot = ()
+    key = (tuple(listed), tls_host, port, path, ask, resolve, dot, query_dot)
     refused = threading.Event()
 
-    def question(address: str, rtype: int = TYPE_A):
+    def question(endpoint: _Endpoint, rtype: int = TYPE_A):
         try:
-            answer = ask(address, host, rtype, tls_host=tls_host, port=port, path=path, timeout_s=TIMEOUT_S)
+            if endpoint.dot:
+                answer = query_dot(endpoint.address, host, rtype, tls_host=tls_host, timeout_s=TIMEOUT_S)
+            else:
+                answer = ask(endpoint.address, host, rtype, tls_host=tls_host, port=port, path=path, timeout_s=TIMEOUT_S)
             if not answer.answered:
                 return None
             # SERVFAIL, отказ и обрезанный пакет ничего не говорят об адресах имени.
@@ -173,10 +187,17 @@ def ask_profile(
             if (cached is not None and cached is not previous and cached[1] == key
                     and time.monotonic() - cached[0] < SERVER_KEPT_S):
                 return cached, None
-            address, result = _first_to_answer(question, listed, lambda: resolve(tls_host))
-            entry = (time.monotonic(), key, address)
+            address, result = _first_to_answer(lambda ip: question(_Endpoint(ip)), listed, lambda: resolve(tls_host))
+            endpoint = _Endpoint(address) if address else None
+            if not endpoint and dot:
+                # Для hosts нельзя доверять открытому DNS. При отказе HTTPS
+                # второй путь тоже проверяет сертификат имени выбранного профиля.
+                address, result = _first_to_answer(lambda ip: question(_Endpoint(ip, True)), dot, lambda: ())
+                if address:
+                    endpoint = _Endpoint(address, True)
+            entry = (time.monotonic(), key, endpoint)
             # Отказ для одного имени не делает весь профиль недоступным для других.
-            if address or not refused.is_set():
+            if endpoint or not refused.is_set():
                 _found[profile_id] = entry
             return entry, result
 

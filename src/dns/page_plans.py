@@ -181,6 +181,7 @@ def find_provider_for_dns(
                 if local_proxy_mode and data.get("local_proxy") == local_proxy_mode:
                     return name
         return None
+    spare_match = None
     for group in providers.values():
         for name, data in group.items():
             if data.get("local_proxy"):
@@ -189,9 +190,13 @@ def find_provider_for_dns(
             provider_v6 = normalize_dns_list(data.get("ipv6", []))
             if ipv4 and provider_v4 and provider_v4[0] == ipv4[0]:
                 return name
+            # У своего сервера пользователя может быть тот же основной адрес,
+            # что и запасной у встроенного. Точное совпадение важнее.
+            if ipv4 and data.get("spare_ipv4") and first in (*provider_v4, *data["spare_ipv4"]):
+                spare_match = name
             if not ipv4 and ipv6 and provider_v6 and provider_v6[0] == ipv6[0]:
                 return name
-    return None
+    return spare_match
 
 
 def describe_adapter_dns(

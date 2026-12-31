@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from ipaddress import ip_address
 from urllib.parse import urlsplit
 
-from utils.dns_wire import TYPE_A, query_doh, query_tcp, query_udp
+from utils.dns_wire import DnsQueryResult, RCODE_OK, TYPE_A, query_doh, query_tcp, query_udp
 
 # Безобидное имя для самой проверки связи.
 PROBE_NAME = "example.com"
@@ -47,6 +47,8 @@ class ServerReach:
     blocked: str = ""
     # Шифрованный путь закрыт, а обычный отвечает: Windows будет спрашивать без шифрования.
     doh_closed: bool = False
+    # Только для плиток с резервом. Для ручного списка сохраняем точный порядок пользователя.
+    selected_ipv4: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +56,14 @@ class _Answers:
     plain: bool
     # None — шаблона DoH у адреса нет, спрашивать нечем.
     doh: bool | None
+
+
+def _usable(answer: DnsQueryResult) -> bool:
+    # REFUSED, SERVFAIL и заглушка 0.0.0.0 тоже являются ответами DNS.
+    # Защита перед записью должна убедиться, что контрольное имя разрешается.
+    if answer.rcode != RCODE_OK or answer.truncated:
+        return False
+    return any(value not in ("0.0.0.0", "127.0.0.1") for value in answer.values(TYPE_A))
 
 
 def _answers(address: str, template: str) -> _Answers:
@@ -75,11 +85,14 @@ def _answers(address: str, template: str) -> _Answers:
             )
         )
     with ThreadPoolExecutor(max_workers=len(probes), thread_name_prefix="dns-reach") as pool:
-        answered = [future.result().answered for future in [pool.submit(probe) for probe in probes]]
+        futures = [pool.submit(probe) for probe in probes]
+        answered = [_usable(future.result()) for future in futures]
     return _Answers(plain=any(answered[:2]), doh=answered[2] if len(answered) > 2 else None)
 
 
-def check_servers(ipv4: list[str], ipv6: list[str], templates: dict[str, str] | None = None) -> ServerReach:
+def check_servers(
+    ipv4: list[str], ipv6: list[str], templates: dict[str, str] | None = None, *, spare_ipv4: tuple[str, ...] = ()
+) -> ServerReach:
     """Можно ли ставить сервер и дойдёт ли до него шифрование.
 
     Проверяются адреса IPv4; IPv6 — только когда других нет: у многих
@@ -87,23 +100,39 @@ def check_servers(ipv4: list[str], ipv6: list[str], templates: dict[str, str] | 
     """
     templates = templates or {}
     addresses = [item for item in (str(a or "").strip() for a in ipv4) if item and not _is_local(item)]
+    use_spares = bool(addresses and spare_ipv4)
+    if use_spares:
+        addresses.extend(a for a in spare_ipv4 if not _is_local(a))
+        addresses = list(dict.fromkeys(addresses))
     if not addresses:
         addresses = [item for item in (str(a or "").strip() for a in ipv6) if item and not _is_local(item)]
     if not addresses:
         return ServerReach()
-    with ThreadPoolExecutor(max_workers=len(addresses), thread_name_prefix="dns-reach") as pool:
-        answers = list(pool.map(lambda address: _answers(address, str(templates.get(address) or "")), addresses))
+
+    def ask(address: str) -> _Answers:
+        return _answers(address, str(templates.get(address) or ""))
+
+    with ThreadPoolExecutor(max_workers=min(len(addresses), 4), thread_name_prefix="dns-reach") as pool:
+        answers = list(pool.map(ask, addresses))
+        if use_spares and not any(item.plain or item.doh for item in answers):
+            # Краткий разрыв при переключении сети не должен лишить человека всех вариантов.
+            answers = list(pool.map(ask, addresses))
     if not any(item.plain or item.doh for item in answers):
         return ServerReach(
             blocked=(
-                f"Сервер {', '.join(addresses)} не отвечает из вашей сети ни обычным, ни шифрованным запросом — "
-                "причину этого проверка не установила. DNS не изменён. "
+                f"Не удалось получить адрес {PROBE_NAME} через {', '.join(addresses)}. DNS не изменён. "
                 "Выберите другой сервер."
             )
         )
     with_doh = [item for item in answers if item.doh is not None]
-    # Хоть один адрес ответил по DoH — Windows шифрует через него.
-    return ServerReach(doh_closed=bool(with_doh) and not any(item.doh for item in with_doh))
+    selected = ()
+    if use_spares:
+        # Выбираем только ответившие узлы этой плитки. При равном результате
+        # сохраняем исходный порядок, чтобы не заменять рабочую пару без причины.
+        working = [(ip, result) for ip, result in zip(addresses, answers) if result.doh or result.plain]
+        working.sort(key=lambda pair: not pair[1].doh)
+        selected = tuple(ip for ip, _ in working[:2])
+    return ServerReach(doh_closed=bool(with_doh) and not any(item.doh for item in with_doh), selected_ipv4=selected)
 
 
 __all__ = ["ServerReach", "check_servers"]

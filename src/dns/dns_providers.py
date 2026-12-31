@@ -430,10 +430,11 @@ DNS_PROVIDERS = {
             "dot": "dns.astracat.network",
             "dnssec": True,
         },
-        # Российская пара из официального geohide.ru/static/metadata/servers.json.
-        # Подменяет ответы только для сайтов из своего списка (ChatGPT, Grok, Notion…).
+        # У GeoHide адреса меняются в зависимости от сети. Резервные узлы с именем
+        # той же плитки проверяем при выборе, без замены рабочего DNS при запуске.
         "GeoHide": {
             "ipv4": ["193.233.112.67", "193.233.112.68"],
+            "spare_ipv4": ["37.221.93.128", "5.83.158.212"],
             "ipv6": [],
             "desc": "ChatGPT, Grok, Notion",
             "icon": "fa5s.globe-europe",
@@ -441,12 +442,11 @@ DNS_PROVIDERS = {
             "doh": "https://geohide.ru/dns-query",
             "dot": "geohide.ru"
         },
-        # Европейский и американский узлы того же GeoHide (адреса — из того же
-        # servers.json): DNS и посредник стоят в самой Европе или США, а не в России.
-        # Проверено с win10 2026-10-20: обычный DNS, DoT и DoH отвечают, адреса сайтов
-        # ИИ подменены, остальные имена (example.com, doubleclick.net) настоящие.
+        # Имена geohide.ru и eu.geohide.ru возвращают пересекающиеся наборы адресов.
+        # Каждый IP закреплён за одной плиткой, чтобы Windows выбрала верный шаблон DoH.
         "GeoHide EU": {
             "ipv4": ["5.175.161.3", "5.175.161.40"],
+            "spare_ipv4": ["45.131.64.204", "143.20.64.192"],
             "ipv6": [],
             "desc": "ChatGPT, узлы в Европе",
             "icon": "fa5s.globe-europe",
@@ -455,9 +455,9 @@ DNS_PROVIDERS = {
             "dot": "eu.geohide.ru",
         },
         "GeoHide US": {
-            # На 9 ноября этот адрес имени us.geohide.ru отвечает по UDP,
-            # DoH и DoT. Остальные узлы из ответа в нашей сети не ответили.
-            "ipv4": ["107.175.76.134"],
+            # Прежний узел ещё есть в ответе us.geohide.ru, но доступен не везде.
+            "ipv4": ["192.255.159.241"],
+            "spare_ipv4": ["107.175.76.134"],
             "ipv6": [],
             "desc": "ChatGPT, США",
             "icon": "fa5s.globe-americas",
@@ -552,11 +552,16 @@ def proxy_mode_for(data: dict, *, doh_supported: bool) -> str:
     return MODE_DOH
 
 
+def provider_ipv4(data: dict) -> tuple[str, ...]:
+    """Адреса одной плитки для проверки, включая запасные узлы этого же сервера."""
+    return (*(data.get("ipv4") or ()), *(data.get("spare_ipv4") or ()))
+
+
 def proxy_upstreams(data: dict) -> tuple:
     """Серверы плитки для режима DoH встроенного посредника; пусто — нет шаблона DoH или адреса IPv4."""
     from dns.local_proxy_catalog import doh_upstreams
 
-    return doh_upstreams(str(data.get("doh") or ""), data.get("ipv4") or (), dnssec=bool(data.get("dnssec")))
+    return doh_upstreams(str(data.get("doh") or ""), provider_ipv4(data), dnssec=bool(data.get("dnssec")))
 
 
 def find_provider_by_address(address: str) -> tuple[str, str, dict] | None:
@@ -567,7 +572,7 @@ def find_provider_by_address(address: str) -> tuple[str, str, dict] | None:
     for group, name, data in iter_providers():
         if data.get("local_proxy"):
             continue
-        for item in (*data.get("ipv4", ()), *data.get("ipv6", ())):
+        for item in (*provider_ipv4(data), *data.get("ipv6", ())):
             if str(item).strip().lower() == wanted:
                 return group, name, data
     return None
@@ -604,9 +609,9 @@ def catalog_problems() -> list[str]:
             if not str(data.get("desc", "")).strip() or not str(data.get("icon", "")).strip():
                 problems.append(f"{name}: нет пояснения или значка")
             continue
-        ipv4 = [str(item) for item in data.get("ipv4", ())]
+        ipv4 = [str(item) for item in provider_ipv4(data)]
         ipv6 = [str(item) for item in data.get("ipv6", ())]
-        if not ipv4:
+        if not data.get("ipv4"):
             problems.append(f"{name}: нет адреса IPv4")
         for version, addresses in ((4, ipv4), (6, ipv6)):
             if len(set(addresses)) != len(addresses):
@@ -647,7 +652,7 @@ def doh_templates() -> dict[str, str]:
             template = str(data.get("doh") or "").strip()
             if not template:
                 continue
-            for address in (*data.get("ipv4", ()), *data.get("ipv6", ())):
+            for address in (*provider_ipv4(data), *data.get("ipv6", ())):
                 templates.setdefault(str(address).strip(), template)
     return templates
 

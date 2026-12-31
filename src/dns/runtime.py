@@ -124,7 +124,9 @@ def consume_warmed_state() -> DnsState | None:
 # ── действия ──────────────────────────────────────────────────────────────
 
 
-def apply_dns(guids: list[str], ipv4: list[str], ipv6: list[str]) -> DnsCommandResult:
+def apply_dns(
+    guids: list[str], ipv4: list[str], ipv6: list[str], *, spare_ipv4: tuple[str, ...] = ()
+) -> DnsCommandResult:
     """Прописывает DNS отмеченным адаптерам; пустые списки — вернуть автоматические.
 
     Обе версии протокола пишутся всегда: если у сервера нет IPv6-адресов,
@@ -141,9 +143,13 @@ def apply_dns(guids: list[str], ipv4: list[str], ipv6: list[str]) -> DnsCommandR
     if _points_at_local_proxy(ipv4, ipv6):
         _remember_dns_before_local_proxy(adapters, guids)
     templates = write_doh_templates()
-    reach = check_servers(list(ipv4 or []), list(ipv6 or []), templates) if any(guid in names for guid in guids) else None
-    if reach is not None and reach.blocked:
-        return DnsCommandResult(success=False, message=reach.blocked, total_count=len(guids))
+    reach = None
+    if any(guid in names for guid in guids):
+        reach = check_servers(list(ipv4 or []), list(ipv6 or []), templates, spare_ipv4=spare_ipv4)
+        if reach is not None and reach.blocked:
+            return DnsCommandResult(success=False, message=reach.blocked, total_count=len(guids))
+        if reach is not None and reach.selected_ipv4:
+            ipv4 = list(reach.selected_ipv4)
     from utils.unbroken import ProgramCloses, unbroken
 
     try:

@@ -272,9 +272,15 @@ class DnsApplyWorker(QThread):
                     return {"plan": failed, "state": self._load_state()}
                 else:
                     # Шифрованный путь не сложился: сервер ставится адресами, и об этом будет сказано.
-                    log(f"DnsApplyWorker: {self._name} ставится без шифрования: {started.message}", "WARNING")
+                    log(f"DnsApplyWorker: проверяем {self._name} без посредника: {started.message}", "WARNING")
                     unencrypted = True
-            command_result = self._apply_dns(self._adapters, ipv4, ipv6)
+            # Запасные узлы выбираются только для прямой записи плитки. Если
+            # посредник запущен, адаптер должен по-прежнему смотреть на него.
+            spares = self._data.get("spare_ipv4")
+            if spares and not used_proxy:
+                command_result = self._apply_dns(self._adapters, ipv4, ipv6, spare_ipv4=tuple(spares))
+            else:
+                command_result = self._apply_dns(self._adapters, ipv4, ipv6)
             if used_proxy and not int(command_result.affected_count or 0):
                 # Ни один адаптер не получил 127.0.0.1: движок никому не нужен,
                 # пусть уберётся вместе с остальными ненужными.
@@ -290,7 +296,7 @@ class DnsApplyWorker(QThread):
             raise ValueError(f"Неизвестное DNS действие: {self._action}")
 
         plan.warning = str(getattr(command_result, "warning", "") or "")
-        if unencrypted:
+        if unencrypted and int(command_result.affected_count or 0):
             # Без этой строки человек считал бы запросы зашифрованными.
             plan.warning = (
                 "Шифрованный путь до этого сервера через встроенный dnscrypt-proxy не сложился, поэтому сервер "
