@@ -334,7 +334,7 @@ def _bind_sidebar_expanded_state(window) -> None:
             QTimer.singleShot(
                 0,
                 lambda current_window=window: _reapply_sidebar_intent_if_diverged(
-                    current_window, reason="программная смена displayMode"
+                    current_window, reason=_PROGRAM_COLLAPSE
                 ),
             )
 
@@ -380,11 +380,14 @@ def reapply_sidebar_intent_on_resize(window) -> bool:
     return False
 
 
+_PROGRAM_COLLAPSE = "программная смена displayMode"
+
+
 def _reapply_sidebar_intent_if_diverged(window, *, reason: str) -> None:
     """Страховка: если панель свёрнута вопреки намерению — разворачивает.
 
-    WARNING в логе здесь — диагностический сигнал: панель оказалась свёрнута
-    без действия пользователя (программный переход или сбой восстановления).
+    При разворачивании окна панель на мгновение сворачивается сама.
+    Предупреждение нужно только при повторной проверке после запуска.
     """
     try:
         if get_window_ui_session(window) is None:
@@ -392,7 +395,7 @@ def _reapply_sidebar_intent_if_diverged(window, *, reason: str) -> None:
         if reapply_sidebar_intent_on_resize(window):
             log(
                 f"[SIDEBAR] панель была свёрнута вопреки сохранённому намерению ({reason}) — развёрнута повторно",
-                "WARNING",
+                "INFO" if reason == _PROGRAM_COLLAPSE else "WARNING",
             )
     except Exception as e:
         log(f"[SIDEBAR] перепроверка состояния панели не удалась ({reason}): {e}", "DEBUG")

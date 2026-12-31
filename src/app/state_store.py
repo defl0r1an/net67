@@ -182,7 +182,7 @@ class MainWindowStateStore:
                 "UI state обновлён вне GUI-потока "
                 f"(поток={current_thread().name}, поля={sorted(changed_fields)}) — "
                 "доставка подписчикам перенесена в GUI-поток",
-                "⚠ WARNING",
+                "INFO",
             )
         except Exception:
             pass

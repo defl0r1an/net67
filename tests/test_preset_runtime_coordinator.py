@@ -257,6 +257,24 @@ class PresetRuntimeCoordinatorTests(unittest.TestCase):
             (ZAPRET2_MODE, "preset_file_external_change", "default v5.txt"),
         )
 
+    def test_missing_active_file_warns_only_after_retries(self) -> None:
+        from core.runtime import preset_runtime_coordinator as runtime
+
+        path = self._existing_preset_path("Delayed save.txt")
+        changes = []
+        coordinator = self._make_watch_coordinator(path, changes)
+        coordinator._active_preset_file_watcher = SimpleNamespace(files=lambda: [], addPath=lambda _path: False)
+        coordinator._active_preset_watch_rearm_timer = SimpleNamespace(start=lambda _ms: None)
+        Path(path).unlink()
+        with patch.object(runtime, "log") as record:
+            coordinator._on_active_preset_file_changed(path)
+            self.assertEqual(record.call_args.args[1], "INFO")
+            coordinator._active_preset_watch_rearm_attempts = runtime.PRESET_WATCH_REARM_MAX_ATTEMPTS
+            coordinator._ensure_active_preset_watch_armed()
+            self.assertEqual(record.call_args.args[1], "WARNING")
+            self.assertIn(path, record.call_args.args[0])
+        self.assertEqual(changes, [])
+
     def test_vanished_active_preset_is_not_applied_until_it_returns(self) -> None:
         from settings.mode import ZAPRET2_MODE
 

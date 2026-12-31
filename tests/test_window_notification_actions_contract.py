@@ -18,6 +18,25 @@ class WindowNotificationActionsContractTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._app = QApplication.instance() or QApplication([])
 
+    def test_ordinary_stops_are_not_alerts_but_failed_stops_are(self) -> None:
+        from main import window_actions
+
+        window = window_actions.WindowActionsMixin()
+        sink = Mock()
+        window.bind_status_message_sink(sink)
+        with patch.object(window_actions, "log") as record:
+            for text, level in (
+                ("Обход остановлен", "INFO"),
+                ("Прокси выключен", "INFO"),
+                ("✅ Проверка завершена без ошибок", "INFO"),
+                ("Не удалось остановить обход", "WARNING"),
+                ("Прокси не работает", "WARNING"),
+                ("Ошибка при запуске", "WARNING"),
+            ):
+                window.set_status(text)
+                record.assert_called_with(text, level)
+                sink.assert_called_with(text)
+
     def test_notification_open_url_action_runs_through_external_worker(self) -> None:
         handler_init_source = inspect.getsource(WindowNotificationActionHandler.__init__)
         handler_callback_source = inspect.getsource(WindowNotificationActionHandler.build_action_callback)
