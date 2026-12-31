@@ -141,7 +141,9 @@ class FaulthandlerHangTimer:
         self._due_at = 0.0
         self._passed_due_at = 0.0  # последний срок, до которого окно не дожило
         self._size_known = 0  # длина файла без снимка, который сейчас пишется
-        self._dump_over: threading.Event | None = None  # срок вышел, поток ждёт конца записи снимка
+        self._dump_over = threading.Event()
+        self._stop_watcher = threading.Event()
+        self._retry_watch_at: float | None = None
         self._longest_wait = 0.0
         self._thread_started = threading.Event()
         self._loader_busy_since: float | None = None
@@ -184,26 +186,44 @@ class FaulthandlerHangTimer:
         """Срок вышел, и поток-таймер пишет снимок (или вот-вот начнёт): отменять его — значит ждать его диск."""
         if now < self._due_at - DUMP_SOON_S:
             return False
-        if self._dump_over is None:
-            self._dump_over, self._passed_due_at = threading.Event(), self._due_at
-            try:
-                self._start_thread_fn(self._wait_dump_end, (self._dump_over, self._due_at))
-            except RuntimeError:  # программа завершается, новых потоков не будет
-                self._dump_over.set()
+        self._passed_due_at = self._due_at
+        if self._retry_watch_at is not None and now >= self._retry_watch_at:
+            self._start_watcher()
         return not self._dump_over.is_set()
 
-    def _wait_dump_end(self, over: threading.Event, due_at: float) -> None:
-        """Отдельный поток: снимок дописан, когда файл вырос и больше не растёт."""
+    def _start_watcher(self) -> None:
+        try:
+            self._start_thread_fn(
+                self._watch_timer, (self._thread_started, self._stop_watcher, self._dump_over, self._due_at)
+            )
+            self._retry_watch_at = None
+        except RuntimeError:
+            # При нехватке потоков таймер уже запущен. Пропускаем сам момент снимка,
+            # но оставляем возможность дождаться записи на следующем сигнале окна.
+            self._retry_watch_at = max(self._due_at, time.monotonic()) + DUMP_QUIET_S
+            self._thread_started.set()
+
+    def _watch_timer(
+        self, started: threading.Event, stop: threading.Event, over: threading.Event, due_at: float
+    ) -> None:
+        # Создание потока ровно во время обхода стеков faulthandler приводило к падению
+        # Python на Windows. Оставляем ждать уже запущенный при взводе поток-метку.
+        started.set()
+        if stop.wait(max(0.0, due_at - time.monotonic()) + 0.05):
+            return
         seen_size, seen_at = self._size_known, time.monotonic()
-        while True:
+        while not stop.is_set():
             size, now = self.written(), time.monotonic()
             if size != seen_size:
                 seen_size, seen_at = size, now
-            elif now - seen_at >= DUMP_QUIET_S if size != self._size_known else now - due_at >= DUMP_GIVE_UP_S:
-                break
-            time.sleep(0.05)
-        self._size_known = seen_size
-        over.set()
+            elif (size > self._size_known and now - seen_at >= DUMP_QUIET_S) or (
+                size <= self._size_known and now - due_at >= DUMP_GIVE_UP_S
+            ):
+                if not stop.is_set():
+                    self._size_known = seen_size
+                    over.set()
+                return
+            stop.wait(0.05)
 
     def was_due(self, since: float, until: float) -> bool:
         """Выходил ли срок таймера за это время: только тогда отсутствие снимка что-то значит."""
@@ -231,12 +251,11 @@ class FaulthandlerHangTimer:
         faulthandler.dump_traceback_later(self._rest_seconds + timeout, repeat=False, file=file, exit=False)
         armed_at = time.monotonic()
         self._longest_wait = max(self._longest_wait, armed_at - asked_at)
-        self._armed, self._armed_at, self._thread_started = True, now, threading.Event()
-        self._due_at, self._dump_over = armed_at + self._rest_seconds + timeout, None
-        try:
-            self._start_thread_fn(self._thread_started.set, ())
-        except RuntimeError:  # программа завершается, новых потоков не будет
-            self._thread_started.set()
+        self._stop_watcher.set()
+        self._stop_watcher = threading.Event()
+        self._armed, self._armed_at, self._thread_started = True, armed_at, threading.Event()
+        self._due_at, self._dump_over = armed_at + self._rest_seconds + timeout, threading.Event()
+        self._start_watcher()
 
     def written(self) -> int:
         """Сколько байт уже в файле. Спрашивается у открытого файла: размер в папке Windows обновляет только при закрытии."""
@@ -267,6 +286,7 @@ class FaulthandlerHangTimer:
             time.sleep(0.05)
         if self._thread_started.wait(DISARM_WAIT_S) and not self._dump_in_progress(time.monotonic()):
             faulthandler.cancel_dump_traceback_later()
+            self._stop_watcher.set()
             self._armed = False
 
     def close(self) -> None:

@@ -196,6 +196,12 @@ class FaulthandlerHangTimerTests(unittest.TestCase):
 
         waiting: list = []
         timer = FaulthandlerHangTimer(self.path, rest_seconds=0.25, start_thread_fn=lambda fn, args: waiting.append((fn, args)))
+
+        def release_loader() -> None:
+            fn, args = waiting.pop()
+            threading.Thread(target=fn, args=args, daemon=True).start()
+            self.assertTrue(timer._thread_started.wait(5.0))
+
         with mock.patch.object(faulthandler, "dump_traceback_later") as later:
             timer.arm(1.0)
             time.sleep(0.26)
@@ -204,8 +210,7 @@ class FaulthandlerHangTimerTests(unittest.TestCase):
             timer.arm(1.0)
             self.assertEqual(later.call_count, 1)
             self.assertEqual(timer.take_loader_pause(), 0.0)
-            fn, args = waiting.pop()
-            fn(*args)  # Windows освободилась: поток-метка начал работать
+            release_loader()
             timer.arm(1.0)
             self.assertEqual(later.call_count, 2)
         self.assertGreater(timer.take_loader_pause(), 0.04)
@@ -216,11 +221,56 @@ class FaulthandlerHangTimerTests(unittest.TestCase):
             timer.close()
             cancel.assert_not_called()
             self.assertGreater(timer.written(), 0)
-            fn, args = waiting.pop()
-            fn(*args)
+            release_loader()
             timer.close()
             cancel.assert_called_once()
             self.assertEqual(timer.written(), 0)
+
+    def test_due_timer_uses_its_existing_watcher_and_rearming_releases_it(self) -> None:
+        import faulthandler
+        from unittest import mock
+
+        start = mock.Mock()
+        timer = FaulthandlerHangTimer(self.path, rest_seconds=0.0, start_thread_fn=start)
+        with mock.patch.object(faulthandler, "dump_traceback_later") as later, \
+                mock.patch.object(faulthandler, "cancel_dump_traceback_later"):
+            timer.arm(10)
+            timer._thread_started.set()
+            old_watcher = timer._stop_watcher
+            with mock.patch("log.thread_dump.time.monotonic", return_value=timer._due_at):
+                timer.arm(10)
+                self.assertEqual(start.call_count, 1)
+                self.assertEqual(later.call_count, 1)
+                self.assertFalse(old_watcher.is_set())
+                timer._dump_over.set()
+                timer.arm(10)
+                self.assertTrue(old_watcher.is_set())
+                self.assertEqual(start.call_count, 2)
+                timer._thread_started.set()
+                timer.close()
+                self.assertTrue(timer._stop_watcher.is_set())
+
+    def test_watcher_start_failure_does_not_disable_future_dumps(self) -> None:
+        import faulthandler
+        from unittest import mock
+
+        start = mock.Mock(side_effect=[RuntimeError("busy"), 1, 2])
+        timer = FaulthandlerHangTimer(self.path, rest_seconds=0.0, start_thread_fn=start)
+        with mock.patch.object(faulthandler, "dump_traceback_later") as later, \
+                mock.patch.object(faulthandler, "cancel_dump_traceback_later"):
+            timer.arm(10)
+            with mock.patch("log.thread_dump.time.monotonic", return_value=timer._due_at):
+                timer.arm(10)
+                self.assertEqual(start.call_count, 1)
+            with mock.patch("log.thread_dump.time.monotonic", return_value=timer._due_at + 2):
+                timer.arm(10)
+                self.assertEqual(start.call_count, 2)
+                self.assertEqual(later.call_count, 1)
+                timer._dump_over.set()
+                timer.arm(10)
+                self.assertEqual(later.call_count, 2)
+                timer._thread_started.set()
+                timer.close()
 
     def test_rearming_does_not_wait_for_a_dump_being_written(self) -> None:
         """Срок вышел, снимок пишется на занятый диск: взвод ждал бы его с замком Python, и стояла бы вся программа."""
@@ -248,20 +298,30 @@ class FaulthandlerHangTimerTests(unittest.TestCase):
     def test_timer_works_again_after_its_dump_is_written(self) -> None:
         from unittest import mock
 
+        self.enterContext(mock.patch("log.thread_dump.DUMP_QUIET_S", 0.2))
+        self.enterContext(mock.patch("log.thread_dump.DISARM_WAIT_S", 5.0))
         timer = FaulthandlerHangTimer(self.path, rest_seconds=0.05)
         self.addCleanup(timer.close)
+
+        def wait_for_dump() -> None:
+            # На занятом ПК Windows может запустить поток уже после срока таймера.
+            # Пока снимок пишется, следующий сигнал окна не должен сдвигать срок.
+            due_at = timer._due_at
+            self.assertTrue(timer._thread_started.wait(5.0))
+            time.sleep(max(0.0, due_at - time.monotonic()))
+            timer.arm(0.4)
+            self.assertEqual(timer._due_at, due_at)
+            self.assertIsNotNone(timer._dump_over)
+            self.assertTrue(timer._dump_over.wait(5.0), "Снимок потоков не дописан")
+
         started = time.monotonic()
         timer.arm(0.4)
         self.assertFalse(timer.was_due(started, time.monotonic()))
-        time.sleep(0.8)
-        with mock.patch("log.thread_dump.DUMP_QUIET_S", 0.2):
-            timer.arm(0.4)  # снимок только что записан: может быть, ещё не весь
-            self.assertLess(timer._due_at, time.monotonic())
-            time.sleep(0.6)
-            timer.arm(0.4)
-            self.assertGreater(timer._due_at, time.monotonic())
-            self.assertTrue(timer.was_due(started, time.monotonic()))  # срок прошёл, хотя таймер уже взведён снова
-            time.sleep(0.8)
+        wait_for_dump()
+        timer.arm(0.4)
+        self.assertGreater(timer._due_at, time.monotonic())
+        self.assertTrue(timer.was_due(started, time.monotonic()))
+        wait_for_dump()
         self.assertEqual(self.path.read_text(encoding="utf-8").count("Timeout ("), 2)
 
     def test_the_wait_of_the_watchdog_itself_is_counted(self) -> None:
